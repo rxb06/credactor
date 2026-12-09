@@ -1,6 +1,7 @@
 """Tests for CLI argument parsing and main entry point."""
 
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -20,6 +21,7 @@ from credactor.cli import (
     main,
 )
 from credactor.config import Config
+from credactor.masking import MASK_TIERS, partial_mask
 
 
 class TestConfigFromArgs:
@@ -2433,3 +2435,404 @@ class TestBetterleaksLeavesGitleaksAlone:
         types = _bl_types(capsys)
         assert 'external:gitleaks:generic-api-key' in types
         assert 'external:betterleaks:generic-api-key' in types
+
+
+class TestMaskCliFlagsAndWarnings:
+    def _repo(self, tmp_dir: str) -> tuple[str, str]:
+        token = 'ghp_' + 'x9Kq2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2Ue4Io'
+        src = os.path.join(tmp_dir, 'app.py')
+        with open(src, 'w', encoding='utf-8') as f:
+            f.write(f'token = "{token}"\n')
+        return src, token
+
+    @pytest.mark.parametrize(
+        'flag_args',
+        [
+            ['--keep-start', '5'],
+            ['--keep-start', '-1'],
+            ['--keep-start', 'x'],
+            ['--keep-end', '5'],
+            ['--keep-end', '-1'],
+            ['--keep-end', 'x'],
+        ],
+        ids=['start_5', 'start_neg1', 'start_x', 'end_5', 'end_neg1', 'end_x'],
+    )
+    def test_keep_flags_out_of_range_or_non_int_x8(self, flag_args):
+        with pytest.raises(SystemExit) as exc:
+            build_parser().parse_args(['--replace-with', 'mask', *flag_args])
+        assert exc.value.code == 2
+
+    def test_keep_flag_without_mask_mode_is_fatal_x9(self, tmp_dir, credactor_caplog, monkeypatch):
+        src, token = self._repo(tmp_dir)
+        called = False
+
+        def _should_not_scan(*_a, **_kw):
+            nonlocal called
+            called = True
+            return [], [], [], []
+
+        monkeypatch.setattr('credactor.cli.walk_and_scan', _should_not_scan)
+        with pytest.raises(SystemExit) as exc:
+            main(['--keep-end', '2', tmp_dir])
+        assert exc.value.code == 2
+        assert not called
+        with open(src, encoding='utf-8') as f:
+            has_token = token in f.read()
+        assert has_token, 'file should remain untouched'
+        assert any(
+            '--keep-start and --keep-end only apply with --replace-with mask.' in r.message
+            for r in credactor_caplog.records
+        )
+
+    def test_keep_zero_zero_is_fatal_x10(self, tmp_dir, credactor_caplog):
+        self._repo(tmp_dir)
+        with pytest.raises(SystemExit) as exc:
+            main(['--replace-with', 'mask', '--keep-start', '0', '--keep-end', '0', tmp_dir])
+        assert exc.value.code == 2
+        assert any(
+            '--keep-start 0 with --keep-end 0 keeps nothing.' in r.message
+            for r in credactor_caplog.records
+        )
+
+    def test_replacement_with_mask_mode_warns(self, tmp_dir, credactor_caplog):
+        self._repo(tmp_dir)
+        with pytest.raises(SystemExit) as exc:
+            main(['--dry-run', '--replace-with', 'mask', '--replacement', 'CUSTOM', tmp_dir])
+        assert exc.value.code == 1
+        assert any(
+            '--replacement has no effect with --replace-with mask' in r.message
+            for r in credactor_caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        'mode_flag',
+        ['--ci', '--dry-run', '--staged', '--scan-history'],
+        ids=['ci', 'dry_run', 'staged', 'scan_history'],
+    )
+    def test_readonly_modes_warn_and_do_not_prompt_c8(
+        self, tmp_dir, credactor_caplog, monkeypatch, mode_flag
+    ):
+        src, token = self._repo(tmp_dir)
+        if mode_flag in ('--staged', '--scan-history'):
+            subprocess.run(['git', 'init', '-q'], cwd=tmp_dir, check=True)
+            if mode_flag == '--staged':
+                subprocess.run(['git', 'add', 'app.py'], cwd=tmp_dir, check=True)
+            else:
+                subprocess.run(
+                    [
+                        'git',
+                        '-c',
+                        'user.name=t',
+                        '-c',
+                        'user.email=t@e.invalid',
+                        'add',
+                        'app.py',
+                    ],
+                    cwd=tmp_dir,
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        'git',
+                        '-c',
+                        'user.name=t',
+                        '-c',
+                        'user.email=t@e.invalid',
+                        'commit',
+                        '-q',
+                        '--no-verify',
+                        '-m',
+                        'init',
+                    ],
+                    cwd=tmp_dir,
+                    check=True,
+                )
+
+        def _no_input(*_a):
+            raise AssertionError('read-only run must not prompt')
+
+        monkeypatch.setattr('builtins.input', _no_input)
+        with pytest.raises(SystemExit) as exc:
+            main([mode_flag, '--replace-with', 'mask', tmp_dir])
+        expected_code = 1 if mode_flag in ('--ci', '--dry-run', '--staged', '--scan-history') else 0
+        assert exc.value.code == expected_code
+        assert any(
+            '--replace-with mask has no effect in a read-only run.' in r.message
+            for r in credactor_caplog.records
+        )
+        with open(src, encoding='utf-8') as f:
+            has_token = token in f.read()
+        assert has_token, 'read-only run modified file'
+
+    def test_toml_cannot_enable_mask_mode_l8(self, tmp_dir, credactor_caplog, monkeypatch):
+        src, token = self._repo(tmp_dir)
+        with open(os.path.join(tmp_dir, '.credactor.toml'), 'w', encoding='utf-8') as f:
+            f.write(
+                'replace_with = "mask"\n'
+                'mask_keep_start = 2\n'
+                'mask_keep_end = 1\n'
+                'mask_fill = "****"\n'
+            )
+        monkeypatch.setattr('builtins.input', lambda *_a: (_ for _ in ()).throw(AssertionError()))
+        with pytest.raises(SystemExit) as exc:
+            main(['--fix-all', '--yes', tmp_dir])
+        assert exc.value.code == 0
+        with open(src, encoding='utf-8') as f:
+            content = f.read()
+        has_token = token in content
+        assert not has_token, 'secret survived redaction'
+        assert 'REDACTED_BY_CREDACTOR' in content
+        for key in ('replace_with', 'mask_keep_start', 'mask_keep_end', 'mask_fill'):
+            assert any(
+                'Unknown config key' in r.message and key in r.message
+                for r in credactor_caplog.records
+            )
+
+
+class TestMaskConfirmationPrompt:
+    def _repo(self, tmp_dir: str) -> tuple[str, str, str]:
+        tail = 'Ue4Io'
+        token = 'ghp_' + 'x9Kq2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2' + tail
+        src = os.path.join(tmp_dir, 'app.py')
+        with open(src, 'w', encoding='utf-8') as f:
+            f.write(f'token = "{token}"\n')
+        return src, token, tail[-4:]
+
+    def test_fix_all_yes_terminal_asks_only_mask_prompt_c1_l9(
+        self, tmp_dir, monkeypatch, capsys, credactor_caplog
+    ):
+        src, token, tail = self._repo(tmp_dir)
+        prompts = 0
+
+        def _answer(*_a):
+            nonlocal prompts
+            prompts += 1
+            return 'y'
+
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', _answer)
+        with pytest.raises(SystemExit) as exc:
+            main(['--replace-with', 'mask', '--fix-all', '--yes', tmp_dir])
+        assert exc.value.code == 0
+        assert prompts == 1
+        out = capsys.readouterr()
+        assert 'Keep these fragments in the files? [y/N]:' in out.out
+        assert 'Proceed? [y/N]:' not in out.out
+        with open(src, encoding='utf-8') as f:
+            content = f.read()
+        has_token = token in content
+        assert not has_token, 'secret survived redaction'
+        expected_mask, _ = partial_mask(token, 4, 4)
+        assert expected_mask is not None
+        expected_line = f'token = "{expected_mask}"\n'
+        assert hashlib.sha256(content.encode('utf-8')).hexdigest() == (
+            hashlib.sha256(expected_line.encode('utf-8')).hexdigest()
+        )
+        # L9: tail never appears on stdout, stderr, or in logs.
+        combined_logs = '\n'.join(r.getMessage() for r in credactor_caplog.records)
+        leaked_out = tail in out.out
+        leaked_err = tail in out.err
+        leaked_log = tail in combined_logs
+        assert not leaked_out, 'kept tail leaked to stdout'
+        assert not leaked_err, 'kept tail leaked to stderr'
+        assert not leaked_log, 'kept tail leaked to logs'
+
+    def test_fix_all_without_yes_asks_mask_then_proceed_c2(self, tmp_dir, monkeypatch, capsys):
+        src, token, _ = self._repo(tmp_dir)
+        answers = iter(['y', 'y'])
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda *_a: next(answers))
+        with pytest.raises(SystemExit) as exc:
+            main(['--replace-with', 'mask', '--fix-all', tmp_dir])
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        mask_pos = out.find('Keep these fragments in the files? [y/N]:')
+        proceed_pos = out.find('Proceed? [y/N]:')
+        assert 0 <= mask_pos < proceed_pos
+        with open(src, encoding='utf-8') as f:
+            has_token = token in f.read()
+        assert not has_token, 'secret survived redaction'
+
+    @pytest.mark.parametrize('reply', ['n', '', 'maybe'], ids=['no', 'empty', 'maybe'])
+    def test_declined_answers_abort_with_no_changes_c3(self, tmp_dir, monkeypatch, capsys, reply):
+        src, token, _ = self._repo(tmp_dir)
+        before = Path(src).read_bytes()
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda *_a: reply)
+        with pytest.raises(SystemExit) as exc:
+            main(['--replace-with', 'mask', '--fix-all', '--yes', tmp_dir])
+        assert exc.value.code == 1
+        assert 'Aborted. No files were changed.' in capsys.readouterr().out
+        assert hashlib.sha256(Path(src).read_bytes()).hexdigest() == (
+            hashlib.sha256(before).hexdigest()
+        )
+        assert not Path(src + '.bak').exists()
+        has_token = token in Path(src).read_text(encoding='utf-8')
+        assert has_token, 'secret should remain untouched'
+
+    @pytest.mark.parametrize(
+        'exc_cls',
+        [EOFError, KeyboardInterrupt],
+        ids=['eof', 'ctrl_c'],
+    )
+    def test_eof_or_ctrl_c_aborts_cleanly_c4(self, tmp_dir, monkeypatch, capsys, exc_cls):
+        src, _, _ = self._repo(tmp_dir)
+        before = Path(src).read_bytes()
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+
+        def _raise(*_a):
+            raise exc_cls()
+
+        monkeypatch.setattr('builtins.input', _raise)
+        with pytest.raises(SystemExit) as exc:
+            main(['--replace-with', 'mask', '--fix-all', '--yes', tmp_dir])
+        assert exc.value.code == 1
+        assert 'Aborted. No files were changed.' in capsys.readouterr().out
+        assert hashlib.sha256(Path(src).read_bytes()).hexdigest() == (
+            hashlib.sha256(before).hexdigest()
+        )
+        assert not Path(src + '.bak').exists()
+
+    @pytest.mark.parametrize('use_yes', [False, True], ids=['no_yes', 'with_yes'])
+    def test_non_tty_and_none_stdin_abort_without_reading_input_c5(
+        self, tmp_dir, monkeypatch, capsys, use_yes
+    ):
+        import io
+
+        src, _, _ = self._repo(tmp_dir)
+        before = Path(src).read_bytes()
+
+        class _NonTtyPipe(io.StringIO):
+            def isatty(self) -> bool:
+                return False
+
+        def _no_input(*_a):
+            raise AssertionError('input() must not be called without a terminal')
+
+        monkeypatch.setattr('builtins.input', _no_input)
+        for fake_stdin in (_NonTtyPipe('y\n'), None):
+            monkeypatch.setattr(sys, 'stdin', fake_stdin)
+            argv = ['--replace-with', 'mask', '--fix-all']
+            if use_yes:
+                argv.append('--yes')
+            argv.append(tmp_dir)
+            with pytest.raises(SystemExit) as exc:
+                main(argv)
+            assert exc.value.code == 1
+            out = capsys.readouterr().out
+            assert (
+                'Aborted: --replace-with mask asks for confirmation on every run and needs a '
+                'terminal. --yes does not answer it.'
+            ) in out
+            assert hashlib.sha256(Path(src).read_bytes()).hexdigest() == (
+                hashlib.sha256(before).hexdigest()
+            )
+
+    def test_interactive_asks_mask_prompt_before_first_finding_c6(
+        self, tmp_dir, monkeypatch, capsys
+    ):
+        src, _, _ = self._repo(tmp_dir)
+        before = Path(src).read_bytes()
+        calls = 0
+
+        def _decline_mask(*_a):
+            nonlocal calls
+            calls += 1
+            return 'n'
+
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', _decline_mask)
+        with pytest.raises(SystemExit) as exc:
+            main(['--replace-with', 'mask', tmp_dir])
+        assert exc.value.code == 1
+        assert calls == 1
+        out = capsys.readouterr().out
+        assert 'INTERACTIVE REDACTION' not in out
+        assert hashlib.sha256(Path(src).read_bytes()).hexdigest() == (
+            hashlib.sha256(before).hexdigest()
+        )
+
+        # Approving the mask prompt proceeds to the per-finding interactive prompt.
+        answers = iter(['y', 'y'])
+        monkeypatch.setattr('builtins.input', lambda *_a: next(answers))
+        with pytest.raises(SystemExit) as exc2:
+            main(['--replace-with', 'mask', '--no-backup', tmp_dir])
+        assert exc2.value.code == 0
+        out2 = capsys.readouterr().out
+        mask_pos = out2.find('Keep these fragments in the files? [y/N]:')
+        review_pos = out2.find('INTERACTIVE REDACTION')
+        assert 0 <= mask_pos < review_pos
+        assert hashlib.sha256(Path(src).read_bytes()).hexdigest() != (
+            hashlib.sha256(before).hexdigest()
+        )
+
+    def test_no_findings_skips_mask_prompt_c7(self, tmp_dir, monkeypatch):
+        with open(os.path.join(tmp_dir, 'clean.py'), 'w', encoding='utf-8') as f:
+            f.write('x = 1\n')
+        monkeypatch.setattr('builtins.input', lambda *_a: (_ for _ in ()).throw(AssertionError()))
+        with pytest.raises(SystemExit) as exc:
+            main(['--replace-with', 'mask', '--fix-all', '--yes', tmp_dir])
+        assert exc.value.code == 0
+
+    def test_json_fix_all_separates_stdout_and_stderr_c9_w13(self, tmp_dir, monkeypatch, capsys):
+        self._repo(tmp_dir)
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda *_a: 'yes')
+        with pytest.raises(SystemExit) as exc:
+            main(['--format', 'json', '--replace-with', 'mask', '--fix-all', '--yes', tmp_dir])
+        assert exc.value.code == 0
+        captured = capsys.readouterr()
+        parsed = json.loads(captured.out)
+        assert len(parsed['findings']) == 1
+        assert 'WARNING: mask mode does not fully redact.' in captured.err
+        assert 'Keep these fragments in the files? [y/N]:' in captured.err
+
+    def test_json_without_fix_all_does_not_prompt_c10(self, tmp_dir, monkeypatch, capsys):
+        self._repo(tmp_dir)
+        monkeypatch.setattr('builtins.input', lambda *_a: (_ for _ in ()).throw(AssertionError()))
+        with pytest.raises(SystemExit) as exc:
+            main(['--format', 'json', '--replace-with', 'mask', tmp_dir])
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert len(json.loads(captured.out)['findings']) == 1
+        assert 'Keep these fragments' not in captured.err
+
+    def test_warning_text_matches_tiers_and_keep_flags_c11(self, tmp_dir, monkeypatch, capsys):
+        self._repo(tmp_dir)
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda *_a: 'n')
+        with pytest.raises(SystemExit) as exc:
+            main(
+                [
+                    '--replace-with',
+                    'mask',
+                    '--keep-start',
+                    '1',
+                    '--keep-end',
+                    '2',
+                    '--fix-all',
+                    '--yes',
+                    tmp_dir,
+                ]
+            )
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        for i, (lo, keep) in enumerate(MASK_TIERS):
+            label = (
+                f'{lo} characters or more'
+                if i == 0
+                else f'{lo} to {MASK_TIERS[i - 1][0] - 1} characters'
+            )
+            assert label in out
+            assert f'up to the first {keep} and last {keep} stay' in out
+        assert 'This run: --keep-start 1, --keep-end 2.' in out
+
+    def test_env_vars_cannot_skip_mask_prompt_c13(self, tmp_dir, monkeypatch):
+        self._repo(tmp_dir)
+        monkeypatch.setenv('CREDACTOR_YES', '1')
+        monkeypatch.setenv('CREDACTOR_CONFIRM_MASK', 'yes')
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: False)
+        monkeypatch.setattr('builtins.input', lambda *_a: (_ for _ in ()).throw(AssertionError()))
+        with pytest.raises(SystemExit) as exc:
+            main(['--replace-with', 'mask', '--fix-all', '--yes', tmp_dir])
+        assert exc.value.code == 1

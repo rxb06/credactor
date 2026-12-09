@@ -41,9 +41,22 @@ class TestConfigPostInit:
             Config(replace_mode='custom', custom_replacement='').validate_replacement()
         with pytest.raises(ValueError, match='custom_replacement'):
             Config(replace_mode='custom', custom_replacement='bad;rm').validate_replacement()
-        # valid value, and env mode (which derives names), do not raise
+        # valid value, and env/mask modes do not consume custom_replacement
         Config(replace_mode='custom', custom_replacement='OK-1_x').validate_replacement()
         Config(replace_mode='env', custom_replacement='ignored;here').validate_replacement()
+        Config(replace_mode='mask', custom_replacement='ignored;here').validate_replacement()
+
+    def test_accepts_mask_mode_and_validates_keep_counts_x7(self):
+        cfg = Config(replace_mode='mask', mask_keep_start=0, mask_keep_end=4)
+        assert cfg.replace_mode == 'mask'
+        with pytest.raises(ValueError, match='mask_keep_start'):
+            Config(replace_mode='mask', mask_keep_start=9)
+        with pytest.raises(ValueError, match='mask_keep_start'):
+            Config(replace_mode='mask', mask_keep_start=-1)
+        with pytest.raises(ValueError, match='mask_keep_end'):
+            Config(replace_mode='mask', mask_keep_end=5)
+        with pytest.raises(ValueError, match='mask_keep_start'):
+            Config(replace_mode='mask', mask_keep_start=True)
 
     def test_toml_replacement_charset_validated(self):
         # S6 (plan step 2.2): a .credactor.toml that sets a dangerous
@@ -83,6 +96,10 @@ class TestConfigDefaults:
         assert c.fail_on_error is False
         assert c.replace_mode == 'sentinel'
         assert c.custom_replacement == 'REDACTED_BY_CREDACTOR'
+        assert c.mask_keep_start == 4
+        assert c.mask_keep_end == 4
+        assert c.mask_masked == 0
+        assert c.mask_fallback == 0
         assert c.output_format == 'text'
         assert c.target == '.'
 
@@ -653,3 +670,25 @@ class TestKnownIngestKeysRoster:
         for key in _KNOWN_INGEST_KEYS:
             assert hasattr(c, key), key
             assert getattr(c, key) is None
+
+
+class TestMaskConfigNotConfigurableL8:
+    def test_mask_keys_in_toml_are_ignored_with_warning(self, credactor_caplog):
+        c = Config()
+        apply_config_file(
+            c,
+            {
+                'replace_with': 'mask',
+                'mask_keep_start': 2,
+                'mask_keep_end': 1,
+                'mask_fill': '****',
+            },
+        )
+        assert c.replace_mode == 'sentinel'
+        assert c.mask_keep_start == 4
+        assert c.mask_keep_end == 4
+        for key in ('replace_with', 'mask_keep_start', 'mask_keep_end', 'mask_fill'):
+            assert any(
+                'Unknown config key' in r.message and key in r.message
+                for r in credactor_caplog.records
+            )

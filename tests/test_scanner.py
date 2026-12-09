@@ -1075,3 +1075,62 @@ class TestHashContextCredentialKeyVeto:
         line = f'commit = "deadbeef"; apisecret = "{self._HEX32}"'
         findings = scan_line(1, line, 'f.py', config=cfg)
         assert any(f['type'] == 'pattern:hex credential' for f in findings), line
+
+
+class TestPartialMaskSafeValue:
+    def test_near_miss_mask_still_evaluated_x4(self):
+        cfg = Config(entropy_threshold=0.0, min_value_length=1, no_color=True)
+        near_miss = 'abcde' + '....' + 'wxyz'
+        findings = scan_line(1, f'api_key = "{near_miss}"', 'app.py', config=cfg)
+        assert len(findings) == 1
+
+    def test_real_provider_token_on_same_line_as_mask_still_reported_x4(self):
+        cfg = Config(no_color=True)
+        masked = 'ghp_' + '....' + 'e4Io'
+        real_tok = 'ghp_' + 'x9Kq2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2Ue4Io'
+        line = f'old = "{masked}"; new = "{real_tok}"'
+        findings = scan_line(1, line, 'app.py', config=cfg)
+        assert len(findings) == 1
+        assert findings[0]['type'].startswith('pattern:')
+
+    @pytest.mark.parametrize(
+        'filename,line',
+        [
+            ('app.js', 'const db_password = `{m}`;'),
+            ('main.go', 'var apiKey = `{m}`'),
+            ('App.kt', 'val apiKey = """{m}"""'),
+        ],
+        ids=['js-template', 'go-raw', 'kt-triple'],
+    )
+    @pytest.mark.parametrize('lowest', [False, True], ids=['default', 'lowest'])
+    def test_masks_in_backticks_and_triple_quotes_rescan_clean(self, filename, line, lowest):
+        # A mask written inside backticks must re-scan clean too, or the next
+        # --fix-all overwrites it with the sentinel and a --ci gate fails.
+        cfg = (
+            Config(entropy_threshold=0.0, min_value_length=1, no_color=True)
+            if lowest
+            else Config(no_color=True)
+        )
+        masked = 'glpa' + '....' + 'DBzA'
+        findings = scan_line(1, line.format(m=masked), filename, config=cfg)
+        assert findings == []
+
+    def test_real_token_in_backticks_still_reported(self):
+        cfg = Config(no_color=True)
+        real_tok = 'ghp_' + 'x9Kq2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2Ue4Io'
+        findings = scan_line(1, f'const token = `{real_tok}`;', 'app.js', config=cfg)
+        assert len(findings) == 1
+
+    def test_masked_tree_rescans_clean_at_zero_entropy_x5(self):
+        cfg = Config(entropy_threshold=0.0, min_value_length=1, no_color=True)
+        samples = [
+            f'token = "{"ghp_" + "...." + "e4Io"}"',
+            f'tail_only = "{"...." + "e4Io"}"',
+            f'head_only = "{"gh" + "...."}"',
+            f'mid = "{"x9" + "...." + "Yb"}"',
+            f'short = "{"x" + "...." + "8"}"',
+            f'TOKEN={"AK" + "...." + "LE"}',
+        ]
+        for idx, line in enumerate(samples):
+            findings = scan_line(idx + 1, line, 'app.py', config=cfg)
+            assert findings == [], f'sample {idx} was unexpectedly flagged'

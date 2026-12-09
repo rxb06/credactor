@@ -1,0 +1,49 @@
+{
+ "argv": [
+  "--from-gitleaks",
+  "gl.json",
+  "--replace-with",
+  "mask",
+  "--fix-all",
+  "--yes",
+  "--no-backup",
+  "."
+ ],
+ "case": "ingest-fix-mask",
+ "exit": 0,
+ "findings": {
+  "app.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "f943cb48fa984801",
+    "raw": "# item_a: <v:f943cb48fa984801>",
+    "severity": "medium",
+    "type": "external:gitleaks:generic-api-key",
+    "value": "f943cb48fa984801"
+   },
+   {
+    "commit": null,
+    "line": 2,
+    "preview": "dd73bbf9f279a4fc",
+    "raw": "# item_b: <v:dd73bbf9f279a4fc>",
+    "severity": "medium",
+    "type": "external:gitleaks:generic-api-key",
+    "value": "dd73bbf9f279a4fc"
+   }
+  ]
+ },
+ "log": [
+  [
+   "DEBUG",
+   "<root>/app.py:2 mask not applied (not a plain token); sentinel used",
+   1
+  ]
+ ],
+ "note": "ingested maskable token is masked; id:secret pair gets sentinel",
+ "reported": true,
+ "tree_after": {
+  "app.py": "168ca5f6a8abafcc",
+  "gl.json": "d8bc3d358bf7b7a7"
+ }
+}

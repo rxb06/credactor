@@ -10,6 +10,24 @@ version may happen in a **minor** release. Such a drop is always flagged
 below the release that dropped it (2.4.0 dropped Python 3.10, so:
 `credactor<2.4`).
 
+## [Unreleased]
+
+### Added
+
+- **Partial mask replacement mode (`--replace-with mask`, #33).** Rewrites plain
+  tokens as leading and trailing characters around the fixed filler `....`,
+  capped by token length (up to 4 per side at 24+ characters, 2 at 12 to 23,
+  and 1 at 8 to 11; values under 8 characters, hex/digit strings under 24
+  characters, low-entropy values, and non-token strings such as connection
+  strings or passwords with punctuation fall back to `REDACTED_BY_CREDACTOR`).
+- **`--keep-start` and `--keep-end` flags.** Integer bounds from `0` to `4`
+  (default `4`, CLI-only) to narrow the kept edge windows.
+- **Mandatory terminal confirmation.** Every writing run in mask mode prints
+  the tier limits and asks for confirmation at a terminal; `--yes` does not
+  skip it and non-TTY runs abort with exit 1.
+- **Re-scan exemption for exact mask shapes.** Masked values re-scan clean at
+  any sensitivity without hiding real secrets behind near-miss shapes.
+
 ## [2.7.5] - 2026-10-22
 
 A hardening release for the GitHub Action, report output, the CI gate,

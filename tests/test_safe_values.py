@@ -113,3 +113,32 @@ class TestSafeValues:
     def test_extra_safe_values(self):
         assert _is_safe_value('custom_safe_val', extra_safe={'custom_safe_val'})
         assert not _is_safe_value('not_custom', extra_safe={'custom_safe_val'})
+
+    @pytest.mark.parametrize(
+        'case_id,val,expected',
+        [
+            ('mask_4_4', 'ghp_' + '....' + 'e4Io', True),
+            ('mask_quoted', '"ghp_' + '....' + 'e4Io"', True),
+            ('mask_tail_only', '....' + 'e4Io', True),
+            ('mask_head_only', 'gh' + '....', True),
+            ('mask_1_1', 'x' + '....' + '8', True),
+            ('mask_dots_only', '....', False),
+            ('mask_5_lead', 'abcde' + '....' + 'wxyz', False),
+            ('mask_3_dots', 'abcd' + '...' + 'wxyz', False),
+            ('mask_5_dots', 'abcd' + '.....' + 'wxyz', False),
+        ],
+        ids=[
+            'mask_4_4',
+            'mask_quoted',
+            'mask_tail_only',
+            'mask_head_only',
+            'mask_1_1',
+            'mask_dots_only',
+            'mask_5_lead',
+            'mask_3_dots',
+            'mask_5_dots',
+        ],
+    )
+    def test_partial_mask_shape_d8_x4(self, case_id, val, expected):
+        actual = _is_safe_value(val)
+        assert actual is expected, f'{case_id}: unexpected safe decision'

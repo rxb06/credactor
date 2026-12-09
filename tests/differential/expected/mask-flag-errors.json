@@ -1,0 +1,22 @@
+{
+ "argv": [
+  "--keep-end",
+  "2",
+  "."
+ ],
+ "case": "mask-flag-errors",
+ "exit": 2,
+ "findings": null,
+ "log": [
+  [
+   "ERROR",
+   "--keep-start and --keep-end only apply with --replace-with mask.",
+   1
+  ]
+ ],
+ "note": "--keep-end without --replace-with mask exits 2",
+ "reported": false,
+ "tree_after": {
+  "app.py": "9e26bf369911c45c"
+ }
+}

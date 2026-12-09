@@ -1,0 +1,38 @@
+{
+ "argv": [
+  "--replace-with",
+  "mask",
+  "--no-backup",
+  "."
+ ],
+ "case": "fix-mask-interactive",
+ "exit": 1,
+ "findings": {
+  "app.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "b8498412b57d7cac",
+    "raw": "token = \"<v:b8498412b57d7cac>\"",
+    "severity": "critical",
+    "type": "pattern:GitHub token",
+    "value": "b8498412b57d7cac"
+   },
+   {
+    "commit": null,
+    "line": 2,
+    "preview": "1a5d44a2dca19669",
+    "raw": "aws = \"<v:1a5d44a2dca19669>\"",
+    "severity": "critical",
+    "type": "pattern:AWS access key",
+    "value": "1a5d44a2dca19669"
+   }
+  ]
+ },
+ "log": [],
+ "note": "mask confirmation first, then approve first finding and skip second",
+ "reported": true,
+ "tree_after": {
+  "app.py": "d102225540863ca5"
+ }
+}

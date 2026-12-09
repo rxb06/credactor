@@ -1,5 +1,5 @@
 """
-File modification: backup, batch replacement, env-var mode.
+File modification: backup, batch replacement, env-var and partial-mask modes.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from typing import NamedTuple
 
 from ._log import logger
 from .config import DEFAULT_REPLACEMENT, Config
+from .masking import mask_spans, partial_mask
 from .patterns import _is_hash_context_at, _known_format
 from .suppressions import AllowList, has_inline_suppression
 from .types import Finding
@@ -48,11 +49,13 @@ def _make_replacement(
     bare env expression (e.g. ``os.environ["X"]``) that would be left nested
     inside the original quotes if it merely replaced the bare value; it is False
     for ``${X}`` interpolations (shell/YAML belong inside the quotes) and for
-    sentinel/custom modes (which stay quoted).
+    sentinel, custom, and mask modes (which stay quoted).
 
     Modes (config.replace_mode):
       - 'env':                 language-aware env var reference
                                (e.g. os.environ["VAR_NAME"]).
+      - 'mask':                partial mask via ``partial_mask``, or
+                               DEFAULT_REPLACEMENT when the value is not maskable.
       - 'sentinel' / 'custom': returns config.custom_replacement
                                (default 'REDACTED_BY_CREDACTOR').
     """
@@ -68,6 +71,13 @@ def _make_replacement(
         # ${X} interpolations stay inside the source quotes; bare expressions
         # (os.environ[...], process.env[...], ...) replace the quoted literal.
         return ref, not ref.startswith('${')
+    if config.replace_mode == 'mask':
+        mask, _ = partial_mask(
+            finding['full_value'],
+            config.mask_keep_start,
+            config.mask_keep_end,
+        )
+        return mask or DEFAULT_REPLACEMENT, False
 
     return config.custom_replacement, False
 
@@ -328,6 +338,13 @@ def _replace_one(
         )
         return 'refused'
     lines[idx] = new_line
+    if config.replace_mode == 'mask':
+        mask, reason = partial_mask(value, config.mask_keep_start, config.mask_keep_end)
+        if mask is not None:
+            config.mask_masked += 1
+        else:
+            config.mask_fallback += 1
+            logger.debug('%s:%d mask not applied (%s); sentinel used', filepath, lineno, reason)
     return 'replaced'
 
 
@@ -839,6 +856,15 @@ def _sweep_stray_copies(
     # SR-21: only a value the shape heuristics alone recognise can be a hash
     # output; a known-format token is a credential under any key.
     exemptable = {v: not _known_format(v) for v in values}
+    stray_for: dict[str, str] | None = (
+        {
+            v: partial_mask(v, config.mask_keep_start, config.mask_keep_end)[0]
+            or DEFAULT_REPLACEMENT
+            for v in values
+        }
+        if config.replace_mode == 'mask'
+        else None
+    )
     stray_count = 0
     kept: list[int] = []
     hashed: list[int] = []
@@ -854,13 +880,22 @@ def _sweep_stray_copies(
         parts: list[str] = []
         pos = 0
         n = 0
+        in_mask = mask_spans(line) if stray_for is not None else []
         for match in matches:
+            if any(s <= match.start() and match.end() <= e for s, e in in_mask):
+                # A value of 4 characters or fewer can equal the head or tail
+                # of a mask written above, and the dots count as a word
+                # boundary. The mask is left whole.
+                continue
             if exemptable[match.group(0)] and _hash_keyed(line, match.start()):
                 # SR-21: a copy in a hash, commit or revision field is kept,
                 # as the scanner keeps it.
                 hashed.append(idx + 1)
                 continue
-            parts += (line[pos : match.start()], stray)
+            parts += (
+                line[pos : match.start()],
+                stray_for[match.group(0)] if stray_for is not None else stray,
+            )
             pos = match.end()
             n += 1
         if not n:
@@ -1064,10 +1099,12 @@ def batch_replace_in_file(
     # it with the already-redacted file and lose the earlier secret's
     # original). The first approval's .bak already holds every line's true
     # original.
+    prev_mask = (config.mask_masked, config.mask_fallback)
     outcome = _rewrite_file(
         filepath, config, edit, verb='redact', backup=not skip_backup, root=root
     )
     if outcome == 'failed':
+        config.mask_masked, config.mask_fallback = prev_mask
         # Refused, or unreadable, not backed up, or not written: every finding
         # stays unresolved, and nothing the edit planned is reported as done.
         return 0, len(file_findings)
@@ -1229,6 +1266,11 @@ def interactive_review(
     replacement_desc = config.custom_replacement
     if config.replace_mode == 'env':
         replacement_desc = 'env var reference'
+    elif config.replace_mode == 'mask':
+        replacement_desc = (
+            f'a partial mask (up to {config.mask_keep_start} leading '
+            f'and {config.mask_keep_end} trailing characters kept)'
+        )
 
     print(f'{"=" * 70}')
     print(f'  INTERACTIVE REDACTION  --  {total} credential(s) found')
@@ -1371,6 +1413,17 @@ def _print_summary(
     print(f'  Summary:  {replaced} replaced  |  {other} {label}  |  {total} total', file=out)
     if replaced:
         print('  Reminder: rotate / revoke any credentials that were just redacted.', file=out)
+        if config.replace_mode == 'mask':
+            print(
+                f'  Mask mode: {config.mask_masked} masked, {config.mask_fallback} replaced with '
+                f'{DEFAULT_REPLACEMENT} (short or not a plain token).',
+                file=out,
+            )
+            print(
+                '  Masked values still show part of each secret. '
+                'Rotate anything committed or shared.',
+                file=out,
+            )
         # The plaintext warning only applies when a .bak can still exist:
         # --no-backup never writes one and --secure-delete wipes it. It stays
         # for --secure-backup-dir — those backups are plaintext too, just

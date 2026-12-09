@@ -14,6 +14,7 @@ from unittest import mock
 import pytest
 
 from credactor.config import Config
+from credactor.masking import MASK_FILL, partial_mask
 from credactor.redactor import (
     _derive_env_var_name,
     _final_file_sweep,
@@ -21,6 +22,7 @@ from credactor.redactor import (
     fix_all,
     interactive_review,
 )
+from credactor.scanner import scan_file
 from credactor.utils import preview
 
 # Construct test credentials via concatenation so the tool doesn't self-redact
@@ -2866,3 +2868,267 @@ class TestGuardPins:
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
         interactive_review([finding], os.path.dirname(path), Config(no_backup=True))
         assert '\x1b' not in capsys.readouterr().out
+
+
+class TestMaskModeRedactor:
+    @staticmethod
+    def _h(text: str) -> str:
+        return hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]
+
+    def _gh_token(self) -> tuple[str, str, str]:
+        head = 'ghp_'
+        tail = 'Ue4Io'
+        val = head + 'x9Kq2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2' + tail
+        return val, head, tail[-4:]
+
+    def test_quoted_assignment_keeps_quotes_w1(self, make_file):
+        val, _, _ = self._gh_token()
+        expected_mask, _ = partial_mask(val, 4, 4)
+        assert expected_mask is not None
+        path = make_file('app.py', f'token = "{val}"\n')
+        cfg = Config(replace_mode='mask', no_backup=True)
+        replaced, failed = batch_replace_in_file(path, scan_file(path, config=cfg), cfg)
+        assert (replaced, failed) == (1, 0)
+        line = Path(path).read_text(encoding='utf-8')
+        has_prefix = line.startswith('token = "')
+        has_suffix = line.endswith('"\n')
+        assert has_prefix and has_suffix, 'quotes not preserved'
+        written = line.split('"', 2)[1]
+        assert self._h(written) == self._h(expected_mask)
+
+    @pytest.mark.parametrize(
+        'filename,line_fmt',
+        [
+            ('app.env', 'TOKEN={v}\n'),
+            ('cfg.yaml', 'token: {v}\n'),
+            ('run.sh', 'TOKEN={v}\n'),
+            ('cfg.properties', 'token={v}\n'),
+        ],
+        ids=['env', 'yaml', 'sh', 'properties'],
+    )
+    def test_unquoted_values_w2(self, make_file, filename, line_fmt):
+        val, _, _ = self._gh_token()
+        expected_mask, _ = partial_mask(val, 4, 4)
+        assert expected_mask is not None
+        path = make_file(filename, line_fmt.format(v=val))
+        cfg = Config(replace_mode='mask', no_backup=True)
+        replaced, failed = batch_replace_in_file(path, scan_file(path, config=cfg), cfg)
+        assert (replaced, failed) == (1, 0)
+        actual = Path(path).read_text(encoding='utf-8')
+        expected_line = line_fmt.format(v=expected_mask)
+        assert len(actual) == len(expected_line)
+        assert self._h(actual) == self._h(expected_line)
+
+    def test_embedded_and_prefixed_literals_w4(self, make_file):
+        val, _, _ = self._gh_token()
+        expected_mask, _ = partial_mask(val, 4, 4)
+        assert expected_mask is not None
+        content = (
+            f'auth = "Bearer {val}"\ndoc = """{val}"""\nraw_b = b\'{val}\'\nfmt_s = f"{val}"\n'
+        )
+        path = make_file('forms.py', content)
+        cfg = Config(replace_mode='mask', no_backup=True)
+        findings = scan_file(path, config=cfg)
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert replaced >= 1 and failed == 0
+        out = Path(path).read_text(encoding='utf-8')
+        has_val = val in out
+        assert not has_val, 'secret survived redaction'
+        expected_out = (
+            f'auth = "Bearer {expected_mask}"\n'
+            f'doc = """{expected_mask}"""\n'
+            f"raw_b = b'{expected_mask}'\n"
+            f'fmt_s = f"{expected_mask}"\n'
+        )
+        assert self._h(out) == self._h(expected_out)
+
+    def test_sweep_writes_same_mask_for_copy_w5(self, make_file):
+        val, _, _ = self._gh_token()
+        expected_mask, _ = partial_mask(val, 4, 4)
+        assert expected_mask is not None
+        path = make_file('dup.py', f'first = "{val}"\n# copy: {val}\n')
+        cfg = Config(replace_mode='mask', no_backup=True)
+        replaced, failed = batch_replace_in_file(path, [_mk_finding(path, val, line=1)], cfg)
+        assert (replaced, failed) == (1, 0)
+        out_lines = Path(path).read_text(encoding='utf-8').splitlines()
+        assert self._h(out_lines[0]) == self._h(f'first = "{expected_mask}"')
+        assert self._h(out_lines[1]) == self._h(f'# copy: {expected_mask}')
+
+    def test_sweep_does_not_cut_into_a_mask(self, make_file):
+        # A finding of 4 characters equal to the tail of another value's mask:
+        # the dots count as a word boundary, so the sweep would replace the
+        # mask tail with the sentinel and the next run would rewrite it again.
+        val = 'Zq8Wm3Nx7Kp2' + 'Lr5Tv1Yb4HjK'
+        short = val[-4:]
+        expected_mask, _ = partial_mask(val, 4, 4)
+        assert expected_mask is not None and expected_mask.endswith(short)
+        path = make_file('clash.py', f'a = "{val}"\nb = "{short}"\n')
+        cfg = Config(replace_mode='mask', no_backup=True, min_value_length=4)
+        findings = [_mk_finding(path, val, line=1), _mk_finding(path, short, line=2)]
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (2, 0)
+        out = Path(path).read_text(encoding='utf-8')
+        expected = f'a = "{expected_mask}"\nb = "REDACTED_BY_CREDACTOR"\n'
+        assert self._h(out) == self._h(expected)
+        again, _ = batch_replace_in_file(path, scan_file(path, config=cfg), cfg)
+        assert again == 0
+        assert self._h(Path(path).read_text(encoding='utf-8')) == self._h(expected)
+
+    def test_sweep_still_clears_a_long_copy_next_to_dots(self, make_file):
+        # The mask-span skip must not spare a real copy that happens to sit
+        # next to four dots in the original text.
+        val, _, _ = self._gh_token()
+        expected_mask, _ = partial_mask(val, 4, 4)
+        assert expected_mask is not None
+        path = make_file('dots.py', f'first = "{val}"\n# log: {val}....\n')
+        cfg = Config(replace_mode='mask', no_backup=True)
+        replaced, failed = batch_replace_in_file(path, [_mk_finding(path, val, line=1)], cfg)
+        assert (replaced, failed) == (1, 0)
+        out = Path(path).read_text(encoding='utf-8')
+        assert val not in out, 'copy next to dots survived the sweep'
+        assert self._h(out.splitlines()[1]) == self._h(f'# log: {expected_mask}....')
+
+    def test_unmaskable_and_copy_both_get_sentinel_w6(self, make_file):
+        short_pw = 'x9K#p!'
+        path = make_file('pw.py', f'password = "{short_pw}"\n# copy: {short_pw}\n')
+        cfg = Config(replace_mode='mask', no_backup=True)
+        replaced, failed = batch_replace_in_file(
+            path, [_mk_finding(path, short_pw, 'variable:password', line=1)], cfg
+        )
+        assert (replaced, failed) == (1, 0)
+        out_text = Path(path).read_text(encoding='utf-8')
+        expected_text = 'password = "REDACTED_BY_CREDACTOR"\n# copy: REDACTED_BY_CREDACTOR\n'
+        assert len(out_text) == len(expected_text)
+        assert self._h(out_text) == self._h(expected_text)
+        assert (cfg.mask_masked, cfg.mask_fallback) == (0, 1)
+
+    def test_interactive_approve_and_skip_and_no_leak_w11_l9(
+        self, make_file, monkeypatch, capsys, credactor_caplog
+    ):
+        val1, _, tail1 = self._gh_token()
+        tail2 = 'Kl12'
+        val2 = 'sk_' + 'live_' + 'Ab12Cd34Ef56Gh78Ij90' + tail2
+        expected_mask1, _ = partial_mask(val1, 2, 3)
+        assert expected_mask1 is not None
+        path = make_file('rev.py', f'a = "{val1}"\nb = "{val2}"\n')
+        findings = [_mk_finding(path, val1, line=1), _mk_finding(path, val2, line=2)]
+        cfg = Config(replace_mode='mask', mask_keep_start=2, mask_keep_end=3, no_backup=True)
+        answers = iter(['y', 'n'])
+        monkeypatch.setattr('builtins.input', lambda *_a: next(answers))
+        unresolved = interactive_review(findings, os.path.dirname(path), cfg)
+        assert unresolved == 1
+        out = capsys.readouterr()
+        assert ('a partial mask (up to 2 leading and 3 trailing characters kept)') in out.out
+        assert 'Mask mode: 1 masked, 0 replaced with REDACTED_BY_CREDACTOR' in out.out
+        assert 'Masked values still show part of each secret.' in out.out
+        # L9: neither kept tail nor mask ever appears in terminal output or logs.
+        log_text = '\n'.join(r.getMessage() for r in credactor_caplog.records)
+        for text in (out.out, out.err, log_text):
+            leaked_t1 = tail1 in text
+            leaked_t2 = tail2 in text
+            leaked_fill = MASK_FILL in text
+            assert not leaked_t1, 'kept tail 1 leaked'
+            assert not leaked_t2, 'kept tail 2 leaked'
+            assert not leaked_fill, 'mask filler leaked'
+        lines = Path(path).read_text(encoding='utf-8').splitlines()
+        assert self._h(lines[0]) == self._h(f'a = "{expected_mask1}"')
+        assert self._h(lines[1]) == self._h(f'b = "{val2}"')
+
+    def test_utf16_and_crlf_preserved_w12(self, tmp_path):
+        val, _, _ = self._gh_token()
+        expected_mask, _ = partial_mask(val, 4, 4)
+        assert expected_mask is not None
+        p = tmp_path / 'u16.py'
+        raw_in = b'\xff\xfe' + f'# note\r\ntoken = "{val}"\r\nafter = 1\r\n'.encode('utf-16-le')
+        p.write_bytes(raw_in)
+        cfg = Config(replace_mode='mask', no_backup=True)
+        findings = scan_file(str(p), config=cfg)
+        assert len(findings) == 1
+        replaced, failed = batch_replace_in_file(str(p), findings, cfg)
+        assert (replaced, failed) == (1, 0)
+        raw_out = p.read_bytes()
+        expected_bytes = b'\xff\xfe' + (
+            f'# note\r\ntoken = "{expected_mask}"\r\nafter = 1\r\n'.encode('utf-16-le')
+        )
+        assert len(raw_out) == len(expected_bytes)
+        assert hashlib.sha256(raw_out).hexdigest() == hashlib.sha256(expected_bytes).hexdigest()
+
+    def test_summary_counters_and_verbose_debug_l4_l9_w15_x3(
+        self, make_file, capsys, credactor_caplog
+    ):
+        val, _, tail = self._gh_token()
+        conn = 'postgres' + '://admin:' + 'S3cr3tPa55' + '@db.example.com:5432/app'
+        id_secret = 'client987654' + ':' + 's3cr3t112233445566'
+        missing_val = 'x9Kq2Lm8' + 'Rt4Wv6Yb1Nc3Pd5F'
+        refused_val = 'AKIA' + 'IOSFODNN7EXAMPLE'
+        path = make_file(
+            'mix.py',
+            f'a = "{val}"\n'
+            f'# copy of a: {val}\n'
+            f'dsn = "{conn}"\n'
+            f'pair = "{id_secret}"\n'
+            'other = 1\n'
+            f'ref = "{refused_val}"\n',
+        )
+        refused_finding = _mk_finding(path, refused_val, line=6)
+        refused_finding['refuse_reason'] = 'blocked for test'
+        findings = [
+            _mk_finding(path, val, line=1),
+            _mk_finding(path, conn, 'pattern:connection string', line=3),
+            _mk_finding(path, id_secret, 'external:gitleaks:pair', line=4),
+            _mk_finding(path, missing_val, line=5),
+            refused_finding,
+        ]
+        cfg = Config(replace_mode='mask', no_backup=True, verbose=True)
+        unresolved = fix_all(findings, os.path.dirname(path), cfg)
+        assert unresolved == 2
+        assert (cfg.mask_masked, cfg.mask_fallback) == (1, 2)
+        out = capsys.readouterr()
+        assert (
+            'Mask mode: 1 masked, 2 replaced with REDACTED_BY_CREDACTOR '
+            '(short or not a plain token).'
+        ) in out.out
+        log_text = '\n'.join(r.getMessage() for r in credactor_caplog.records)
+        assert 'mask not applied (not a plain token); sentinel used' in log_text
+        leaked_out = tail in out.out
+        leaked_log = tail in log_text
+        leaked_conn = conn in log_text
+        leaked_pair = id_secret in log_text
+        assert not leaked_out, 'kept tail leaked to stdout'
+        assert not leaked_log, 'kept tail leaked to log'
+        assert not leaked_conn, 'connection string leaked to log'
+        assert not leaked_pair, 'id:secret leaked to log'
+        # X3 / L4: compound values got sentinel.
+        lines = Path(path).read_text(encoding='utf-8').splitlines()
+        assert lines[2] == 'dsn = "REDACTED_BY_CREDACTOR"'
+        assert lines[3] == 'pair = "REDACTED_BY_CREDACTOR"'
+
+    def test_failed_write_does_not_count_toward_mask_summary_w15(self, make_file, monkeypatch):
+        import credactor.redactor as redactor
+
+        val, _, _ = self._gh_token()
+        path = make_file('fail.py', f'a = "{val}"\n')
+        cfg = Config(replace_mode='mask', no_backup=True)
+        monkeypatch.setattr(redactor, '_write_atomic', lambda *_a, **_kw: False)
+        replaced, failed = batch_replace_in_file(path, [_mk_finding(path, val, line=1)], cfg)
+        assert (replaced, failed) == (0, 1)
+        assert (cfg.mask_masked, cfg.mask_fallback) == (0, 0)
+
+    def test_lowered_config_thresholds_do_not_bypass_mask_rules_l7(self, make_file):
+        short_5 = 'q9W2x'
+        path = make_file('low.py', f'password = "{short_5}"\n')
+        cfg = Config(
+            replace_mode='mask',
+            entropy_threshold=0.0,
+            min_value_length=4,
+            no_backup=True,
+        )
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+        actual_text = Path(path).read_text(encoding='utf-8')
+        expected_text = 'password = "REDACTED_BY_CREDACTOR"\n'
+        assert len(actual_text) == len(expected_text)
+        assert self._h(actual_text) == self._h(expected_text)
+        assert (cfg.mask_masked, cfg.mask_fallback) == (0, 1)
