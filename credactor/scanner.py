@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ._log import logger
 from .config import ENTROPY_DEFAULT, MIN_LEN_DEFAULT, Config
+from .masking import is_scanned_partial_mask
 from .patterns import (
     _HEURISTIC_VALUE_LABELS,
     _PEM_KEY_RE,
@@ -166,6 +167,11 @@ def _is_safe_value(
         else (SAFE_VALUES | extra_safe if extra_safe else SAFE_VALUES)
     )
     if cleaned in safe:
+        return True
+
+    # D8: a partial mask written by --replace-with mask, bare or quoted, is
+    # safe, so a masked file re-scans clean at any sensitivity.
+    if is_scanned_partial_mask(raw):
         return True
 
     # Environment variable / template references.

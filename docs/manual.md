@@ -40,7 +40,9 @@ credactor path/to/file.py   # scan one file
 | `--scan-history` | mode | Scan up to 100 commits of git history; **read-only (forces dry-run)** |
 | `--format`, `-f` | output | `text` (default) \| `json` \| `sarif` |
 | `--no-color` | output | Strip ANSI colour from text output |
-| `--replace-with` | replace | `sentinel` (default) \| `env` \| `custom` |
+| `--replace-with` | replace | `sentinel` (default) \| `env` \| `custom` \| `mask` |
+| `--keep-start N` | replace | Max leading chars kept in `mask` mode, `0` to `4` (default `4`) |
+| `--keep-end N` | replace | Max trailing chars kept in `mask` mode, `0` to `4` (default `4`) |
 | `--replacement` | replace | The replacement string for `sentinel`/`custom` |
 | `--no-backup` | replace | Do not create `.bak` backups |
 | `--secure-backup-dir DIR` | replace | Move `.bak` backups into `DIR` |
@@ -168,6 +170,7 @@ Batch-redacts every finding in one pass. Prints a summary and asks for **one**
 confirmation (`Proceed? [y/N]`) before writing. Verified:
 
 - `--fix-all --yes` redacts the secret and exits **0** (no per-finding prompts).
+  With `--replace-with mask`, `--yes` does not answer the mask confirmation.
 - Without `--yes`, a non-TTY stdin (pipe / CI / `</dev/null`) **aborts**. Pass
   `--yes` to proceed unattended.
 - `--fix-all` acts on **every** finding, including false positives (see
@@ -247,6 +250,7 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
 | `sentinel` (default) | `api_key = "REDACTED_BY_CREDACTOR"` | fails loudly at runtime; stays quoted |
 | `env` | `api_key = os.environ["GITHUB_TOKEN"]` | language-aware reference (quotes consumed) |
 | `custom` (+`--replacement X`) | `api_key = "X"` | your own string |
+| `mask` | `api_key = "ghp_....e4Io"` | keeps a few edge chars around `....`; needs terminal confirm |
 
 - **`--replacement` works in `sentinel` mode too**: it overrides the sentinel
   string (verified: `--replacement JUSTREPL` → `api_key = "JUSTREPL"`).
@@ -325,6 +329,79 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   keyword in the key (`api_key_rev`) still wins, and a known-format token (a
   `ghp_` or `AKIA` key, a JWT, a connection string) is cleared under any key,
   so those copies are cleared.
+
+### Partial mask
+
+`--replace-with mask` rewrites a secret as up to `--keep-start` leading
+characters, the fixed filler `....`, and up to `--keep-end` trailing
+characters (default `4` and `4`, capped at `4` per side). Values that do not
+qualify fall back to `REDACTED_BY_CREDACTOR`.
+
+How a value is masked, in order:
+
+1. **Plain token.** Every character must belong to `[A-Za-z0-9_\-+/=.]`.
+   Whitespace, quotes, backslashes, `$`, `:`, `@`, `%`, and non-ASCII text
+   get `REDACTED_BY_CREDACTOR`, so connection strings, `id:secret` pairs,
+   multi-line keys, and passwords with punctuation are fully replaced.
+2. **Length tier.** Trailing `=` padding is stripped first. The remaining
+   length sets the most characters each side may keep:
+
+   | Core length | Max kept per side |
+   |-------------|-------------------|
+   | 24 or more  | 4                 |
+   | 12 to 23    | 2                 |
+   | 8 to 11     | 1                 |
+   | under 8     | `REDACTED_BY_CREDACTOR` |
+
+3. **Short hex.** A value under 24 characters made only of hex digits (including
+   plain decimal digits) gets `REDACTED_BY_CREDACTOR`.
+4. **Entropy.** Shannon entropy must be at least `3.0` bits per character at
+   16 characters or more, or `0.8 * log2(length)` below 16. Repeated patterns
+   such as `passwordpasswordpassword1` get `REDACTED_BY_CREDACTOR`.
+5. **Kept characters.** `--keep-start` and `--keep-end` can only shrink the
+   tier window. Only `[A-Za-z0-9_-]` characters are kept; `+`, `/`, or `.`
+   stops the kept run at the edge. If both sides end up empty, the value gets
+   `REDACTED_BY_CREDACTOR`.
+
+Properties and rules:
+
+- **Confirmation on every write run.** Whenever `--replace-with mask` is about
+  to modify files (either `--fix-all` or interactive review), it prints the
+  tier limits and asks `Keep these fragments in the files? [y/N]:` at a
+  terminal. `--yes` does not answer or skip this prompt, and there is no flag,
+  config key, or environment variable that does. Without a terminal, the run
+  aborts with exit **1**. Mask mode cannot run unattended in a script or
+  pipeline.
+- **Fixed windows and deterministic output.** The mask depends only on the
+  value and the two keep counts, so the same secret gets the same mask across
+  files and runs. Repeated runs with different flags cannot expose more than
+  the tier's first and last characters. If your external store displays the
+  last four characters of each secret, pass `--keep-start 0` to keep only the
+  tail in the file.
+- **CLI only.** Mask mode and the keep counts cannot be set in
+  `.credactor.toml`, so a repository config file cannot weaken `--fix-all`
+  into leaving secret fragments behind.
+- **`--replacement` is ignored.** Passing `--replacement` with `--replace-with
+  mask` logs a warning; non-maskable values always get `REDACTED_BY_CREDACTOR`.
+- **Copy sweep.** Duplicate copies cleared by the sweep get the same mask as
+  their matching value, or `REDACTED_BY_CREDACTOR` if not maskable.
+
+Residual risks to weigh before keeping fragments in files:
+
+- Up to 8 characters of a secret become public in the file. Scan reports
+  already show the first 4 characters; combined with the file, someone holding
+  both sees 4 + 2 characters of a 12-to-23-character secret and 5 of 8
+  characters of an 8-character secret.
+- Human-chosen passwords of letters and digits from 8 characters up (such as
+  `Summer2024` -> `S....4`) pass the entropy rule and are masked unless they
+  hold punctuation or spaces.
+- Short tiers collide more often, especially when provider tokens share a
+  prefix. Identical masks do not prove identical secrets, and different masks
+  do not prove a secret is live.
+- Long dictionary-style values with no spaces are eligible, and their edge
+  characters can hint at words.
+- Secrets already committed stay in git history. Hand-typed values matching
+  `abcd....wxyz` are treated as masks and ignored.
 
 ---
 
@@ -542,7 +619,8 @@ config-driven settings or `[ingest]` sources. Verified keys:
 
 An unknown top-level key is ignored **with a warning** (typo guard: e.g. a
 misspelled `entropy_treshold` does not silently scan at the default
-sensitivity).
+sensitivity). The replacement mode (`sentinel`/`env`/`custom`/`mask`) and
+`--keep-start`/`--keep-end` counts cannot be set in `.credactor.toml`.
 
 ### `--config PATH`
 
@@ -661,9 +739,12 @@ locations. Verified: each of the following yields 0 findings:
 
 - **Safe values:** placeholders (`your_api_key`, `changeme`, `placeholder`,
   `TODO`, `change_this`), the literal strings `test_password` / `mock_api_key` /
-  `fake_secret`, and the sentinel `REDACTED_BY_CREDACTOR`. These match by
+  `fake_secret`, the sentinel `REDACTED_BY_CREDACTOR`, and exact partial-mask
+  shapes (`[A-Za-z0-9_-]{0,4}....[A-Za-z0-9_-]{0,4}` with at least one kept
+  character). These match by
   **value**: a real secret in a variable merely *named* `test_api_key` is still
-  flagged.
+  flagged, and a hand-typed literal like `password = "abcd....wxyz"` is also
+  skipped as a mask shape.
 - **Runtime references** (not hardcoded secrets): env lookups (`${VAR}`,
   `os.getenv("…")`, `process.env.X`), templates (`{{ vault_password }}`), dynamic
   lookups (`config.get()`, `keyring.get_password()`, Vault/SOPS `ENC[AES256_GCM…]`,
@@ -1125,6 +1206,12 @@ Verified rules:
 | `--staged`/`--scan-history` with a **file** target | **rejected, exit 2** (needs a directory) |
 | non-text `--format` in non-CI | reports and exits 1 (no interactive redaction) |
 | non-text `--format` + `--fix-all` | `--fix-all` wins and redacts; stdout carries **only** the JSON/SARIF report, confirmation/summary text goes to stderr; exit 0 when all replaced |
+| `--keep-start` or `--keep-end` without `--replace-with mask` | **rejected, exit 2** |
+| `--replace-with mask --keep-start 0 --keep-end 0` | **rejected, exit 2** |
+| `--replace-with mask` + `--replacement` | warns and ignores `--replacement`; non-maskable values get `REDACTED_BY_CREDACTOR` |
+| `--replace-with mask` + `--ci`/`--dry-run`/`--staged`/`--scan-history` | read-only as usual; warns mask mode has no effect; no confirmation prompt |
+| `--replace-with mask` + `--fix-all --yes` | still asks the mask confirmation at a terminal (`--yes` does not skip it) |
+| `--replace-with mask` (writing) without a terminal | **aborted, exit 1**, no files changed |
 
 ---
 
@@ -1154,6 +1241,11 @@ detail; these are the behaviours most likely to surprise.)
   shared, rotate it, and rewrite history (for example with `git filter-repo`)
   if it must be gone from there too.
 - **`.bak` backups hold plaintext** (use `--secure-delete`/`--secure-backup-dir`).
+- **Partial masks leave edge characters in the file.** Up to 8 characters stay
+  visible (and short-tier masks combined with the first 4 characters in scan
+  reports reveal up to 5 of 8 characters). Alphanumeric passwords of 8 or more
+  characters and space-free phrases are masked too, short tiers can collide,
+  and any string shaped like `abcd....wxyz` is treated as a safe mask.
 - **Narrower provider rule set** than dedicated detectors: some provider formats
   (e.g. SendGrid, Twilio, Slack webhooks) are not natively detected. Pair with
   another scanner via ingestion (Gitleaks, TruffleHog or Betterleaks) for

@@ -874,4 +874,120 @@ CASES: list[Case] = [
         posix_only=True,
         note='skipped when running as root, which can read a mode-0 file',
     ),
+    Case(
+        id='fix-mask-mode',
+        files={
+            'app.py': _t(
+                f'token = "{GITHUB}"\npassword = "{"x9Kq2" + "Lm8Rt"}"\n# repeat: {GITHUB}\n'
+            ),
+            'app.js': _t(f'const stripeKey = "{STRIPE}";\n'),
+            'cfg.yaml': _t(f'jwt_token: {JWT}\n'),
+            'app.env': _t(f'SECRET_TOKEN={HEX}\n'),
+            'run.sh': _t(f'AWS_KEY={AWS}\n'),
+            'settings.xml': _t(f'<setting name="SlackToken" value="{SLACK}"/>\n'),
+        },
+        argv=('--replace-with', 'mask', '--fix-all', '--yes', '--no-backup', '.'),
+        answers=('y',),
+        note='mask mode across file types, length tiers, and stray-copy sweep',
+    ),
+    Case(
+        id='fix-mask-fallbacks',
+        files={
+            'app.py': _t(
+                f'token = "{GITHUB}"\n'
+                f'password = "{PASSWORD}"\n'
+                f'dsn = "{CONN}"\n'
+                f'api_key = "{STRONG}"\n'
+                f'secret_key = "{HEX[:16]}"\n'
+            ),
+            'key.pem': _t(f'{PEM_HEADER}\n{PEM_BODY}\n{PEM_FOOTER}\n'),
+        },
+        argv=('--replace-with', 'mask', '--fix-all', '--yes', '--no-backup', '.'),
+        answers=('y',),
+        note='non-maskable values fall back to REDACTED_BY_CREDACTOR; PEM block refused',
+    ),
+    Case(
+        id='fix-mask-keep-flags',
+        files={'app.py': _t(f'token = "{GITHUB}"\naws = "{AWS}"\n')},
+        argv=(
+            '--replace-with',
+            'mask',
+            '--keep-start',
+            '0',
+            '--keep-end',
+            '2',
+            '--fix-all',
+            '--yes',
+            '--no-backup',
+            '.',
+        ),
+        answers=('y',),
+        note='custom keep-start and keep-end limits',
+    ),
+    Case(
+        id='fix-mask-interactive',
+        files={'app.py': _t(f'token = "{GITHUB}"\naws = "{AWS}"\n')},
+        argv=('--replace-with', 'mask', '--no-backup', '.'),
+        answers=('y', 'y', 'n'),
+        note='mask confirmation first, then approve first finding and skip second',
+    ),
+    Case(
+        id='fix-mask-declined',
+        files={'app.py': _t(f'token = "{GITHUB}"\n')},
+        argv=('--replace-with', 'mask', '--fix-all', '--yes', '--no-backup', '.'),
+        answers=('n',),
+        note='declining the mask prompt exits 1 with files unchanged',
+    ),
+    Case(
+        id='fix-mask-no-tty',
+        files={'app.py': _t(f'token = "{GITHUB}"\n')},
+        argv=('--replace-with', 'mask', '--fix-all', '--yes', '--no-backup', '.'),
+        note='mask mode without a terminal aborts with exit 1 and no file changes',
+    ),
+    Case(
+        id='mask-rescan-clean',
+        files={
+            '.credactor.toml': _t('entropy_threshold = 0.0\n'),
+            'app.py': _t(
+                f'token = "{"ghp_" + "...." + "e4Io"}"\n'
+                f'aws = "{"AK" + "...." + "LE"}"\n'
+                f'short = "{"x" + "...." + "8"}"\n'
+            ),
+        },
+        argv=('--ci', '--replace-with', 'mask', '.'),
+        note='masked tree re-scans clean even at entropy_threshold = 0.0',
+    ),
+    Case(
+        id='ingest-fix-mask',
+        files={
+            'app.py': _t(
+                f'# item_a: {"m7Qp3" + "Xz9Lk2Wv5Nb8Rt4Y"}\n'
+                f'# item_b: {"client_1234" + ":" + "s3cr3t99887766"}\n'
+            ),
+            'gl.json': _gitleaks(
+                [
+                    _gl('generic-api-key', 'app.py', 1, 'm7Qp3' + 'Xz9Lk2Wv5Nb8Rt4Y'),
+                    _gl('generic-api-key', 'app.py', 2, 'client_1234' + ':' + 's3cr3t99887766'),
+                ]
+            ),
+        },
+        argv=(
+            '--from-gitleaks',
+            'gl.json',
+            '--replace-with',
+            'mask',
+            '--fix-all',
+            '--yes',
+            '--no-backup',
+            '.',
+        ),
+        answers=('y',),
+        note='ingested maskable token is masked; id:secret pair gets sentinel',
+    ),
+    Case(
+        id='mask-flag-errors',
+        files={'app.py': _t('x = 1\n')},
+        argv=('--keep-end', '2', '.'),
+        note='--keep-end without --replace-with mask exits 2',
+    ),
 ]

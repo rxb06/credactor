@@ -134,6 +134,32 @@ Language-aware: `.js` and `.ts` get `process.env["AWS_ACCESS_KEY"]`, `.go` gets 
 
 Env mode writes the lookup, not the import: the Python "After" above only runs if the file already has `import os`, so add it (or your language's equivalent) if it is missing. The env-var name comes from the finding: a recognised provider key (the `AKIA…` pattern) maps to its canonical name (`AWS_ACCESS_KEY`), while a plain credential variable keeps its own name (`DB_PASSWORD`).
 
+### Partial masks (`--replace-with mask`)
+
+Keep a few leading and trailing characters of each token so you can match placeholders back to an external secret store (add `--keep-start 0` if your store already shows the last four characters):
+
+```bash
+credactor --replace-with mask --fix-all /path/to/project
+```
+
+Before:
+
+```python
+GITHUB_TOKEN = "ghp_…e4Io"
+AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
+DB_PASSWORD = "Summer2024!"
+```
+
+After:
+
+```python
+GITHUB_TOKEN = "ghp_....e4Io"
+AWS_KEY = "AK....LE"
+DB_PASSWORD = "REDACTED_BY_CREDACTOR"
+```
+
+Mask mode asks for terminal confirmation on every run that writes files, and `--yes` does not skip that prompt.
+
 ## 5. Pre-commit hook
 
 Scan only staged files:

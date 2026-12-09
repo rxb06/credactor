@@ -1,0 +1,31 @@
+{
+ "argv": [
+  "--replace-with",
+  "mask",
+  "--fix-all",
+  "--yes",
+  "--no-backup",
+  "."
+ ],
+ "case": "fix-mask-no-tty",
+ "exit": 1,
+ "findings": {
+  "app.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "b8498412b57d7cac",
+    "raw": "token = \"<v:b8498412b57d7cac>\"",
+    "severity": "critical",
+    "type": "pattern:GitHub token",
+    "value": "b8498412b57d7cac"
+   }
+  ]
+ },
+ "log": [],
+ "note": "mask mode without a terminal aborts with exit 1 and no file changes",
+ "reported": true,
+ "tree_after": {
+  "app.py": "30554564a7e545d0"
+ }
+}

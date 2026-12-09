@@ -16,6 +16,7 @@ from . import __version__
 from ._log import configure as _configure_log
 from ._log import logger
 from .config import Config, ConfigError, apply_config_file, load_config_file
+from .masking import MASK_MAX_KEEP, MASK_TIERS
 from .redactor import fix_all, interactive_review
 from .report import json_report, print_gitignore_skipped, print_report, sarif_report
 from .scanner import scan_file
@@ -177,13 +178,36 @@ def build_parser() -> argparse.ArgumentParser:
     replace = parser.add_argument_group('replacement and backup')
     replace.add_argument(
         '--replace-with',
-        choices=['sentinel', 'env', 'custom'],
+        choices=['sentinel', 'env', 'custom', 'mask'],
         default='sentinel',
         dest='replace_mode',
         help='replacement strategy: '
         'sentinel = REDACTED_BY_CREDACTOR (fails loudly at runtime), '
         'env = language-aware env var lookup (e.g. os.environ["KEY"]), '
-        'custom = your own string via --replacement',
+        'custom = your own string via --replacement, '
+        'mask = keep a few leading and trailing characters of the value around "....", '
+        'for values of 8 characters or more; asks for confirmation at a terminal on every '
+        'run, which --yes does not skip (see --keep-start, --keep-end)',
+    )
+    replace.add_argument(
+        '--keep-start',
+        type=int,
+        choices=range(0, MASK_MAX_KEEP + 1),
+        default=None,
+        metavar='N',
+        help='with --replace-with mask: most leading characters of each secret to keep, '
+        '0 to 4 (default 4); shorter values keep fewer: at most 2 under 24 characters, '
+        '1 under 12',
+    )
+    replace.add_argument(
+        '--keep-end',
+        type=int,
+        choices=range(0, MASK_MAX_KEEP + 1),
+        default=None,
+        metavar='N',
+        help='with --replace-with mask: most trailing characters of each secret to keep, '
+        '0 to 4 (default 4); shorter values keep fewer: at most 2 under 24 characters, '
+        '1 under 12',
     )
     replace.add_argument(
         '--replacement',
@@ -360,6 +384,8 @@ def _config_from_args(args: argparse.Namespace) -> Config:
         fail_on_error=args.fail_on_error,
         verbose=args.verbose,
         replace_mode=args.replace_mode,
+        mask_keep_start=MASK_MAX_KEEP if args.keep_start is None else args.keep_start,
+        mask_keep_end=MASK_MAX_KEEP if args.keep_end is None else args.keep_end,
         output_format=args.output_format,
         target=args.target,
         config_path=args.config,
@@ -461,6 +487,74 @@ def _validate_invocation(config: Config) -> None:
             '--replace-with env changes string literals to function calls. '
             'Ensure environment variables are set before running the modified code.',
         )
+
+
+def _validate_mask_flags(args: argparse.Namespace, config: Config) -> None:
+    """Validate mask-mode flags after config load and invocation normalization."""
+    if (args.keep_start is not None or args.keep_end is not None) and config.replace_mode != 'mask':
+        _fatal('--keep-start and --keep-end only apply with --replace-with mask.')
+    if config.replace_mode != 'mask':
+        return
+    if config.mask_keep_start == 0 and config.mask_keep_end == 0:
+        _fatal(
+            '--keep-start 0 with --keep-end 0 keeps nothing. '
+            'Drop --replace-with mask to use the sentinel.'
+        )
+    if config.ci_mode or config.dry_run or config.staged_only or config.scan_history:
+        logger.warning('--replace-with mask has no effect in a read-only run.')
+
+
+def _confirm_mask(config: Config) -> None:
+    """Show the mask-mode warning and require terminal confirmation (D13)."""
+    if config.replace_mode != 'mask':
+        return
+    out = sys.stdout if config.output_format == 'text' else sys.stderr
+    rows = [
+        (
+            f'{lo} characters or more'
+            if i == 0
+            else f'{lo} to {MASK_TIERS[i - 1][0] - 1} characters',
+            keep,
+        )
+        for i, (lo, keep) in enumerate(MASK_TIERS)
+    ]
+    width = max(len(label) for label, _ in rows)
+    print(
+        '\n  WARNING: mask mode does not fully redact. Part of each secret stays in the file.',
+        file=out,
+    )
+    for label, keep in rows:
+        print(f'    {label:<{width}} : up to the first {keep} and last {keep} stay', file=out)
+    print(
+        f'  This run: --keep-start {config.mask_keep_start}, --keep-end {config.mask_keep_end}.',
+        file=out,
+    )
+    print(
+        '  Anyone who can read the files can read those characters. For a short value,',
+        file=out,
+    )
+    print(
+        '  together with the 4 characters the scan report shows, that can be most of it.',
+        file=out,
+    )
+    print('  Rotate every secret that was ever committed or shared.', file=out)
+    print('  To remove secrets completely, run without --replace-with mask.', file=out)
+    if sys.stdin is None or not sys.stdin.isatty():
+        print(
+            '  Aborted: --replace-with mask asks for confirmation on every run and needs a '
+            'terminal. --yes does not answer it.',
+            file=out,
+        )
+        sys.exit(1)
+    try:
+        print('  Keep these fragments in the files? [y/N]: ', end='', file=out, flush=True)
+        answer = input().strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        print('\n  Aborted. No files were changed.', file=out)
+        sys.exit(1)
+    if answer not in ('y', 'yes'):
+        print('  Aborted. No files were changed.', file=out)
+        sys.exit(1)
 
 
 def _validate_replacement(config: Config) -> None:
@@ -835,6 +929,7 @@ def _main_inner(argv: list[str] | None = None) -> None:
     # .credactor.toml [ingest] table can't slip past the --scan-history/ingest
     # rejection (mirrors the post-config _validate_replacement / H5 check below).
     _validate_invocation(config)
+    _validate_mask_flags(args, config)
     # SR-16: a report named in the config file's [ingest] table is applied like
     # one given as a flag. Before a run that can write, say which, so an entry
     # that came in with the repository does not act unseen. This runs after
@@ -862,6 +957,11 @@ def _main_inner(argv: list[str] | None = None) -> None:
             logger.warning(
                 '--replacement has no effect with --replace-with env; '
                 'env mode generates language-aware references, not a fixed string.',
+            )
+        elif config.replace_mode == 'mask':
+            logger.warning(
+                '--replacement has no effect with --replace-with mask; '
+                'values that cannot be masked get REDACTED_BY_CREDACTOR.',
             )
         config.custom_replacement = args.replacement
 
@@ -894,6 +994,7 @@ def _main_inner(argv: list[str] | None = None) -> None:
         sys.exit(1)
 
     if config.fix_all:
+        _confirm_mask(config)
         unresolved = _handle_fix_all(findings, target, config, allowlist)
         sys.exit(1 if unresolved > 0 else 0)
 
@@ -911,5 +1012,6 @@ def _main_inner(argv: list[str] | None = None) -> None:
             'report, or --fix-all --yes to redact unattended.',
         )
         sys.exit(1)
+    _confirm_mask(config)
     unresolved = interactive_review(findings, target, config, allowlist)
     sys.exit(1 if unresolved > 0 else 0)

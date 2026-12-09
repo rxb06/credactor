@@ -41,6 +41,16 @@ In CI on a pull request, `.credactor.toml`, `.credactorignore` and inline marker
 
 ## Hardening Measures
 
+### Unreleased (partial mask mode)
+
+- **Tiered length limits, short-hex exclusion, and entropy floor (D4).** Only plain `[A-Za-z0-9_\-+/=.]` tokens of at least 8 characters (after stripping trailing `=` padding) are masked: at most 4 characters per side at 24+ characters, 2 at 12 to 23, and 1 at 8 to 11. Values under 8 characters, hex-only or digit-only values under 24 characters, low-entropy values, and non-token strings fall back to `REDACTED_BY_CREDACTOR`. Thresholds are fixed constants in code and unaffected by `.credactor.toml`.
+- **Safe kept-character allowlist (D5).** Kept edge characters are restricted to `[A-Za-z0-9_-]` so attacker-controlled file or report text cannot close quotes, start escapes, or trigger shell expansion.
+- **Fixed length-keyed windows (D6).** The head and tail windows depend only on the value's length. `--keep-start` and `--keep-end` only shrink them, so repeated runs with different flags cannot reveal additional positions beyond the tier cap.
+- **CLI-only configuration (D7).** `--replace-with mask`, `--keep-start`, and `--keep-end` have no `.credactor.toml` keys, preventing a repository config file from switching `--fix-all` to partial masking.
+- **Exact mask shape recognition (D8).** Only exact `[A-Za-z0-9_-]{0,4}....[A-Za-z0-9_-]{0,4}` shapes (with at least one kept character) are treated as safe on re-scan, preventing real secrets from hiding inside mask-like syntax while keeping masked files clean at any sensitivity.
+- **No terminal or log exposure of masks or tails (D10).** Prompts, summaries, reports, and `--verbose` debug logs never print the mask or kept tail.
+- **Mandatory terminal confirmation (D13).** Every writing run in mask mode prints the tier limits and asks for explicit `y`/`yes` confirmation at a terminal. `--yes`, config files, and environment variables cannot skip or answer it, and non-TTY runs abort with exit 1.
+
 ### v2.7.5 (output, gate, ingestion, write path and supply chain hardening)
 
 - **SEC-41: GitHub Action isolation.** The install step runs from `$RUNNER_TEMP`, and every python invocation in the action uses isolated mode (`-I`), so the current directory is never on `sys.path` and only the installed pip and the standard library can be imported. The `credactor` console script is called directly, since a console script puts its own `bin/` directory first on `sys.path`, not the current directory. Pinned by the `action-selftest` CI job.
@@ -245,3 +255,4 @@ These checks show that what is published matches the source committed at the rel
 - **String concatenation bypass:** `api_key = "sk_live_" + "rest"` evades detection. This is an architectural limitation of line-by-line scanning.
 - **Simplified `.gitignore` matching:** a negation line (`!pattern`) is ignored, so a file it re-includes stays skipped, and `*` in a pattern also matches across `/`. Either can leave a file that git would commit out of a directory scan. Scan such a file directly, or check the text report's list of files skipped by `.gitignore`.
 - **JSON excluded from directory scans:** `.json` files are skipped during a directory/recursive scan unless `--scan-json` is passed. This is intentional, to reduce false positives from API response data. A `.json` file named explicitly as the scan target is still scanned.
+- **Partial mask residual risks:** `--replace-with mask` leaves up to 8 characters of each masked secret in the file. Because scan reports already show the first 4 characters, combining a report with a masked file exposes 4 + 2 characters of a 12-to-23-character secret and 5 of 8 characters of an 8-character secret. Alphanumeric human-chosen passwords from 8 characters up and space-free dictionary phrases are eligible for masking, short tiers collide more often, git history keeps previously committed secrets, and hand-typed literals matching `abcd....wxyz` are treated as safe masks.

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ._log import logger
+from .masking import MASK_MAX_KEEP
 from .utils import is_within_root
 
 # Single source of truth for the two numeric thresholds — referenced by the
@@ -73,8 +74,10 @@ class Config:
     no_color: bool = False
     fail_on_error: bool = False
     verbose: bool = False
-    replace_mode: str = 'sentinel'  # 'sentinel' | 'env' | 'custom'
+    replace_mode: str = 'sentinel'  # 'sentinel' | 'env' | 'custom' | 'mask'
     custom_replacement: str = DEFAULT_REPLACEMENT
+    mask_keep_start: int = MASK_MAX_KEEP
+    mask_keep_end: int = MASK_MAX_KEEP
     output_format: str = 'text'  # 'text' | 'json' | 'sarif'
     target: str = '.'
     config_path: str | None = None
@@ -82,6 +85,8 @@ class Config:
     from_trufflehog: str | None = None
     from_betterleaks: str | None = None
     backup_warn_shown: bool = False
+    mask_masked: int = 0
+    mask_fallback: int = 0
     # Run state like the field above, kept here until it moves to a per-run
     # tally: the open --secure-backup-dir warning is printed once per run, and
     # a copy the sweep keeps is reported once however many sweeps see it.
@@ -99,8 +104,16 @@ class Config:
             raise ValueError(
                 f'min_value_length must be in [{lo_m}, {hi_m}], got {self.min_value_length}'
             )
-        if self.replace_mode not in ('sentinel', 'env', 'custom'):
-            raise ValueError(f'replace_mode must be sentinel|env|custom, got {self.replace_mode!r}')
+        if self.replace_mode not in ('sentinel', 'env', 'custom', 'mask'):
+            raise ValueError(
+                f'replace_mode must be sentinel|env|custom|mask, got {self.replace_mode!r}'
+            )
+        for field_name in ('mask_keep_start', 'mask_keep_end'):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, int) or not 0 <= val <= MASK_MAX_KEEP:
+                raise ValueError(
+                    f'{field_name} must be an integer in [0, {MASK_MAX_KEEP}], got {val!r}'
+                )
         if self.output_format not in ('text', 'json', 'sarif'):
             raise ValueError(f'output_format must be text|json|sarif, got {self.output_format!r}')
 

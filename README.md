@@ -285,6 +285,7 @@ and the threat model is in the
 | `sentinel` (default) | `"REDACTED_BY_CREDACTOR"` | You want anything still using the secret to fail loudly |
 | `env` | `os.environ["DB_PASSWORD"]` | The value should come from the environment |
 | `custom` | `"<your marker>"` via `--replacement` | You have your own convention |
+| `mask` | `"ghp_....e4Io"` | You need to identify which stored secret belongs in each variable |
 
 Env mode writes the lookup in the file's language: `os.environ[…]` in Python,
 `process.env[…]` in JavaScript and TypeScript, `ENV[…]` in Ruby, and the native
@@ -297,6 +298,12 @@ fails to validate; use the sentinel for both. The name comes from the finding:
 so an AWS key becomes `AWS_ACCESS_KEY` whatever the variable was called. Where
 a lookup would break the code (inside a larger string, say), the sentinel is
 used instead.
+
+Mask mode (`--replace-with mask`) keeps at most 4 characters per side (2 under
+24 characters, 1 under 12, and `REDACTED_BY_CREDACTOR` under 8 or for short hex,
+low-entropy, or non-token values), tuned with `--keep-start` and `--keep-end`.
+It asks for terminal confirmation on every writing run (`--yes` does not skip
+it), and masked values re-scan clean.
 
 ## Suppress false positives
 
