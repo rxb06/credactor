@@ -137,7 +137,10 @@ report's finding count) and closes with a `Summary: X replaced | Y skipped |
 Z total` block plus a rotate-credentials reminder; the first approval also
 prints a `[WARN] Plaintext backup created…` pointer at
 `--secure-delete`/`--secure-backup-dir`. Answering `y` on a **private key
-block** finding is refused (see [Multi-line findings](#multi-line-findings)) and counts as failed.
+block** finding is refused (see [Multi-line findings](#multi-line-findings)):
+it prints `-> Replacement failed -- skipping.`, is counted under `skipped` in
+the summary (`--fix-all` labels the same refusal `failed`), and the run
+exits 1.
 
 ### `--dry-run`
 
@@ -275,7 +278,11 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   prefix such as `b"…"`, `r"…"` or `f"…"`. Inserting a code expression there
   would break the code,
   so the value becomes
-  `REDACTED_BY_CREDACTOR` instead. This sentinel fallback applies to the
+  `REDACTED_BY_CREDACTOR` instead. A connection URL falls back only when the
+  quoted string holds more than the URL (`"connect postgresql://…"`). When the
+  URL is the whole quoted value, as in `conn = "postgresql://…"`, the finding
+  is a standalone assignment and becomes `os.environ["CONNECTION_STRING"]`.
+  This sentinel fallback applies to the
   **language file types**, whose env reference is a code expression:
   `os.environ[…]` in `.py`, `process.env[…]` in `.js`/`.ts`/`.jsx`/`.tsx`,
   `ENV[…]` in `.rb`, `os.Getenv(…)` in `.go`, `System.getenv(…)` in
@@ -512,7 +519,11 @@ credactor --ci -f sarif . > results.sarif
 Searched in the target directory and up to **5 parent directories**, stopping
 at the project root. The **nearest** file found wins and is the only one
 loaded (no merging with parent configs). A config discovered **outside** the
-project root is refused unless passed explicitly with `--config`. Under
+project root is refused unless passed explicitly with `--config`. The project
+root is the nearest ancestor directory that holds `.git`. With no `.git` above
+the target, the target directory itself is the root, so a `.credactor.toml` in
+a parent directory is found, refused with an `[ERROR]` naming it, and the scan
+runs on defaults. Under
 `--ci` an outside-root config is always refused, and when it was named explicitly via `--config`, the
 refusal is **fatal, exit 2** (like a missing or unparseable `--config`): a CI
 gate must never silently fall back to defaults when the pipeline expected
@@ -544,6 +555,12 @@ TOML) is a **fatal error, exit 2**; it is never silently ignored. (A
 warns and the scan falls back to defaults, so a stray broken config elsewhere
 in the tree never aborts a scan.)
 
+Valid TOML with a bad value is not fatal. An `entropy_threshold` or
+`min_value_length` of the wrong type or outside its range prints a `[WARN]`
+and the default is used, for a discovered config and for `--config` alike,
+including under `--ci`. An unsafe `replacement` value is the exception: it
+exits 2.
+
 ### `--scan-json`
 
 `.json` files are **not scanned by default** (high false-positive rate from API
@@ -559,7 +576,9 @@ During a directory walk only these extensions are read:
 `.conf` `.config` `.properties` `.xml` `.pem` `.key` `.crt` `.txt`
 
 plus SSH / private-key files matched by name (`id_rsa`, `id_dsa`, `id_ecdsa`,
-`id_ed25519`). `.json` is read only with `--scan-json` (in directory walks and
+`id_ed25519`) and a file named exactly `env` (no leading dot, no extension;
+`env.local` is not scanned). `.json` is read only with `--scan-json` (in
+directory walks and
 `--staged` alike). A file named **directly** on the command line is scanned
 even if its extension is not in this list.
 
@@ -737,7 +756,7 @@ credactor --from-betterleaks bl.json --dry-run .
 > report. Two further rules: generate the report **without** Betterleaks'
 > `--redact` flag (see [Stale reports](#stale-reports)), and note that
 > `--validation` is opt-in and makes live provider API calls, so a plain
-> `betterleaks dir` stays offline. Verified against Betterleaks 1.8.1.
+> `betterleaks dir` stays offline. Verified against Betterleaks 1.8.1 and 1.10.1.
 
 Verified behaviour and **requirements**:
 
@@ -779,7 +798,9 @@ Verified behaviour and **requirements**:
   digits, `.`, `_` or `-`, at most 64 characters) is reported as `unknown`, and
   the run warns with the count; the finding itself is kept. A secret value
   that appears in a type is masked there like anywhere else. Severity maps from a per-rule table for Gitleaks (with a
-  `Tags` override); for TruffleHog, `Verified: true` is always **critical**.
+  `Tags` override: a tag that names a severity level, `critical`, `high`,
+  `medium` or `low` in any case, sets the severity, and every other tag is
+  ignored); for TruffleHog, `Verified: true` is always **critical**.
 - **Betterleaks severity** comes from the same per-rule table and the same
   `Tags` override as Gitleaks, because Betterleaks inherits the Gitleaks rule
   ids. A report produced with Betterleaks' opt-in `--validation` pass carries
@@ -903,7 +924,7 @@ Verified behaviour and **requirements**:
   this is specific to Betterleaks' broader password rule. Suppress it with a
   `betterleaks:allow` comment on the line, a `.betterleaksignore` entry, or a
   `--replacement` value Betterleaks does not match. Verified against Betterleaks
-  1.8.1: the ingest, redact and native re-scan steps all pass; only the
+  1.8.1 and 1.10.1: the ingest, redact and native re-scan steps all pass; only the
   Betterleaks re-scan reports the sentinel.
 
 ### Stale reports
@@ -1027,20 +1048,25 @@ Tested ranges (report schemas verified identical on every consumed field):
 |---|---|---|
 | Gitleaks | **8.18.4 to 8.27.2** | top-level array; `RuleID`, `File` (+`SymlinkFile` override), `StartLine`, `Secret`, `Match`, `Tags`, `Commit` |
 | TruffleHog | **3.88.1 to 3.97.0** | per-line object; `Raw`, `DetectorName`, `Verified`, `SourceMetadata.Data.Filesystem.{file,line}`, `.Git.{file,line,commit}` |
-| Betterleaks | **1.8.1** (one version, not a range) | top-level array **or `null`**; `RuleID`, `Attributes` (`path`, `fs.symlink`, `git.sha`, `resource`), `StartLine`, `Secret`, `Match`, `Tags`, `ValidationStatus`, `ComponentSets` (counted, not ingested), plus the deprecated `File`/`SymlinkFile`/`Commit` mirrors |
+| Betterleaks | **1.8.1 and 1.10.1** (two versions, not a range) | top-level array **or `null`**; `RuleID`, `Attributes` (`path`, `fs.symlink`, `git.sha`, `resource`), `StartLine`, `Secret`, `Match`, `Tags`, `ValidationStatus`, `ComponentSets` (counted, not ingested), plus the deprecated `File`/`SymlinkFile`/`Commit` mirrors |
 
 Newer versions with additional JSON fields are ingested with the unknown
 fields ignored. Note: TruffleHog **self-updates by default**, so pass
 `--no-update` in CI or anywhere a version is pinned.
 
-Betterleaks is stated as a single tested version rather than a range because
-it releases frequently: treat a newer release as unverified until a report
-from it has ingested cleanly.
+Betterleaks is stated as individual tested versions rather than a range
+because it releases frequently: treat any other release as unverified until a
+report from it has ingested cleanly. The test suite's fixtures follow the
+1.8.1 record shape; 1.10.1 was checked by hand with a live `betterleaks dir`
+report.
 
 The ingestion test suite (`tests/test_ingest.py`) runs in CI on Linux and
 Windows with Python 3.11 to 3.13. End-to-end runs against real scanner reports
 were checked by hand on Linux with CPython 3.11 to 3.14, with the same outcomes
-and exit codes on each version. macOS has not been checked.
+and exit codes on each version. On macOS the Betterleaks cycle (scan, ingest,
+redact, native re-scan) was checked by hand with CPython 3.14 and Betterleaks
+1.10.1, with the same outcomes and exit codes. Real Gitleaks and TruffleHog
+reports have not been checked on macOS.
 
 > Marginal value: Credactor redacts the **union** of (its native findings + the
 > ingested ones). A secret only a *third* tool detects is not redacted, so pair
