@@ -3645,8 +3645,9 @@ class TestConnectionStringPartsAreGated:
         assert f'@db.internal/app?{key}=REDACTED_BY_CREDACTOR&k=' in after
         assert 'sslmode=require' in after
 
-    def test_sweep_stays_linear_with_many_url_parts(self, make_file):
+    def test_sweep_stays_linear_with_many_url_parts(self, make_file, monkeypatch):
         import random
+        import re
 
         rng = random.Random(3)
         rows = []
@@ -3654,12 +3655,25 @@ class TestConnectionStringPartsAreGated:
             pw = 'Pw' + _rand(rng, self._ALNUM, 14)
             tok = 'ghp_' + _rand(rng, self._ALNUM, 36)
             rows.append(f'url{i} = "postgres://admin:{pw}@db{i}.example.com/app?k={tok}"\n')
-        path = make_file('many.py', ''.join(rows))
+        content = ''.join(rows)
+        path = make_file('many.py', content)
         cfg = Config(no_backup=True)
         findings = scan_file(path, config=cfg)
         assert len(findings) == 4000
-        start = time.monotonic()
+        # The sweep compiles the file-wide alternation once, not once per line
+        # with a URL part. Count the pattern text compiled rather than timing
+        # it, so a slow CI runner cannot fail the test.
+        compiled = []
+        real_compile = re.compile
+
+        def counting_compile(pattern, flags=0):
+            if isinstance(pattern, str):
+                compiled.append(len(pattern))
+            return real_compile(pattern, flags)
+
+        monkeypatch.setattr(re, 'compile', counting_compile)
         batch_replace_in_file(path, findings, cfg)
-        assert time.monotonic() - start < 5
+        monkeypatch.undo()
+        assert sum(compiled) < 2 * len(content)
         after = Path(path).read_text(encoding='utf-8')
         assert after.count('REDACTED_BY_CREDACTOR') == 4000
