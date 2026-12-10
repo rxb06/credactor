@@ -543,10 +543,11 @@ def scan_line(
                 )
             )
 
-    def accept_part(value: str, key: str) -> bool:
+    def accept_part(value: str, key: str, weak: bool = False) -> bool:
         """Whether a value cut out of a connection string passes the same
         checks an assignment of it to *key* would (length, entropy floor,
-        safe values and placeholders, allowlist)."""
+        safe values and placeholders, allowlist). With *weak*, the length and
+        entropy checks are left out."""
         floor = (
             min(ent_threshold, PASSWORD_ENTROPY_FLOOR)
             if _is_password_family(key)
@@ -556,10 +557,11 @@ def scan_line(
             _evaluate_candidate(
                 value,
                 min_len=min_len,
-                floor=floor,
+                floor=0.0 if weak else floor,
                 filepath=filepath,
                 lineno=lineno,
                 allowlist=allowlist,
+                allow_short=weak,
                 safe_values=safe_set,
             )
             is not None
@@ -618,11 +620,34 @@ def _dedup_findings(
     return [candidates[k[2]][2] if k[3] is None else k[3] for k in kept]
 
 
+# Text that stands in for a password in code or docs and is not one: a printf
+# field (%s, %-10s), a run of one mask character (****, xxxx), or a name in a
+# format field or brackets ({pw}, {}, %(pw)s, <password>, [password]).
+# Replacing it would change the code. A bracketed name counts only when the
+# name itself would not pass as a password, so {Tr0ub4dor&3} is still taken.
+_PRINTF_OR_MASK_RE = re.compile(r'%[-#0 +]?\d{0,3}(?:\.\d{1,3})?[sdifrxX]|([*xX#._-])\1*')
+_NAMED_PLACEHOLDER_RE = re.compile(
+    r'\{(?P<a>[A-Za-z_][\w.]{0,63})?\}|%\((?P<b>[A-Za-z_]\w{0,63})\)[sdifr]'
+    r'|<(?P<c>[A-Za-z_][\w .-]{0,63})>|\[(?P<d>[A-Za-z_][\w .-]{0,63})\]'
+)
+
+
+def _is_password_placeholder(password: str, accept: Callable[..., bool]) -> bool:
+    """Whether a URL password is a placeholder in code or docs, not a secret."""
+    if _PRINTF_OR_MASK_RE.fullmatch(password):
+        return True
+    m = _NAMED_PLACEHOLDER_RE.fullmatch(password)
+    if m is None:
+        return False
+    name = m.group('a') or m.group('b') or m.group('c') or m.group('d') or ''
+    return not accept(name, 'password')
+
+
 def _connection_secret_parts(
     start: int,
     finding: Finding,
     kept_spans: list[tuple[int, int]],
-    accept: Callable[[str, str], bool],
+    accept: Callable[..., bool],
 ) -> list[tuple[int, int, Finding]]:
     """The password and query values of a connection-string finding that
     starts at *start*, as narrower findings.
@@ -631,8 +656,10 @@ def _connection_secret_parts(
     is used only when it overlaps no kept span and its first occurrence on the
     line is its own position: the redactor replaces a native value at its first
     occurrence, so a password that also appears earlier on the line
-    (``admin:admin@``) is taken as the whole ``user:password`` instead. Parts
-    are marked ``no_sweep``: they replace only where found.
+    (``admin:admin@``) is taken as the whole ``user:password`` instead. A
+    password too short or too plain for those checks, but not a placeholder,
+    is taken with the scheme and user name in front of it. Parts are marked
+    ``no_sweep``: they replace only where found.
     """
     if finding['type'] != 'pattern:connection string':
         return []
@@ -655,9 +682,32 @@ def _connection_secret_parts(
         return True
 
     m = _CONN_USERINFO_RE.search(url)
-    password_ok = m is not None and accept(m.group('password'), 'password')
-    if m is not None and password_ok and not take(m.group('password'), m.start('password')):
-        take(m.group('userinfo'), m.start('userinfo'))
+    if m is not None:
+        password = m.group('password')
+        if not _is_password_placeholder(password, accept):
+            strong = accept(password, 'password')
+            alone = strong and (
+                take(password, m.start('password'))
+                or take(m.group('userinfo'), m.start('userinfo'))
+            )
+            # A short or low-entropy password (or one whose text appears
+            # earlier on the line) is still the URL's credential. It goes with
+            # the scheme and user name, so a report's preview (the first
+            # characters) shows the scheme and not the password. If that text
+            # also appears earlier on the line (the same credentials in two
+            # URLs), the URL up to the first kept finding in it is used, which
+            # holds the host and is unique.
+            if (
+                not alone
+                and (strong or accept(password, 'password', True))
+                and not take(url[: m.end('password')], 0)
+            ):
+                cut = min(
+                    (ks - start for ks, _ke in kept_spans if start <= ks < start + len(url)),
+                    default=len(url),
+                )
+                if cut >= m.end('password'):
+                    take(url[:cut], 0)
     for q in _URL_PARAM_RE.finditer(url):
         key = q.group('key')
         # Any key: the whole URL would otherwise have been redacted, so a

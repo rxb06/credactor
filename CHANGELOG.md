@@ -61,7 +61,10 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   token was reported and redacted, and `--fix-all` left the password in the
   file. The password and the query values (`client_secret=`, `signature=`
   and so on, except hash fields) are now findings of their own when they pass
-  the usual checks (length, entropy, placeholders, `.credactorignore`). They are
+  the usual checks (length, entropy, placeholders, `.credactorignore`). A
+  shorter or plainer password is replaced with the scheme and user name in
+  front of it, so no report shows its first characters. Placeholders such as
+  `${DB_PASS}`, `{pw}` or `****` are left. They are
   replaced where found (with the sentinel under `--replace-with env`), not
   swept from the rest of the file unless they are also reported on their own,
   and the rest of the URL is kept.

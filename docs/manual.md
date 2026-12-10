@@ -1270,12 +1270,16 @@ detail; these are the behaviours most likely to surprise.)
   as `PAY_TOKEN=EAAA…`, is left to the variable-name and entropy checks.
 - **URL passwords next to a provider token.** When a credentialed URL also
   holds a provider token, the password and the query values are reported on
-  their own only if they pass the usual checks (at least `min_value_length`
-  characters, the entropy floor, not a placeholder such as `${DB_PASS}` or
-  `****`). A short or weak password there is left as is, and so are values
-  under hash keys such as `sha=` or `commit=`.
-  With `--replace-with env` these values take the sentinel, since one
-  variable cannot stand for a piece of a URL.
+  their own. A password that passes the usual checks (at least
+  `min_value_length` characters, the entropy floor) is replaced alone. A
+  shorter or plainer one is replaced together with the scheme and user name
+  (`postgres://admin:admin1`), so a report's preview shows the scheme and not
+  the start of the password. Template references and placeholders (`${DB_PASS}`,
+  `{pw}`, `%s`, `<password>`, `****`) are left, as are query values under hash
+  keys such as `sha=` or `commit=`. When the token is the URL's user name, a
+  short or plain password after it is left. With `--replace-with env` these
+  values take the sentinel, since one variable cannot stand for a piece of a
+  URL.
 - **Overlap-tail artifacts.** When any scanner (native or ingested) reports a
   shorter substring of a longer on-disk secret (overlapping rules, or a
   connection string truncated at the port), redacting the substring leaves a

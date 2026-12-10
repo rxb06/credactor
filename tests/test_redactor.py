@@ -3,6 +3,7 @@
 import errno
 import hashlib
 import os
+import random
 import shutil
 import stat
 import sys
@@ -3427,9 +3428,21 @@ class TestConnectionStringPartsAreGated:
         return 'ghp_' + _rand(rng, self._ALNUM, 36), 'Pw' + _rand(rng, self._ALNUM, 14)
 
     @pytest.mark.parametrize(
-        'password', ['password', 'secret', 'a', '%s', '{pw}', '${GIT_PASSWORD}', '****']
+        'password',
+        [
+            '%s',
+            '%-10s',
+            '%(pw)s',
+            '{pw}',
+            '{}',
+            '<password>',
+            '[password]',
+            '${GIT_PASSWORD}',
+            '****',
+            'xxxx',
+        ],
     )
-    def test_placeholder_or_short_password_is_not_a_finding(self, make_file, password):
+    def test_placeholder_password_is_not_a_finding(self, make_file, password):
         tok, _pw = self._tok()
         path = make_file(
             'a.py', f'URL = f"https://ci:{password}@git.example.com/r.git?token={tok}"\n'
@@ -3451,7 +3464,12 @@ class TestConnectionStringPartsAreGated:
         findings = scan_file(path, config=cfg)
         fix_all(findings, os.path.dirname(path), cfg)
         after = Path(path).read_text(encoding='utf-8')
-        assert after == text.replace(tok, 'REDACTED_BY_CREDACTOR')
+        # The weak password goes with the scheme and user name on its own
+        # line; the parameter named secret elsewhere is not touched.
+        expected = text.replace(tok, 'REDACTED_BY_CREDACTOR').replace(
+            'postgres://app:secret', 'REDACTED_BY_CREDACTOR'
+        )
+        assert after == expected
 
     def test_template_reference_in_url_is_kept(self, make_file):
         tok, _pw = self._tok()
@@ -3710,3 +3728,74 @@ class TestContextRuleInHashField:
         cfg = Config(no_backup=True)
         fix_all(findings, os.path.dirname(path), cfg)
         assert v not in Path(path).read_text(encoding='utf-8')
+
+
+class TestWeakUrlPasswordNextToToken:
+    """A short or low-entropy URL password next to a provider token is removed
+    with the scheme and user name, so no report shows the start of it."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    @pytest.mark.parametrize('password', ['password', 'secret', 'a', 'admin1', 'Pw9x', 'root'])
+    def test_weak_password_is_removed_with_scheme_and_user(self, make_file, password):
+        import json
+
+        from credactor.report import json_report, sarif_report
+
+        key = 'sk-' + 'proj-' + _rand(__import__('random').Random(8), self._ALNUM, 60)
+        line = f'DB = "postgres://admin:{password}@db.example.com/app?key={key}"\n'
+        path = make_file('a.py', line)
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted(
+            [key, f'postgres://admin:{password}']
+        )
+        out = json_report(findings, os.path.dirname(path)) + sarif_report(
+            findings, os.path.dirname(path)
+        )
+        assert f':{password}' not in out
+        assert all(
+            f['value'] != f'postgres://admin:{password}'
+            for f in json.loads(json_report(findings, os.path.dirname(path)))['findings']
+        )
+        fix_all(findings, os.path.dirname(path), cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        assert after == (
+            'DB = "REDACTED_BY_CREDACTOR@db.example.com/app?key=REDACTED_BY_CREDACTOR"\n'
+        )
+
+    @pytest.mark.parametrize(
+        'password',
+        [
+            '{Tr0ub4dor&3-horse}',
+            '<9fK2#xLq!7Zp>',
+            '[a8Gk2Lp9Qz]',
+            '%(Kq9vT2mZ8pLw)s',
+            '%4083619274051x',
+        ],
+    )
+    def test_strong_password_in_brackets_is_not_a_placeholder(self, make_file, password):
+        key = 'gsk_' + _rand(random.Random(8), self._ALNUM, 52)
+        path = make_file('a.py', f'DB = "postgres://app:{password}@db.local:5432/x?token={key}"\n')
+        cfg = Config(no_backup=True)
+        fix_all(scan_file(path, config=cfg), os.path.dirname(path), cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        assert password not in after and key not in after
+
+    @pytest.mark.parametrize('password', ['Vh7qLp2xR9tK', 'admin1'])
+    def test_same_credentials_in_two_urls_on_a_line(self, make_file, password):
+        from credactor.report import json_report
+
+        key = 'gsk_' + _rand(random.Random(8), self._ALNUM, 52)
+        line = (
+            f'DBS = {{"primary": "postgres://app:{password}@db1.local/x", '
+            f'"replica": "postgres://app:{password}@db2.local/x?token={key}"}}\n'
+        )
+        path = make_file('a.py', line)
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert f':{password}' not in json_report(findings, os.path.dirname(path))
+        fix_all(findings, os.path.dirname(path), cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        assert password not in after and key not in after
+        compile(after, 'a.py', 'exec')
