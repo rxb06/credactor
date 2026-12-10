@@ -1448,3 +1448,83 @@ class TestVendorRuleFalsePositivesAndContexts:
     )
     def test_square_eaaa_glued_to_base64_is_not_a_square_token(self, config, line):
         assert not any('Square' in t for t, _v in self._types(line, config))
+
+
+class TestMultilineSkipsValuesTheLineScanFound:
+    """A token on a normal line inside a triple-quoted or template block is
+    reported once, at its own line, so --fix-all does not count a stale
+    duplicate at the block's opening line as failed."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    @pytest.mark.parametrize(
+        ('name', 'template'),
+        [
+            ('a.py', 'DOC = """\nconfig:\n  key: {tok}\n"""\n'),
+            ('a.js', 'const doc = `\nconfig:\n  key: {tok}\n`;\n'),
+        ],
+    )
+    @pytest.mark.parametrize('kind', ['github', 'openai', 'sendgrid'])
+    def test_token_in_block_is_reported_once_and_fixed(self, tmp_path, name, template, kind):
+        import random
+
+        from credactor.redactor import fix_all
+
+        rng = random.Random(4)
+
+        def r(n):
+            return ''.join(rng.choice(self._ALNUM) for _ in range(n))
+
+        tok = {
+            'github': 'gh' + 'p_' + r(36),
+            'openai': 'sk-' + 'proj-' + r(60),
+            'sendgrid': 'SG.' + r(22) + '.' + r(43),
+        }[kind]
+        path = tmp_path / name
+        path.write_text(template.format(tok=tok), encoding='utf-8')
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+        assert [f['line'] for f in findings if f['full_value'] == tok] == [3]
+        assert not [f for f in findings if f['type'].startswith('multiline:')]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        assert tok not in path.read_text(encoding='utf-8')
+
+    def test_one_block_value_is_reported_once(self, tmp_path):
+        tok = 'EA' + 'AA' + 'Mn34Op56Qr78St90Uv12Wx34Yz56Ab78Cd90Ef12Gh34Ij56Kl78Mn90Op12'
+        path = tmp_path / 'cfg.js'
+        path.write_text(
+            f'const cfg = `\nprimary: {tok}\nnote: Bearer, rotate\n`;\n', encoding='utf-8'
+        )
+        findings = scan_file(str(path), config=Config())
+        assert [(f['line'], f['type']) for f in findings] == [(1, 'multiline:Square access token')]
+
+    def test_copy_on_a_block_opening_line_is_still_reported(self, tmp_path):
+        from credactor.redactor import fix_all
+
+        hexval = 'eee65f53e9421ce5' + '0211670eae679f02e8d28a79'
+        path = tmp_path / 'a.py'
+        path.write_text(
+            f'HELP = """\nUse the service key below:\n  {hexval}\n"""\n\n'
+            f'CFG = """apikey {hexval}\nregion: eu\n"""\n',
+            encoding='utf-8',
+        )
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+        assert 6 in [f['line'] for f in findings]
+        fix_all(findings, str(tmp_path), cfg)
+        assert hexval not in path.read_text(encoding='utf-8')
+
+    def test_hash_keyed_copy_in_block_keeps_its_finding(self, tmp_path):
+        from credactor.redactor import fix_all
+
+        hexval = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        path = tmp_path / 'a.py'
+        path.write_text(
+            f'api_secret = "{hexval}"\ndoc = """\nsha256 = "{hexval}"\n"""\n', encoding='utf-8'
+        )
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+        assert sorted(f['line'] for f in findings) == [1, 2]
+        # The sweep keeps the hash-keyed copy (SR-21), so the run must not
+        # report success while it is still in the file.
+        assert fix_all(findings, str(tmp_path), cfg) == 1

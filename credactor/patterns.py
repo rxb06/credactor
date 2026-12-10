@@ -791,6 +791,21 @@ def _is_hash_context_at(line: str, value_start: int) -> bool:
     return bool(_HASH_CONTEXT_RE.search(key))
 
 
+# How far back the key of a value is looked for: room for the longest key the
+# key pattern takes (128), its quotes, the operator and some spacing. Looking
+# back further cost time in proportion to the value's offset on the line.
+_KEY_WINDOW = 256
+
+
+def _hash_keyed(line: str, start: int) -> bool:
+    """Whether the value starting at *start* on *line* is keyed like a hash,
+    commit or revision field, by the scanner's own rule (a credential keyword
+    in the key vetoes it)."""
+    at = start - 1 if start and line[start - 1] in '"\'' else start
+    lo = max(0, at - _KEY_WINDOW)
+    return _is_hash_context_at(line[lo:at], at - lo)
+
+
 # The two value detectors that look at a value's shape only (bare hex, or
 # high-entropy Base64). The scanner applies the hash-field exemption to them
 # alone: a value one of the other detectors recognises (a provider prefix, a

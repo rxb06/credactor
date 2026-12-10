@@ -20,7 +20,7 @@ from typing import NamedTuple
 from ._log import logger
 from .config import DEFAULT_REPLACEMENT, Config
 from .masking import mask_spans, partial_mask
-from .patterns import VALUE_PATTERN_ENV_NAMES, _is_hash_context_at, _known_format
+from .patterns import VALUE_PATTERN_ENV_NAMES, _hash_keyed, _known_format
 from .suppressions import AllowList, has_inline_suppression
 from .types import Finding
 from .utils import (
@@ -1003,21 +1003,6 @@ def _report_sweep(filepath: str, counts: _SweepCounts, config: Config) -> None:
             counts.cleared,
             'y' if counts.cleared == 1 else 'ies',
         )
-
-
-# How far back the key of a value is looked for: room for the longest key the
-# key pattern takes (128), its quotes, the operator and some spacing. Looking
-# back further cost time in proportion to the value's offset on the line.
-_KEY_WINDOW = 256
-
-
-def _hash_keyed(line: str, start: int) -> bool:
-    """Whether the value starting at *start* on *line* is keyed like a hash,
-    commit or revision field, by the scanner's own rule (a credential keyword
-    in the key vetoes it)."""
-    at = start - 1 if start and line[start - 1] in '"\'' else start
-    lo = max(0, at - _KEY_WINDOW)
-    return _is_hash_context_at(line[lo:at], at - lo)
 
 
 def _writable_findings(filepath: str, file_findings: list[Finding]) -> tuple[list[Finding], int]:

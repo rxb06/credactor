@@ -30,7 +30,9 @@ from .patterns import (
     SAFE_VALUES,
     SCAN_EXTENSIONS,
     VALUE_PATTERNS,
+    _hash_keyed,
     _is_hash_context_at,
+    _known_format,
     xml_attr_finditer,
 )
 from .suppressions import AllowList, has_inline_suppression
@@ -814,6 +816,22 @@ def scan_lines(
     return findings
 
 
+def _sweep_leaves_a_copy(value: str, block: str, opening_line: str) -> bool:
+    """Whether the redactor's stray-copy sweep would leave a copy of *value* in
+    *block*: one on the block's opening line (the sweep skips a line whose own
+    finding failed, and does not run at all when nothing was replaced), or one
+    keyed like a hash field (SR-21), which the sweep keeps."""
+    if value in opening_line:
+        return True
+    for text in block.split('\n'):
+        pos = text.find(value)
+        while pos >= 0:
+            if _hash_keyed(text, pos) and not _known_format(value, text):
+                return True
+            pos = text.find(value, pos + 1)
+    return False
+
+
 def _scan_multiline_strings(
     filepath: str,
     lines: list[str],
@@ -826,6 +844,16 @@ def _scan_multiline_strings(
     string blocks and runs the value-pattern scan on the combined text.
     """
     already_flagged = {f['line'] for f in existing_findings}
+    # A value already reported (by the line scan, for a token on a normal line
+    # inside the block, or by another rule here) is not reported again at the
+    # block's opening line, where the redactor would not find it and would
+    # count it as failed. That holds only when the sweep clears the block's
+    # copy; otherwise the block finding is kept, as before.
+    # A part cut out of a URL is replaced on its own line only, so it does not
+    # cover a copy in a block elsewhere.
+    covered = {
+        f['full_value'] for f in existing_findings if f['full_value'] and not f.get('no_sweep')
+    }
     min_len = config.min_value_length if config else MIN_LEN_DEFAULT
     extra_safe = config.extra_safe_values if config else None
     safe_set = SAFE_VALUES | extra_safe if extra_safe else SAFE_VALUES
@@ -880,6 +908,11 @@ def _scan_multiline_strings(
                         is None
                     ):
                         continue
+                    if val in covered and not _sweep_leaves_a_copy(
+                        val, block, lines[block_lineno - 1]
+                    ):
+                        break  # reported already, and the sweep clears this copy
+                    covered.add(val)
                     existing_findings.append(
                         _make_finding(
                             filepath,
