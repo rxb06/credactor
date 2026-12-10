@@ -923,7 +923,11 @@ def _sweep_stray_copies(
                 # of a mask written above, and the dots count as a word
                 # boundary. The mask is left whole.
                 continue
-            if exemptable[match.group(0)] and _hash_keyed(line, match.start()):
+            if (
+                exemptable[match.group(0)]
+                and _hash_keyed(line, match.start())
+                and not _known_format(match.group(0), line)
+            ):
                 # SR-21: a copy in a hash, commit or revision field is kept,
                 # as the scanner keeps it.
                 hashed.append(idx + 1)

@@ -3677,3 +3677,36 @@ class TestConnectionStringPartsAreGated:
         assert sum(compiled) < 2 * len(content)
         after = Path(path).read_text(encoding='utf-8')
         assert after.count('REDACTED_BY_CREDACTOR') == 4000
+
+
+class TestContextRuleInHashField:
+    """A value only a context-gated rule (Square EAAA) recognises is a known
+    format on a line with that context only, as the scanner sees it."""
+
+    _B64URL = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-'
+
+    def _value(self):
+        import random
+
+        return 'EA' + 'AA' + _rand(random.Random(9), self._B64URL, 60)
+
+    def test_hash_copy_without_context_is_kept(self, make_file):
+        v = self._value()
+        path = make_file('a.py', f'token = "{v}"\nsha256 = "{v}"\n')
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert [f['line'] for f in findings] == [1]
+        fix_all(findings, os.path.dirname(path), cfg)
+        assert Path(path).read_text(encoding='utf-8').splitlines() == [
+            'token = "REDACTED_BY_CREDACTOR"',
+            f'sha256 = "{v}"',
+        ]
+
+    def test_hash_copy_with_context_is_swept(self, make_file):
+        v = self._value()
+        path = make_file('a.py', f'token = "{v}"\nx = 1\n')
+        findings = scan_file(path, config=Config())
+        Path(path).write_text(f'token = "{v}"\nsha256 = "{v}"  # Bearer\n', encoding='utf-8')
+        cfg = Config(no_backup=True)
+        fix_all(findings, os.path.dirname(path), cfg)
+        assert v not in Path(path).read_text(encoding='utf-8')

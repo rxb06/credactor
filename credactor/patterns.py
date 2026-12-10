@@ -798,14 +798,18 @@ def _is_hash_context_at(line: str, value_start: int) -> bool:
 _HEURISTIC_VALUE_LABELS = ('hex credential', 'high-entropy string')
 
 
-def _known_format(value: str) -> bool:
+def _known_format(value: str, line: str | None = None) -> bool:
     """Whether a detector other than the two shape heuristics recognises
-    *value*, so no hash-like key can make it a hash output."""
+    *value*, so no hash-like key can make it a hash output. A rule that needs
+    context on the line counts only when *line* is given and holds it, as in
+    the scanner."""
     gate_hit = _KEYWORD_GATE.search(value) is not None
     for vp in VALUE_PATTERNS:
         if vp.label in _HEURISTIC_VALUE_LABELS:
             continue
         if vp.keywords and (not gate_hit or not any(kw in value for kw in vp.keywords)):
+            continue
+        if vp.context and (line is None or not any(c in line for c in vp.context)):
             continue
         if vp.pattern.search(value):
             return True
