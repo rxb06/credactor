@@ -4260,3 +4260,22 @@ def test_unresolvable_path_is_counted_invalid(tmp_path, error):
         )
     assert found is None
     assert stats['invalid_record'] == 1
+
+
+class TestDedupKeepsFileWideSweep:
+    def test_external_duplicate_replaces_native_part(self):
+        part = _make_finding(severity='critical')
+        part['no_sweep'] = True
+        external = _make_finding(severity='high')
+        result = deduplicate_findings([part, external])
+        assert len(result) == 1
+        assert 'no_sweep' not in result[0]
+        assert result[0]['type'] == external['type']
+        assert result[0]['severity'] == 'critical'
+        assert part['no_sweep'] is True
+
+    def test_two_parts_stay_no_sweep(self):
+        a = _make_finding()
+        a['no_sweep'] = True
+        result = deduplicate_findings([a, a.copy()])
+        assert result[0]['no_sweep'] is True

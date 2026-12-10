@@ -27,6 +27,48 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   skip it and non-TTY runs abort with exit 1.
 - **Re-scan exemption for exact mask shapes.** Masked values re-scan clean at
   any sensitivity without hiding real secrets behind near-miss shapes.
+- **Vendor key rules.** Added deterministic rules (zero entropy floor,
+  scanned inside comments) for OpenAI, Anthropic, Hugging Face, Groq,
+  Atlassian, Docker Hub, DigitalOcean, Azure AD client secrets and storage
+  keys, Vercel, Cloudflare, Databricks, HashiCorp Vault, Terraform Cloud, Slack
+  and Discord webhooks, Telegram, SendGrid, Twilio, Stripe webhooks, Square,
+  Shopify, Sentry, New Relic, Grafana, Postman, Notion, and Google OAuth client
+  secrets. Webhook findings cover the whole URL, scheme included. A Twilio key
+  SID written as `SID:secret` is matched with its secret. Square `EAAA…`
+  tokens are reported only when the line mentions Square or `Bearer`, since
+  base64 of binary data often contains `EAAA`.
+- **Expanded existing provider prefixes.** Added GitHub `ghr_`, Slack
+  `xoxe-`, `xoxo-`, `xoxr-` (body starting with a digit) and `xapp-`, GitLab token family prefixes (`gldt-`,
+  `glrt-`, `glft-`, `glsoat-`, `glffct-`, `glimt-`, `glagent-`, `gloas-`,
+  `glcbt-`, `glptt-`), and AWS `ABIA`/`ACCA` (`ACCA` followed by only A, C, G
+  and T is a DNA sequence and is skipped).
+- **Vendor environment variable names.** Pattern findings for the new vendor
+  rules emit vendor-specific names (such as `OPENAI_API_KEY`,
+  `ANTHROPIC_API_KEY`, `HF_TOKEN`, `SENDGRID_API_KEY`, `SLACK_WEBHOOK_URL`)
+  in `--replace-with env`, subject to the secret-overlap fallback.
+
+### Changed
+
+- **Keyword gate on value patterns.** Pre-screens each line and multi-line
+  block with literal substrings before running value regexes, reducing scan
+  time by 7.7% on Python 3.14 stdlib (15.109 s to 13.945 s median) and 7.6% on
+  `.venv/lib` (8.857 s to 8.188 s median) with all the new rules active.
+
+### Fixed
+
+- **Password next to a provider token in a URL.** When a credentialed URL
+  also held a provider token (`https://user:pass@host/?key=<token>`), only the
+  token was reported and redacted, and `--fix-all` left the password in the
+  file. The password and the query values (`client_secret=`, `signature=`
+  and so on, except hash fields) are now findings of their own when they pass
+  the usual checks (length, entropy, placeholders, `.credactorignore`). They are
+  replaced where found (with the sentinel under `--replace-with env`), not
+  swept from the rest of the file unless they are also reported on their own,
+  and the rest of the URL is kept.
+- **PyPI token false positives.** Tightened the PyPI rule to require the
+  macaroon prefix (`pypi-AgEIcHlwaS5vcmc` or `pypi-AgENdGVzdC5weXBpLm9yZw`) so
+  package names such as `pypi-simple-repository-browser` are no longer
+  flagged or rewritten under `--fix-all`.
 
 ## [2.7.5] - 2026-10-22
 

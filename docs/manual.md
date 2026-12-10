@@ -64,8 +64,8 @@ with `-f json` and read the `severity` field):
 
 | Severity | What earns it | Examples (verified) |
 |----------|---------------|---------------------|
-| **critical** | Deterministic provider prefixes and PEM private-key blocks: unambiguous, **no entropy floor** | AWS `AKIA…`, GCP `AIza…`, Stripe live `sk_live_…`, GitHub `ghp_`/`github_pat_`, GitLab `glpat-`, Slack `xox…`, npm `npm_`, PyPI `pypi-`, `-----BEGIN … PRIVATE KEY-----` (encrypted ones included), `-----BEGIN PGP PRIVATE KEY BLOCK-----` |
-| **high** | JWTs, connection strings, and credential variables whose name implies a secret | `eyJ…` JWT, `postgresql://user:pass@host`, `password`/`api_key`/`token`/`secret_key`/`access_key` `= …` |
+| **critical** | Deterministic provider prefixes and PEM private-key blocks: unambiguous, **no entropy floor** | AWS `AKIA…`/`ASIA…`/`ABIA…`/`ACCA…`, GCP `AIza…`, Google OAuth `GOCSPX-…`, Azure AD `…Q~…` and storage `AccountKey=…`, OpenAI `sk-proj-…`/`sk-svcacct-…`/`sk-admin-…`, Anthropic `sk-ant-…`, Hugging Face `hf_…`/`api_org_…`, Groq `gsk_…`, GitHub `ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`/`github_pat_`, GitLab `glpat-`/`gldt-`/`glrt-`/`glft-`/`glsoat-`/`glffct-`/`glimt-`/`glagent-`/`gloas-`/`glcbt-`/`glptt-`, Atlassian `ATATT3…`, Docker Hub `dckr_pat_…`/`dckr_oat_…`, DigitalOcean `doo_v1_…`/`dop_v1_…`/`dor_v1_…`, Vercel `vcp_…`/`vca_…`/`vcr_…`/`vci_…`/`vck_…`, Cloudflare `cfut_…`/`cfat_…`, Databricks `dapi…`, Vault `hvs.…`/`hvb.…`, Terraform Cloud `….atlasv1.…`, Slack tokens `xox…`/`xapp-…`, Telegram `…:AA…`, SendGrid `SG.…`, Twilio `SK…`, Stripe live `sk_live_…`/`rk_live_…` and webhook `whsec_…`, Square `sq0atp-…`/`sq0csp-…`/`EAAA…` (the last only on a line that mentions Square or `Bearer`), Shopify `shpat_…`/`shpca_…`/`shppa_…`/`shpss_…`, Sentry `sntryu_…`/`sntrys_…`, New Relic `NRAK-…`/`NRII-…`/`NRJS-…`, Grafana `glsa_…`/`glc_…`, Postman `PMAK-…`, Notion `ntn_…`, npm `npm_`, PyPI `pypi-AgE…`, `-----BEGIN … PRIVATE KEY-----` (encrypted ones included), `-----BEGIN PGP PRIVATE KEY BLOCK-----` |
+| **high** | JWTs, connection strings, webhook URLs (scoped to one channel rather than a whole account), and credential variables whose name implies a secret | `eyJ…` JWT, `postgresql://user:pass@host`, Slack `hooks.slack.com/…`, Discord `discord.com/api/…/webhooks/…`, `password`/`api_key`/`token`/`secret_key`/`access_key` `= …` |
 | **medium** | Heuristic value matches and generic credential variables | quoted hex (32 to 64 chars), Stripe **test** key `sk_test_…`, `webhook_secret = …` |
 | **low** | Weak heuristics and ID-type variables | quoted Base64 (≥60 chars), `client_id` / `tenant_id` / `app_id` |
 
@@ -74,13 +74,19 @@ In text output, severities are colour-coded: critical **bright magenta**
 **red**, medium **yellow**, low **cyan** (`--no-color`, the `NO_COLOR`
 environment variable, or a non-terminal stdout disables this).
 
+Several vendor rule shapes follow the Gitleaks (MIT) and Betterleaks (MIT)
+default rule sets.
+
 ### Entropy model
 
 - **Deterministic matches have no entropy floor.** Provider prefixes and PEM
   blocks flag regardless of randomness, so a *format-valid placeholder also flags*
   (suppress via `.credactorignore`). Verified: a `ghp_…` token is found even with
   `entropy_threshold = 6.0`. These are also scanned **inside comments**, so a
-  commented-out live-shaped key is still caught.
+  commented-out live-shaped key is still caught. Slack and Discord webhook URLs
+  are deterministic too, so they are scanned with no entropy floor and found
+  inside comments. The finding covers the whole URL, `https://` included, so
+  `--replace-with env` swaps it for a single variable.
 - **Each heuristic value detector has its own fixed floor, independent of the
   config threshold:** JWT 3.3, connection string 2.5, hex 3.5, Base64 3.8,
   Stripe-test 3.0 (bits/char). Verified: a JWT and a connection string are still
@@ -256,7 +262,10 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   string (verified: `--replacement JUSTREPL` → `api_key = "JUSTREPL"`).
 - **Env-mode variable naming derives from the finding**, not always the variable
   name: a *variable* finding `api_key = …` → `os.environ["API_KEY"]`; a *pattern*
-  finding (a `ghp_…` token) → `os.environ["GITHUB_TOKEN"]`. Verified for Python
+  finding (a `ghp_…` token) → `os.environ["GITHUB_TOKEN"]`. Vendor pattern
+  rules write the vendor's usual variable name (`OPENAI_API_KEY`,
+  `ANTHROPIC_API_KEY`, `HF_TOKEN`, `SENDGRID_API_KEY`, `SLACK_WEBHOOK_URL`,
+  and similar). Verified for Python
   (`os.environ[...]`), JS (`process.env[...]`), Ruby (`ENV[...]`) and Kotlin
   (`System.getenv(...)`, the same form as Java); the Java, Go and PHP forms are
   covered by the test suite. A name that would share 8 letters or
@@ -1246,10 +1255,27 @@ detail; these are the behaviours most likely to surprise.)
   reports reveal up to 5 of 8 characters). Alphanumeric passwords of 8 or more
   characters and space-free phrases are masked too, short tiers can collide,
   and any string shaped like `abcd....wxyz` is treated as a safe mask.
-- **Narrower provider rule set** than dedicated detectors: some provider formats
-  (e.g. SendGrid, Twilio, Slack webhooks) are not natively detected. Pair with
-  another scanner via ingestion (Gitleaks, TruffleHog or Betterleaks) for
-  breadth.
+- **Unprefixed keys rely on variable names.** Keys that are plain hex, a UUID
+  or unprefixed Base64 (such as AWS secret access keys, Datadog keys and
+  Twilio auth tokens) are still found only through the variable name. Pair
+  with another scanner via ingestion (Gitleaks, TruffleHog or Betterleaks)
+  for broader coverage.
+- **Hugging Face rule flags 34-letter identifiers.** A name that is exactly
+  `hf_` or `api_org_` plus 34 letters is reported as a Hugging Face token.
+  Suppress false positives with `credactor:ignore` or `.credactorignore`.
+- **Square `EAAA…` tokens need context.** The rule runs only when the line
+  (or multi-line string) mentions Square or `Bearer` (any of `Bearer`,
+  `bearer`, `BEARER`), because base64 of
+  binary data often contains `EAAA`. A token under an unrelated name, such
+  as `PAY_TOKEN=EAAA…`, is left to the variable-name and entropy checks.
+- **URL passwords next to a provider token.** When a credentialed URL also
+  holds a provider token, the password and the query values are reported on
+  their own only if they pass the usual checks (at least `min_value_length`
+  characters, the entropy floor, not a placeholder such as `${DB_PASS}` or
+  `****`). A short or weak password there is left as is, and so are values
+  under hash keys such as `sha=` or `commit=`.
+  With `--replace-with env` these values take the sentinel, since one
+  variable cannot stand for a piece of a URL.
 - **Overlap-tail artifacts.** When any scanner (native or ingested) reports a
   shorter substring of a longer on-disk secret (overlapping rules, or a
   connection string truncated at the port), redacting the substring leaves a

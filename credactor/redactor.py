@@ -20,7 +20,7 @@ from typing import NamedTuple
 from ._log import logger
 from .config import DEFAULT_REPLACEMENT, Config
 from .masking import mask_spans, partial_mask
-from .patterns import _is_hash_context_at, _known_format
+from .patterns import VALUE_PATTERN_ENV_NAMES, _is_hash_context_at, _known_format
 from .suppressions import AllowList, has_inline_suppression
 from .types import Finding
 from .utils import (
@@ -92,8 +92,14 @@ def _derive_env_var_name(finding: Finding) -> str:
         if '.' in name:
             name = name.rsplit('.', 1)[1]
         raw = name.upper().replace('-', '_')
-    # pattern:AWS access key -> AWS_ACCESS_KEY
-    elif ftype.startswith(('pattern:', 'xml-attr:')):
+    # pattern:OpenAI API key -> OPENAI_API_KEY, pattern:AWS access key -> AWS_ACCESS_KEY
+    elif ftype.startswith('pattern:'):
+        label = ftype.split(':', 1)[1]
+        raw = VALUE_PATTERN_ENV_NAMES.get(label) or label.upper().replace(' ', '_').replace(
+            '-', '_'
+        )
+    # xml-attr:ApiKey -> APIKEY
+    elif ftype.startswith('xml-attr:'):
         label = ftype.split(':', 1)[1]
         raw = label.upper().replace(' ', '_').replace('-', '_')
     # external:gitleaks:aws-access-token -> AWS_ACCESS_TOKEN
@@ -320,6 +326,10 @@ def _replace_one(
             )
         return 'failed'
     replacement, takes_quotes = _make_replacement(finding, config, filepath)
+    if finding.get('no_sweep') and config.replace_mode == 'env':
+        # A part cut out of a connection string sits inside the URL, and one
+        # env var cannot stand for a piece of it, so it takes the sentinel.
+        replacement, takes_quotes = DEFAULT_REPLACEMENT, False
     if takes_quotes:
         new_line = _replace_quoted(original, value, replacement, at)
     else:
@@ -834,9 +844,17 @@ def _sweep_stray_copies(
     itself was redacted on that line.
     """
     stray = DEFAULT_REPLACEMENT if config.replace_mode == 'env' else config.custom_replacement
-    values = {f['full_value'] for f in file_findings if f['full_value']}
-    if not values:
+    values = {f['full_value'] for f in file_findings if f['full_value'] and not f.get('no_sweep')}
+    # A no_sweep value (a password cut out of a connection string) is swept
+    # only on its own line, where a second copy of the same URL can sit. A
+    # file-wide sweep of it could hit an ordinary word in the code.
+    line_values: dict[int, set[str]] = {}
+    for f in file_findings:
+        if f['full_value'] and f.get('no_sweep'):
+            line_values.setdefault(f['line'], set()).add(f['full_value'])
+    if not values and not line_values:
         return _SweepCounts()
+
     # One compiled alternation (longest value first so a short value can't
     # shadow a longer one). Word-boundary anchors protect a secret embedded in
     # a larger *word* token (123456789), but a copy bounded by a non-word char
@@ -847,20 +865,24 @@ def _sweep_stray_copies(
     # is inserted literally, not as a regex template. On the finding's own
     # line the literal is already gone (replaced above), so re.subn is a
     # no-op there; duplicate copies on other lines are what this catches.
-    pat = re.compile(
-        r'(?<!\w)(?:'
-        + '|'.join(re.escape(v) for v in sorted(values, key=len, reverse=True))
-        + r')(?!\w)',
-        re.ASCII,
-    )
+    def alternation(vals: set[str]) -> re.Pattern[str]:
+        return re.compile(
+            r'(?<!\w)(?:'
+            + '|'.join(re.escape(v) for v in sorted(vals, key=len, reverse=True))
+            + r')(?!\w)',
+            re.ASCII,
+        )
+
+    pat = alternation(values) if values else None
+    every = values.union(*line_values.values())
     # SR-21: only a value the shape heuristics alone recognise can be a hash
     # output; a known-format token is a credential under any key.
-    exemptable = {v: not _known_format(v) for v in values}
+    exemptable = {v: not _known_format(v) for v in every}
     stray_for: dict[str, str] | None = (
         {
             v: partial_mask(v, config.mask_keep_start, config.mask_keep_end)[0]
             or DEFAULT_REPLACEMENT
-            for v in values
+            for v in every
         }
         if config.replace_mode == 'mask'
         else None
@@ -872,7 +894,21 @@ def _sweep_stray_copies(
         line = lines[idx]
         if idx + 1 in preserved:
             continue
-        matches = list(pat.finditer(line))
+        own = line_values.get(idx + 1)
+        matches = list(pat.finditer(line)) if pat is not None else []
+        if own:
+            # The line's own parts get a small pattern of their own, merged
+            # with the file-wide matches (longest first where two start
+            # together, overlaps dropped), so the file-wide alternation is
+            # compiled once and not once per line.
+            merged: list[re.Match[str]] = []
+            for m in sorted(
+                matches + list(alternation(own).finditer(line)),
+                key=lambda m: (m.start(), -len(m.group(0))),
+            ):
+                if not merged or m.start() >= merged[-1].end():
+                    merged.append(m)
+            matches = merged
         # SR-22: a line the user marked credactor:ignore is not swept, unless
         # a finding on it was just replaced.
         if not matches or (idx + 1 not in own_lines and has_inline_suppression(line)):
@@ -1210,13 +1246,18 @@ def interactive_review(
     # line-granularity exclusion can't represent them, and the first 'y'
     # would clear the copy a later 'n' refers to. One prompt owns the
     # (file, line, value) triple; its answer covers every occurrence there.
-    seen: set[tuple[str, int, str]] = set()
+    seen: dict[tuple[str, int, str], int] = {}
     deduped: list[Finding] = []
     for f in findings:
         key = (f['file'], f['line'], f['full_value'])
         if key not in seen:
-            seen.add(key)
+            seen[key] = len(deduped)
             deduped.append(f)
+        elif not f.get('no_sweep') and deduped[seen[key]].get('no_sweep'):
+            # The value is also a finding of its own (an assignment of the
+            # password next to the URL). Keep that one: its type names the env
+            # var, and its value is swept from the whole file.
+            deduped[seen[key]] = f
     findings = deduped
 
     total = len(findings)

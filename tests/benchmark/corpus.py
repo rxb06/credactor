@@ -54,7 +54,7 @@ _GITHUB = 'ghp_' + _alnum(36)
 _GITLAB = 'glpat-' + _alnum(20)
 _SLACK = 'xoxb-' + _hex(12) + '-' + _alnum(12)
 _NPM = 'npm_' + _alnum(36)
-_PYPI = 'pypi-' + _alnum(20)
+_PYPI = 'pypi-AgEIcHlwaS5vcmc' + _alnum(20)
 _JWT = 'eyJ' + _alnum(33) + '.eyJ' + _alnum(30) + '.' + _alnum(43)
 # all 3 segments <=40 chars AND letter-starting -> matches _DOTTED_ACCESS_RE (L1)
 _LETTER = string.ascii_letters
@@ -209,3 +209,218 @@ CASES: list[Case] = [
         note='precision: long base64 asset flagged as high-entropy string',
     ),
 ]
+
+# --- Vendor key rule cases (separate RNG so existing bytes stay identical) ---
+_r_vendor = random.Random(20261209)
+
+
+def _vendor_pick(n: int, alphabet: str) -> str:
+    return ''.join(_r_vendor.choice(alphabet) for _ in range(n))
+
+
+_VENDOR_ALNUM = string.ascii_letters + string.digits
+_VENDOR_DASH = _VENDOR_ALNUM + '_-'
+_VENDOR_HEX = '0123456789abcdef'
+_VENDOR_B64 = _VENDOR_ALNUM + '+/'
+_VENDOR_DIGITS = string.digits
+
+_VENDOR_ROWS: list[tuple[str, str, str, str]] = [
+    (
+        'openai',
+        'vendor_openai.py',
+        'sk-proj-' + _vendor_pick(48, _VENDOR_DASH),
+        'sk-proj-' + _vendor_pick(39, _VENDOR_DASH),
+    ),
+    (
+        'anthropic',
+        'vendor_anthropic.py',
+        'sk-ant-api03-' + _vendor_pick(93, _VENDOR_DASH) + 'AA',
+        'sk-ant-api03-'
+        + _vendor_pick(45, _VENDOR_DASH)
+        + '!'
+        + _vendor_pick(47, _VENDOR_DASH)
+        + 'AA',
+    ),
+    (
+        'huggingface',
+        'vendor_hf.py',
+        'hf_' + _vendor_pick(34, string.ascii_letters),
+        'hf_' + _vendor_pick(33, string.ascii_letters),
+    ),
+    (
+        'groq',
+        'vendor_groq.py',
+        'gsk_' + _vendor_pick(52, _VENDOR_ALNUM),
+        'gsk_' + _vendor_pick(51, _VENDOR_ALNUM),
+    ),
+    (
+        'atlassian',
+        'vendor_atlassian.py',
+        'ATATT3' + _vendor_pick(186, _VENDOR_ALNUM + '_=-'),
+        'ATATT3'
+        + _vendor_pick(45, _VENDOR_ALNUM)
+        + '!'
+        + _vendor_pick(45, _VENDOR_ALNUM)
+        + '!'
+        + _vendor_pick(45, _VENDOR_ALNUM)
+        + '!'
+        + _vendor_pick(48, _VENDOR_ALNUM),
+    ),
+    (
+        'dockerhub',
+        'vendor_dockerhub.py',
+        'dckr_pat_' + _vendor_pick(27, _VENDOR_DASH),
+        'dckr_pat_' + _vendor_pick(26, _VENDOR_DASH),
+    ),
+    (
+        'digitalocean',
+        'vendor_do.py',
+        'dop_v1_' + _vendor_pick(64, _VENDOR_HEX),
+        'dop_v1_' + _vendor_pick(20, _VENDOR_HEX) + '!' + _vendor_pick(43, _VENDOR_HEX),
+    ),
+    (
+        'azure_ad',
+        'vendor_azure_ad.py',
+        _vendor_pick(3, _VENDOR_ALNUM) + '8Q~' + _vendor_pick(32, _VENDOR_ALNUM + '_~.'),
+        _vendor_pick(2, _VENDOR_ALNUM) + '8Q~' + _vendor_pick(32, _VENDOR_ALNUM),
+    ),
+    (
+        'azure_storage',
+        'vendor_azure_storage.py',
+        'AccountKey=' + _vendor_pick(86, _VENDOR_B64) + '==',
+        'AccountKey=' + _vendor_pick(40, _VENDOR_B64) + '!' + _vendor_pick(45, _VENDOR_B64) + '==',
+    ),
+    (
+        'vercel',
+        'vendor_vercel.py',
+        'vcp_' + _vendor_pick(56, _VENDOR_DASH),
+        'vcp_' + _vendor_pick(55, _VENDOR_DASH),
+    ),
+    (
+        'cloudflare',
+        'vendor_cloudflare.py',
+        'cfut_' + _vendor_pick(40, _VENDOR_ALNUM) + _vendor_pick(8, _VENDOR_HEX),
+        'cfut_' + _vendor_pick(47, _VENDOR_ALNUM),
+    ),
+    (
+        'databricks',
+        'vendor_databricks.py',
+        'dapi' + _vendor_pick(32, _VENDOR_HEX),
+        'dapi' + _vendor_pick(31, _VENDOR_HEX),
+    ),
+    (
+        'vault',
+        'vendor_vault.py',
+        'hvs.' + _vendor_pick(96, _VENDOR_DASH),
+        'hvs.' + _vendor_pick(45, _VENDOR_DASH) + '!' + _vendor_pick(44, _VENDOR_DASH),
+    ),
+    (
+        'terraform',
+        'vendor_tfe.py',
+        _vendor_pick(14, _VENDOR_ALNUM) + '.atlasv1.' + _vendor_pick(64, _VENDOR_ALNUM + '_=-'),
+        _vendor_pick(13, _VENDOR_ALNUM) + '.atlasv1.' + _vendor_pick(58, _VENDOR_ALNUM),
+    ),
+    (
+        'slack_webhook',
+        'vendor_slack_wh.py',
+        'https://hooks.slack.com/services/' + _vendor_pick(48, _VENDOR_B64),
+        'https://hooks.slack.com/services/' + _vendor_pick(42, _VENDOR_B64),
+    ),
+    (
+        'discord_webhook',
+        'vendor_discord_wh.py',
+        'https://discord.com/api/v10/webhooks/'
+        + _vendor_pick(18, _VENDOR_DIGITS)
+        + '/'
+        + _vendor_pick(68, _VENDOR_DASH),
+        'https://discord.com/api/webhooks/'
+        + _vendor_pick(18, _VENDOR_DIGITS)
+        + '/'
+        + _vendor_pick(30, _VENDOR_DASH)
+        + '!'
+        + _vendor_pick(29, _VENDOR_DASH),
+    ),
+    (
+        'telegram',
+        'vendor_telegram.py',
+        _vendor_pick(9, _VENDOR_DIGITS) + ':AA' + _vendor_pick(33, _VENDOR_DASH),
+        _vendor_pick(7, _VENDOR_DIGITS) + ':AA' + _vendor_pick(33, _VENDOR_DASH),
+    ),
+    (
+        'sendgrid',
+        'vendor_sendgrid.py',
+        'SG.' + _vendor_pick(22, _VENDOR_DASH) + '.' + _vendor_pick(43, _VENDOR_DASH),
+        'SG.' + _vendor_pick(21, _VENDOR_DASH) + '.' + _vendor_pick(43, _VENDOR_DASH),
+    ),
+    (
+        'twilio',
+        'vendor_twilio.py',
+        'SK' + _vendor_pick(32, _VENDOR_HEX),
+        'SK' + _vendor_pick(31, _VENDOR_HEX),
+    ),
+    (
+        'stripe_webhook',
+        'vendor_stripe_wh.py',
+        'whsec_' + _vendor_pick(32, _VENDOR_ALNUM),
+        'whsec_' + _vendor_pick(31, _VENDOR_ALNUM),
+    ),
+    (
+        'square',
+        'vendor_square.py',
+        'sq0atp-' + _vendor_pick(22, _VENDOR_DASH),
+        'sq0atp-' + _vendor_pick(21, _VENDOR_DASH),
+    ),
+    (
+        'shopify',
+        'vendor_shopify.py',
+        'shpat_' + _vendor_pick(32, _VENDOR_HEX),
+        'shpat_' + _vendor_pick(31, _VENDOR_HEX),
+    ),
+    (
+        'sentry',
+        'vendor_sentry.py',
+        'sntryu_' + _vendor_pick(64, _VENDOR_HEX),
+        'sntryu_' + _vendor_pick(30, _VENDOR_HEX) + '!' + _vendor_pick(33, _VENDOR_HEX),
+    ),
+    (
+        'newrelic',
+        'vendor_newrelic.py',
+        'NRAK-' + _vendor_pick(27, _VENDOR_ALNUM),
+        'NRAK-' + _vendor_pick(26, _VENDOR_ALNUM),
+    ),
+    (
+        'grafana',
+        'vendor_grafana.py',
+        'glsa_' + _vendor_pick(32, _VENDOR_ALNUM) + '_' + _vendor_pick(8, _VENDOR_HEX),
+        'glsa_' + _vendor_pick(31, _VENDOR_ALNUM) + '_' + _vendor_pick(8, _VENDOR_HEX),
+    ),
+    (
+        'postman',
+        'vendor_postman.py',
+        'PMAK-' + _vendor_pick(24, _VENDOR_HEX) + '-' + _vendor_pick(34, _VENDOR_HEX),
+        'PMAK-'
+        + _vendor_pick(24, _VENDOR_HEX)
+        + '-'
+        + _vendor_pick(16, _VENDOR_HEX)
+        + '!'
+        + _vendor_pick(17, _VENDOR_HEX),
+    ),
+    (
+        'notion',
+        'vendor_notion.py',
+        'ntn_' + _vendor_pick(11, _VENDOR_DIGITS) + _vendor_pick(35, _VENDOR_ALNUM),
+        'ntn_' + _vendor_pick(10, _VENDOR_DIGITS) + _vendor_pick(35, _VENDOR_ALNUM),
+    ),
+    (
+        'google_oauth',
+        'vendor_google_oauth.py',
+        'GOCSPX-' + _vendor_pick(28, _VENDOR_DASH),
+        'GOCSPX-' + _vendor_pick(23, _VENDOR_DASH),
+    ),
+]
+
+for _cid, _fname, _pos, _neg in _VENDOR_ROWS:
+    CASES.append(Case(f'vendor_{_cid}_pos', 'provider', _fname, f'x = "{_pos}"\n', True))
+    CASES.append(
+        Case(f'vendor_{_cid}_neg', 'provider-nearmiss', f'neg_{_fname}', f'x = "{_neg}"\n', False)
+    )

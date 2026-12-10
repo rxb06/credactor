@@ -215,8 +215,16 @@ CRED_VAR_PATTERNS = re.compile(
 # #17: Added connection string pattern.
 # #18: Added PEM private key header.
 # ---------------------------------------------------------------------------
+_END = r'(?![A-Za-z0-9_-])'
+
 _JWT_RE = re.compile(r'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}')
-_AWS_RE = re.compile(r'\b(AKIA|ASIA|AROA|AIDA|ANPA|ANVA|AIPA)[A-Z0-9]{16}\b')
+# ACCA plus 16 of A/C/G/T is a DNA sequence (a common primer or guide shape),
+# not a key: the chance of a real ACCA key body being all A/C/G/T is about
+# (4/36)^16. The guard is for ACCA only, so all-A placeholders after the other
+# prefixes stay flagged.
+_AWS_RE = re.compile(
+    r'\b(AKIA|ASIA|ABIA|ACCA(?![ACGT]{16}\b)|AROA|AIDA|ANPA|ANVA|AIPA)[A-Z0-9]{16}\b'
+)
 _HEX_RE = re.compile(r'\b[0-9a-fA-F]{32,64}\b')
 _B64_RE = re.compile(r'[A-Za-z0-9+/=_\-]{60,}')
 
@@ -224,11 +232,20 @@ _B64_RE = re.compile(r'[A-Za-z0-9+/=_\-]{60,}')
 _GCP_RE = re.compile(r'\bAIza[0-9A-Za-z_-]{35}\b')
 _STRIPE_LIVE_RE = re.compile(r'\b[sr]k_live_[0-9a-zA-Z]{24,}\b')
 _STRIPE_TEST_RE = re.compile(r'\b[sr]k_test_[0-9a-zA-Z]{24,}\b')
-_SLACK_RE = re.compile(r'\bxox[bpsa]-[0-9A-Za-z-]{10,}\b')
-_GITHUB_RE = re.compile(r'\b(?:ghp_|gho_|ghs_|ghu_|github_pat_)[0-9A-Za-z_]{16,}\b')
-_GITLAB_RE = re.compile(r'\bglpat-[0-9A-Za-z_-]{20,}\b')
+_SLACK_RE = re.compile(
+    r'\bxox[bpsa]-[0-9A-Za-z-]{10,}\b'
+    # xoxe-/xoxo-/xoxr- bodies start with a digit (xoxe-1-...), which keeps
+    # words such as "xoxo-message-container" out.
+    r'|\bxox[eor]-\d[0-9A-Za-z-]{9,}\b'
+    r'|\bxapp-\d-[A-Z0-9]{1,32}-\d{1,32}-[a-z0-9]{1,128}\b'
+)
+_GITHUB_RE = re.compile(r'\b(?:ghp_|gho_|ghs_|ghu_|ghr_|github_pat_)[0-9A-Za-z_]{16,}\b')
+_GITLAB_RE = re.compile(
+    r'\bglpat-[0-9A-Za-z_-]{20,}\b'
+    rf'|\b(?:gldt|glrt|glft|glsoat|glffct|glimt|glagent|gloas|glcbt|glptt)-[0-9A-Za-z_-]{{20,70}}{_END}'
+)
 _NPM_RE = re.compile(r'\bnpm_[0-9a-zA-Z]{36}\b')
-_PYPI_RE = re.compile(r'\bpypi-[0-9a-zA-Z_-]{16,}\b')
+_PYPI_RE = re.compile(r'\bpypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[0-9A-Za-z_-]{16,}')
 
 # #17 – Connection strings with embedded credentials (scheme://user:pass@host)
 _CONN_STRING_RE = re.compile(
@@ -236,11 +253,74 @@ _CONN_STRING_RE = re.compile(
     # adversarial input — the credential parts of a real URL are short.
     r'[a-zA-Z][a-zA-Z0-9+.-]{0,30}://[^:@\s]{1,256}:[^@\s]{1,256}@[^\s"\']{3,256}'
 )
+# The user:password part of a _CONN_STRING_RE match, same character classes.
+_CONN_USERINFO_RE = re.compile(r'://(?P<userinfo>[^:@\s]{1,256}:(?P<password>[^@\s]{1,256}))@')
+# A key=value query or fragment parameter of a connection-string URL. The value
+# stops at a backslash or bracket, which a URL would carry percent-encoded.
+_URL_PARAM_RE = re.compile(
+    r'[?&;#](?P<key>[A-Za-z0-9_.-]{1,64})=(?P<value>[^&;#\s"\'`<>()\\\[\]{}]{1,256})'
+)
 
 # #18 – PEM private key header. T29d: PKCS#8 ENCRYPTED and PGP armoured keys too.
 _PEM_KEY_RE = re.compile(
     r'-----BEGIN\s+(?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----'
 )
+
+# Vendor key patterns (deterministic, min_entropy=0.0). Several shapes follow
+# the Gitleaks and Betterleaks default rule sets, both MIT licensed.
+_OPENAI_RE = re.compile(
+    rf'\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{{40,200}}{_END}'
+    r'|\bsk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}\b'
+)
+_ANTHROPIC_RE = re.compile(rf'\bsk-ant-(?:api03|admin01)-[A-Za-z0-9_-]{{93}}AA{_END}')
+_HUGGINGFACE_RE = re.compile(r'\b(?:hf|api_org)_[A-Za-z]{34}\b')
+_GROQ_RE = re.compile(r'\bgsk_[A-Za-z0-9]{52}\b')
+_ATLASSIAN_RE = re.compile(r'\bATATT3[A-Za-z0-9_=-]{186}')
+_DOCKERHUB_RE = re.compile(rf'\bdckr_(?:pat_[A-Za-z0-9_-]{{27}}|oat_[A-Za-z0-9_-]{{32}}){_END}')
+_DIGITALOCEAN_RE = re.compile(r'\bdo[opr]_v1_[a-f0-9]{64}\b')
+_AZURE_AD_RE = re.compile(
+    r'(?<![A-Za-z0-9_~.-])[A-Za-z0-9_~.]{3}\dQ~[A-Za-z0-9_~.-]{31,34}(?![A-Za-z0-9_~.-])'
+)
+_AZURE_STORAGE_RE = re.compile(r'(?<=AccountKey=)[A-Za-z0-9+/]{86}==')
+_VERCEL_RE = re.compile(rf'\bvc[parik]_[A-Za-z0-9_-]{{56}}{_END}')
+_CLOUDFLARE_RE = re.compile(r'\bcf[ua]t_[A-Za-z0-9]{40}[a-f0-9]{8}\b')
+_DATABRICKS_RE = re.compile(r'\bdapi[a-f0-9]{32}(?:-\d)?\b')
+_VAULT_RE = re.compile(rf'\bhv[sb]\.[A-Za-z0-9_-]{{90,300}}{_END}')
+_TERRAFORM_CLOUD_RE = re.compile(r'\b[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{60,70}')
+# Webhook URLs match whole, scheme included when present, so env mode can
+# swap the full URL for one variable. The path must end where the match ends:
+# a match that stopped inside a longer path would leave the rest of the secret
+# behind after --fix-all (workflow URLs run past 60 characters).
+_SLACK_WEBHOOK_RE = re.compile(
+    r'(?:\bhttps?://)?\bhooks\.slack\.com/(?:services|workflows|triggers)/'
+    r'[A-Za-z0-9+/]{43,120}(?![A-Za-z0-9+/])'
+)
+_DISCORD_WEBHOOK_RE = re.compile(
+    r'(?:\bhttps?://)?(?:\b(?:canary|ptb)\.)?\bdiscord(?:app)?\.com/api/(?:v\d{1,2}/)?'
+    rf'webhooks/\d{{17,20}}/[A-Za-z0-9_-]{{60,100}}{_END}'
+)
+# The token also appears in Bot API URLs, glued to the path: .../bot<id>:AA...
+_TELEGRAM_RE = re.compile(rf'(?:(?<=bot)|\b)\d{{8,10}}:AA[A-Za-z0-9_-]{{33}}{_END}')
+_SENDGRID_RE = re.compile(rf'\bSG\.[A-Za-z0-9_-]{{22}}\.[A-Za-z0-9_-]{{43}}{_END}')
+# SK... is the key SID. Take the secret too when it follows as SID:secret, so
+# the secret is not left in clear next to a redacted SID.
+_TWILIO_RE = re.compile(r'\bSK[0-9a-f]{32}(?::[A-Za-z0-9]{32})?\b')
+_STRIPE_WEBHOOK_RE = re.compile(r'\bwhsec_[A-Za-z0-9]{32,64}\b')
+_SQUARE_RE = re.compile(rf'\b(?:sq0atp|sq0csp)-[A-Za-z0-9_-]{{22,43}}{_END}')
+# EAAA is a weak prefix: base64 of zero-padded binary data (fonts) often
+# contains it, so this row also needs the line to mention Square or Bearer,
+# and a match glued to base64 characters is skipped. '=' only pads the end of
+# base64, so it may precede the token (SQUARE_TOKEN=EAAA...).
+_SQUARE_EAAA_RE = re.compile(r'(?<![A-Za-z0-9+/_-])EAAA[A-Za-z0-9_-]{60}(?![A-Za-z0-9+/=_-])')
+_SHOPIFY_RE = re.compile(r'\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b')
+_SENTRY_RE = re.compile(r'\bsntryu_[a-f0-9]{64}\b|\bsntrys_eyJ[A-Za-z0-9+/=_-]{60,500}')
+_NEW_RELIC_RE = re.compile(r'\bNR(?:AK-[A-Za-z0-9]{27}|II-[A-Za-z0-9-]{32}|JS-[a-f0-9]{19})\b')
+_GRAFANA_RE = re.compile(
+    r'\bglsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}\b|\bglc_[A-Za-z0-9+/]{32,400}={0,3}'
+)
+_POSTMAN_RE = re.compile(r'\bPMAK-[a-f0-9]{24}-[a-f0-9]{34}\b')
+_NOTION_RE = re.compile(r'\bntn_[0-9]{11}[A-Za-z0-9]{35}\b')
+_GOOGLE_OAUTH_RE = re.compile(rf'\bGOCSPX-[A-Za-z0-9_-]{{24,64}}{_END}')
 
 
 # severity: critical > high > medium > low
@@ -249,6 +329,12 @@ class ValuePattern(NamedTuple):
     label: str
     min_entropy: float
     severity: Severity
+    keywords: tuple[str, ...] = ()
+    env_name: str | None = None
+    # Extra literals of which at least one must appear on the line (or block),
+    # anywhere, for the row to run. Unlike keywords they need not be part of
+    # the match. Used for weak prefixes that need surrounding context.
+    context: tuple[str, ...] = ()
 
 
 VALUE_PATTERNS: list[ValuePattern] = [
@@ -260,23 +346,301 @@ VALUE_PATTERNS: list[ValuePattern] = [
     # placeholders (e.g. an AKIA + constant body in a .env.example) are also
     # flagged — a false positive is noise, a missed live key is a leak. Suppress
     # known placeholders via .credactorignore.
-    ValuePattern(_AWS_RE, 'AWS access key', 0.0, 'critical'),
-    ValuePattern(_GCP_RE, 'GCP API key', 0.0, 'critical'),
-    ValuePattern(_STRIPE_LIVE_RE, 'Stripe live key', 0.0, 'critical'),
-    ValuePattern(_GITHUB_RE, 'GitHub token', 0.0, 'critical'),
-    ValuePattern(_GITLAB_RE, 'GitLab token', 0.0, 'critical'),
-    ValuePattern(_SLACK_RE, 'Slack token', 0.0, 'critical'),
-    ValuePattern(_NPM_RE, 'npm token', 0.0, 'critical'),
-    ValuePattern(_PYPI_RE, 'PyPI token', 0.0, 'critical'),
-    ValuePattern(_PEM_KEY_RE, 'private key header', 0.0, 'critical'),
+    ValuePattern(
+        _AWS_RE,
+        'AWS access key',
+        0.0,
+        'critical',
+        keywords=('AKIA', 'ASIA', 'ABIA', 'ACCA', 'AROA', 'AIDA', 'ANPA', 'ANVA', 'AIPA'),
+    ),
+    ValuePattern(_GCP_RE, 'GCP API key', 0.0, 'critical', keywords=('AIza',)),
+    ValuePattern(_STRIPE_LIVE_RE, 'Stripe live key', 0.0, 'critical', keywords=('k_live_',)),
+    ValuePattern(
+        _GITHUB_RE,
+        'GitHub token',
+        0.0,
+        'critical',
+        keywords=('ghp_', 'gho_', 'ghs_', 'ghu_', 'ghr_', 'github_pat_'),
+    ),
+    ValuePattern(
+        _GITLAB_RE,
+        'GitLab token',
+        0.0,
+        'critical',
+        keywords=(
+            'glpat-',
+            'gldt-',
+            'glrt-',
+            'glft-',
+            'glsoat-',
+            'glffct-',
+            'glimt-',
+            'glagent-',
+            'gloas-',
+            'glcbt-',
+            'glptt-',
+        ),
+    ),
+    ValuePattern(_SLACK_RE, 'Slack token', 0.0, 'critical', keywords=('xox', 'xapp-')),
+    ValuePattern(_NPM_RE, 'npm token', 0.0, 'critical', keywords=('npm_',)),
+    ValuePattern(_PYPI_RE, 'PyPI token', 0.0, 'critical', keywords=('pypi-AgE',)),
+    ValuePattern(_PEM_KEY_RE, 'private key header', 0.0, 'critical', keywords=('-----BEGIN',)),
+    # Vendor rules, grouped by provider category
+    ValuePattern(
+        _OPENAI_RE,
+        'OpenAI API key',
+        0.0,
+        'critical',
+        keywords=('sk-proj-', 'sk-svcacct-', 'sk-admin-', 'T3BlbkFJ'),
+        env_name='OPENAI_API_KEY',
+    ),
+    ValuePattern(
+        _ANTHROPIC_RE,
+        'Anthropic API key',
+        0.0,
+        'critical',
+        keywords=('sk-ant-',),
+        env_name='ANTHROPIC_API_KEY',
+    ),
+    ValuePattern(
+        _HUGGINGFACE_RE,
+        'Hugging Face token',
+        0.0,
+        'critical',
+        keywords=('hf_', 'api_org_'),
+        env_name='HF_TOKEN',
+    ),
+    ValuePattern(
+        _GROQ_RE,
+        'Groq API key',
+        0.0,
+        'critical',
+        keywords=('gsk_',),
+        env_name='GROQ_API_KEY',
+    ),
+    ValuePattern(
+        _ATLASSIAN_RE,
+        'Atlassian API token',
+        0.0,
+        'critical',
+        keywords=('ATATT3',),
+        env_name='ATLASSIAN_API_TOKEN',
+    ),
+    ValuePattern(
+        _DOCKERHUB_RE,
+        'Docker Hub token',
+        0.0,
+        'critical',
+        keywords=('dckr_',),
+        env_name='DOCKERHUB_TOKEN',
+    ),
+    ValuePattern(
+        _DIGITALOCEAN_RE,
+        'DigitalOcean token',
+        0.0,
+        'critical',
+        keywords=('doo_v1_', 'dop_v1_', 'dor_v1_'),
+        env_name='DIGITALOCEAN_TOKEN',
+    ),
+    ValuePattern(
+        _AZURE_AD_RE,
+        'Azure AD client secret',
+        0.0,
+        'critical',
+        keywords=('Q~',),
+        env_name='AZURE_CLIENT_SECRET',
+    ),
+    ValuePattern(
+        _AZURE_STORAGE_RE,
+        'Azure storage key',
+        0.0,
+        'critical',
+        keywords=('AccountKey=',),
+        env_name='AZURE_STORAGE_KEY',
+    ),
+    ValuePattern(
+        _VERCEL_RE,
+        'Vercel token',
+        0.0,
+        'critical',
+        keywords=('vcp_', 'vca_', 'vcr_', 'vci_', 'vck_'),
+        env_name='VERCEL_TOKEN',
+    ),
+    ValuePattern(
+        _CLOUDFLARE_RE,
+        'Cloudflare API token',
+        0.0,
+        'critical',
+        keywords=('cfut_', 'cfat_'),
+        env_name='CLOUDFLARE_API_TOKEN',
+    ),
+    ValuePattern(
+        _DATABRICKS_RE,
+        'Databricks token',
+        0.0,
+        'critical',
+        keywords=('dapi',),
+        env_name='DATABRICKS_TOKEN',
+    ),
+    ValuePattern(
+        _VAULT_RE,
+        'Vault token',
+        0.0,
+        'critical',
+        keywords=('hvs.', 'hvb.'),
+        env_name='VAULT_TOKEN',
+    ),
+    ValuePattern(
+        _TERRAFORM_CLOUD_RE,
+        'Terraform Cloud token',
+        0.0,
+        'critical',
+        keywords=('.atlasv1.',),
+        env_name='TFE_TOKEN',
+    ),
+    ValuePattern(
+        _SLACK_WEBHOOK_RE,
+        'Slack webhook URL',
+        0.0,
+        'high',
+        keywords=('hooks.slack.com/',),
+        env_name='SLACK_WEBHOOK_URL',
+    ),
+    ValuePattern(
+        _DISCORD_WEBHOOK_RE,
+        'Discord webhook URL',
+        0.0,
+        'high',
+        keywords=('discord',),
+        env_name='DISCORD_WEBHOOK_URL',
+    ),
+    ValuePattern(
+        _TELEGRAM_RE,
+        'Telegram bot token',
+        0.0,
+        'critical',
+        keywords=(':AA',),
+        env_name='TELEGRAM_BOT_TOKEN',
+    ),
+    ValuePattern(
+        _SENDGRID_RE,
+        'SendGrid API key',
+        0.0,
+        'critical',
+        keywords=('SG.',),
+        env_name='SENDGRID_API_KEY',
+    ),
+    ValuePattern(
+        _TWILIO_RE,
+        'Twilio API key',
+        0.0,
+        'critical',
+        keywords=('SK',),
+        env_name='TWILIO_API_KEY',
+    ),
+    ValuePattern(
+        _STRIPE_WEBHOOK_RE,
+        'Stripe webhook secret',
+        0.0,
+        'critical',
+        keywords=('whsec_',),
+        env_name='STRIPE_WEBHOOK_SECRET',
+    ),
+    ValuePattern(
+        _SQUARE_RE,
+        'Square token',
+        0.0,
+        'critical',
+        keywords=('sq0atp-', 'sq0csp-'),
+        env_name='SQUARE_ACCESS_TOKEN',
+    ),
+    ValuePattern(
+        _SQUARE_EAAA_RE,
+        'Square access token',
+        0.0,
+        'critical',
+        keywords=('EAAA',),
+        env_name='SQUARE_ACCESS_TOKEN',
+        # 'Bearer': the token is sent as Authorization: Bearer EAAA...
+        context=('square', 'Square', 'SQUARE', 'Bearer', 'bearer', 'BEARER'),
+    ),
+    ValuePattern(
+        _SHOPIFY_RE,
+        'Shopify token',
+        0.0,
+        'critical',
+        keywords=('shpat_', 'shpca_', 'shppa_', 'shpss_'),
+        env_name='SHOPIFY_ACCESS_TOKEN',
+    ),
+    ValuePattern(
+        _SENTRY_RE,
+        'Sentry auth token',
+        0.0,
+        'critical',
+        keywords=('sntryu_', 'sntrys_'),
+        env_name='SENTRY_AUTH_TOKEN',
+    ),
+    ValuePattern(
+        _NEW_RELIC_RE,
+        'New Relic key',
+        0.0,
+        'critical',
+        keywords=('NRAK-', 'NRII-', 'NRJS-'),
+        env_name='NEW_RELIC_API_KEY',
+    ),
+    ValuePattern(
+        _GRAFANA_RE,
+        'Grafana token',
+        0.0,
+        'critical',
+        keywords=('glsa_', 'glc_'),
+        env_name='GRAFANA_TOKEN',
+    ),
+    ValuePattern(
+        _POSTMAN_RE,
+        'Postman API key',
+        0.0,
+        'critical',
+        keywords=('PMAK-',),
+        env_name='POSTMAN_API_KEY',
+    ),
+    ValuePattern(
+        _NOTION_RE,
+        'Notion token',
+        0.0,
+        'critical',
+        keywords=('ntn_',),
+        env_name='NOTION_TOKEN',
+    ),
+    ValuePattern(
+        _GOOGLE_OAUTH_RE,
+        'Google OAuth client secret',
+        0.0,
+        'critical',
+        keywords=('GOCSPX-',),
+        env_name='GOOGLE_CLIENT_SECRET',
+    ),
     # Structural patterns — high severity
-    ValuePattern(_JWT_RE, 'JWT token', 3.3, 'high'),
-    ValuePattern(_CONN_STRING_RE, 'connection string', 2.5, 'high'),
-    ValuePattern(_STRIPE_TEST_RE, 'Stripe test key', 3.0, 'medium'),
-    # Heuristic patterns — medium/low severity
+    ValuePattern(_JWT_RE, 'JWT token', 3.3, 'high', keywords=('eyJ',)),
+    ValuePattern(_CONN_STRING_RE, 'connection string', 2.5, 'high', keywords=('://',)),
+    ValuePattern(_STRIPE_TEST_RE, 'Stripe test key', 3.0, 'medium', keywords=('k_test_',)),
+    # Heuristic patterns, medium/low severity (ungated: always run)
     ValuePattern(_HEX_RE, 'hex credential', 3.5, 'medium'),
     ValuePattern(_B64_RE, 'high-entropy string', 3.8, 'low'),
 ]
+
+
+def _build_keyword_gate(patterns: list[ValuePattern]) -> re.Pattern[str]:
+    """Compile one literal alternation of every keyword across *patterns*."""
+    kws = sorted({kw for vp in patterns for kw in vp.keywords}, key=len, reverse=True)
+    return re.compile('|'.join(re.escape(kw) for kw in kws))
+
+
+_KEYWORD_GATE: re.Pattern[str] = _build_keyword_gate(VALUE_PATTERNS)
+_UNGATED_PATTERNS: tuple[ValuePattern, ...] = tuple(vp for vp in VALUE_PATTERNS if not vp.keywords)
+VALUE_PATTERN_ENV_NAMES: dict[str, str] = {
+    vp.label: vp.env_name for vp in VALUE_PATTERNS if vp.env_name is not None
+}
 
 # ---------------------------------------------------------------------------
 # Assignment detection — variable/key name on the left, value on the right
@@ -437,6 +801,12 @@ _HEURISTIC_VALUE_LABELS = ('hex credential', 'high-entropy string')
 def _known_format(value: str) -> bool:
     """Whether a detector other than the two shape heuristics recognises
     *value*, so no hash-like key can make it a hash output."""
-    return any(
-        vp.pattern.search(value) for vp in VALUE_PATTERNS if vp.label not in _HEURISTIC_VALUE_LABELS
-    )
+    gate_hit = _KEYWORD_GATE.search(value) is not None
+    for vp in VALUE_PATTERNS:
+        if vp.label in _HEURISTIC_VALUE_LABELS:
+            continue
+        if vp.keywords and (not gate_hit or not any(kw in value for kw in vp.keywords)):
+            continue
+        if vp.pattern.search(value):
+            return True
+    return False

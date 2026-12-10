@@ -1624,6 +1624,17 @@ def deduplicate_findings(
             # TruffleHog Verified duplicate may carry 'critical'; merge to the
             # higher severity so the escalation is honoured (count unchanged).
             survivor = result[seen[key]]
+            if survivor.get('no_sweep') and not f.get('no_sweep'):
+                # The survivor is a part cut out of a URL, and this finding
+                # reports the same value on its own. Keep this one: its type
+                # names the env var, and its value is swept from the whole
+                # file, as it was before parts existed.
+                if SEVERITY_RANK.get(survivor.get('severity', 'medium'), 1) > SEVERITY_RANK.get(
+                    f.get('severity', 'medium'), 1
+                ):
+                    f = {**f, 'severity': survivor['severity']}
+                result[seen[key]] = f
+                continue
             dropped_sev = f.get('severity', 'medium')
             if SEVERITY_RANK.get(dropped_sev, 1) > SEVERITY_RANK.get(
                 survivor.get('severity', 'medium'), 1

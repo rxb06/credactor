@@ -175,11 +175,11 @@
    {
     "commit": null,
     "line": 1,
-    "preview": "cef06aba42cc7509",
-    "raw": "pypi = \"<v:cef06aba42cc7509>\"",
+    "preview": "f26285d6a3715826",
+    "raw": "pypi = \"<v:f26285d6a3715826>\"",
     "severity": "critical",
     "type": "pattern:PyPI token",
-    "value": "cef06aba42cc7509"
+    "value": "f26285d6a3715826"
    }
   ],
   "server.pem": [
@@ -224,6 +224,314 @@
     "severity": "high",
     "type": "variable:db_password",
     "value": "a1018b48e0e14372"
+   }
+  ],
+  "vendor_anthropic.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "8f69318e7d9595bd",
+    "raw": "x = \"<v:9208f847e29a9288>\"",
+    "severity": "critical",
+    "type": "pattern:Anthropic API key",
+    "value": "9208f847e29a9288"
+   }
+  ],
+  "vendor_atlassian.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "a4588cb8e664b4af",
+    "raw": "x = \"<v:ce4c68caadfaffed>\"",
+    "severity": "critical",
+    "type": "pattern:Atlassian API token",
+    "value": "ce4c68caadfaffed"
+   }
+  ],
+  "vendor_azure_ad.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "9132ae1c8ed26087",
+    "raw": "x = \"<v:9132ae1c8ed26087>\"",
+    "severity": "critical",
+    "type": "pattern:Azure AD client secret",
+    "value": "9132ae1c8ed26087"
+   }
+  ],
+  "vendor_azure_storage.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "034ab25fd45bc337",
+    "raw": "x = \"AccountKey=<v:14caa8b848cc40b2>\"",
+    "severity": "critical",
+    "type": "pattern:Azure storage key",
+    "value": "14caa8b848cc40b2"
+   }
+  ],
+  "vendor_cloudflare.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "906628abe46764bd",
+    "raw": "x = \"<v:906628abe46764bd>\"",
+    "severity": "critical",
+    "type": "pattern:Cloudflare API token",
+    "value": "906628abe46764bd"
+   }
+  ],
+  "vendor_databricks.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "8ae64a89fd95f887",
+    "raw": "x = \"<v:8ae64a89fd95f887>\"",
+    "severity": "critical",
+    "type": "pattern:Databricks token",
+    "value": "8ae64a89fd95f887"
+   }
+  ],
+  "vendor_discord_wh.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "ac62a1a0d3051dc7",
+    "raw": "x = \"<v:c2dccd12b1a3dcb0>\"",
+    "severity": "high",
+    "type": "pattern:Discord webhook URL",
+    "value": "c2dccd12b1a3dcb0"
+   }
+  ],
+  "vendor_do.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "d256b85bb40c1d8c",
+    "raw": "x = \"<v:1cb1763e698453f1>\"",
+    "severity": "critical",
+    "type": "pattern:DigitalOcean token",
+    "value": "1cb1763e698453f1"
+   }
+  ],
+  "vendor_dockerhub.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "6302f9a4e9758ff1",
+    "raw": "x = \"<v:6302f9a4e9758ff1>\"",
+    "severity": "critical",
+    "type": "pattern:Docker Hub token",
+    "value": "6302f9a4e9758ff1"
+   }
+  ],
+  "vendor_google_oauth.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "234c9807e455721b",
+    "raw": "x = \"<v:234c9807e455721b>\"",
+    "severity": "critical",
+    "type": "pattern:Google OAuth client secret",
+    "value": "234c9807e455721b"
+   }
+  ],
+  "vendor_grafana.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "fce6d96ac69cbbd3",
+    "raw": "x = \"<v:fce6d96ac69cbbd3>\"",
+    "severity": "critical",
+    "type": "pattern:Grafana token",
+    "value": "fce6d96ac69cbbd3"
+   }
+  ],
+  "vendor_groq.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "f1dc5dd6420e4dfb",
+    "raw": "x = \"<v:f1dc5dd6420e4dfb>\"",
+    "severity": "critical",
+    "type": "pattern:Groq API key",
+    "value": "f1dc5dd6420e4dfb"
+   }
+  ],
+  "vendor_hf.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "8cd9fd21ed9f400d",
+    "raw": "x = \"<v:8cd9fd21ed9f400d>\"",
+    "severity": "critical",
+    "type": "pattern:Hugging Face token",
+    "value": "8cd9fd21ed9f400d"
+   }
+  ],
+  "vendor_newrelic.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "f0b0605dac6860b9",
+    "raw": "x = \"<v:f0b0605dac6860b9>\"",
+    "severity": "critical",
+    "type": "pattern:New Relic key",
+    "value": "f0b0605dac6860b9"
+   }
+  ],
+  "vendor_notion.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "7cb93ab7cfa65d37",
+    "raw": "x = \"<v:7cb93ab7cfa65d37>\"",
+    "severity": "critical",
+    "type": "pattern:Notion token",
+    "value": "7cb93ab7cfa65d37"
+   }
+  ],
+  "vendor_openai.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "8bc619e22950e094",
+    "raw": "x = \"<v:8bc619e22950e094>\"",
+    "severity": "critical",
+    "type": "pattern:OpenAI API key",
+    "value": "8bc619e22950e094"
+   }
+  ],
+  "vendor_postman.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "3f4fa06f0492b7be",
+    "raw": "x = \"<v:404c14d28e592c1e>\"",
+    "severity": "critical",
+    "type": "pattern:Postman API key",
+    "value": "404c14d28e592c1e"
+   }
+  ],
+  "vendor_sendgrid.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "468c01de0c11b2f4",
+    "raw": "x = \"<v:38b9da79434db9f3>\"",
+    "severity": "critical",
+    "type": "pattern:SendGrid API key",
+    "value": "38b9da79434db9f3"
+   }
+  ],
+  "vendor_sentry.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "06858672104e31ca",
+    "raw": "x = \"<v:21d345c8154e1612>\"",
+    "severity": "critical",
+    "type": "pattern:Sentry auth token",
+    "value": "21d345c8154e1612"
+   }
+  ],
+  "vendor_shopify.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "55d88271bed874a4",
+    "raw": "x = \"<v:55d88271bed874a4>\"",
+    "severity": "critical",
+    "type": "pattern:Shopify token",
+    "value": "55d88271bed874a4"
+   }
+  ],
+  "vendor_slack_wh.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "ebcde10a32bf240c",
+    "raw": "x = \"<v:7687c5929562e50d>\"",
+    "severity": "high",
+    "type": "pattern:Slack webhook URL",
+    "value": "7687c5929562e50d"
+   }
+  ],
+  "vendor_square.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "eafdebd251ae5066",
+    "raw": "x = \"<v:eafdebd251ae5066>\"",
+    "severity": "critical",
+    "type": "pattern:Square token",
+    "value": "eafdebd251ae5066"
+   }
+  ],
+  "vendor_stripe_wh.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "ffc0b4caf28f2636",
+    "raw": "x = \"<v:ffc0b4caf28f2636>\"",
+    "severity": "critical",
+    "type": "pattern:Stripe webhook secret",
+    "value": "ffc0b4caf28f2636"
+   }
+  ],
+  "vendor_telegram.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "fa9191c3c9c184f4",
+    "raw": "x = \"<v:fa9191c3c9c184f4>\"",
+    "severity": "critical",
+    "type": "pattern:Telegram bot token",
+    "value": "fa9191c3c9c184f4"
+   }
+  ],
+  "vendor_tfe.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "88c4c5dfe106e074",
+    "raw": "x = \"<v:6f5591044b173bc9>\"",
+    "severity": "critical",
+    "type": "pattern:Terraform Cloud token",
+    "value": "6f5591044b173bc9"
+   }
+  ],
+  "vendor_twilio.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "5e9330156b839274",
+    "raw": "x = \"<v:5e9330156b839274>\"",
+    "severity": "critical",
+    "type": "pattern:Twilio API key",
+    "value": "5e9330156b839274"
+   }
+  ],
+  "vendor_vault.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "56f67fa8983a0adb",
+    "raw": "x = \"<v:61f325191727ef73>\"",
+    "severity": "critical",
+    "type": "pattern:Vault token",
+    "value": "61f325191727ef73"
+   }
+  ],
+  "vendor_vercel.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "7ec833ffc44afe57",
+    "raw": "x = \"<v:7ec833ffc44afe57>\"",
+    "severity": "critical",
+    "type": "pattern:Vercel token",
+    "value": "7ec833ffc44afe57"
    }
   ],
   "weakpw1.py": [
@@ -323,16 +631,72 @@
   "jwtc.py": "ef81a5298d9e4c72",
   "legacy.py": "5af87c816d252439",
   "main.go": "dbcf77de1ccef072",
+  "neg_vendor_anthropic.py": "b63797383d096271",
+  "neg_vendor_atlassian.py": "e2ffa382802d4191",
+  "neg_vendor_azure_ad.py": "3b333e264067053b",
+  "neg_vendor_azure_storage.py": "d324f9544ff533c7",
+  "neg_vendor_cloudflare.py": "d3c8307d8af500da",
+  "neg_vendor_databricks.py": "1596e741869de99a",
+  "neg_vendor_discord_wh.py": "e5e01b1fcf847942",
+  "neg_vendor_do.py": "e7d1b3dc3ed6200f",
+  "neg_vendor_dockerhub.py": "b3d38f73a4d5b38a",
+  "neg_vendor_google_oauth.py": "e05b7e2c5fbaea96",
+  "neg_vendor_grafana.py": "5fb59a69d01c02dc",
+  "neg_vendor_groq.py": "dd186151c86830a3",
+  "neg_vendor_hf.py": "a711fc32c78aaf2b",
+  "neg_vendor_newrelic.py": "f425f4d28c044e3f",
+  "neg_vendor_notion.py": "4d9fc65123cda568",
+  "neg_vendor_openai.py": "bae240750307dcb3",
+  "neg_vendor_postman.py": "46634a52c26fa1c4",
+  "neg_vendor_sendgrid.py": "e48c6983aebe3827",
+  "neg_vendor_sentry.py": "5ef7f50b8cc5c0cb",
+  "neg_vendor_shopify.py": "aca6e4f5d923f50c",
+  "neg_vendor_slack_wh.py": "fc09a70212a0b02e",
+  "neg_vendor_square.py": "c969683ffc383012",
+  "neg_vendor_stripe_wh.py": "0e3f924a44b73cd7",
+  "neg_vendor_telegram.py": "3986ba746b9f2832",
+  "neg_vendor_tfe.py": "2f7de859dd8e0d89",
+  "neg_vendor_twilio.py": "33a7fa28583428f4",
+  "neg_vendor_vault.py": "531db73f2a07c8c3",
+  "neg_vendor_vercel.py": "4c43c590b1bc8026",
   "npm.py": "42a92ae3568b72e6",
   "pem_inline.py": "7dc8e050e97aafb7",
   "ph1.py": "66dbc292e1686261",
   "ph2.py": "2c10d3e155e03736",
   "ph3.py": "26dd0fe1354a5b85",
-  "pypi.py": "2d0172d7cb07e676",
+  "pypi.py": "6a9fd79c3c0a7843",
   "server.pem": "5d1c66b58a809314",
   "slack.py": "43d324d3360a0bc8",
   "stripe.py": "34a7d20d43cae7c3",
   "strongpw.py": "00007ec199b07ad1",
+  "vendor_anthropic.py": "a56e3af55d45d9c1",
+  "vendor_atlassian.py": "7027dbced1ca37e3",
+  "vendor_azure_ad.py": "063c5061caf7751c",
+  "vendor_azure_storage.py": "f0ed74f1f54ed1b1",
+  "vendor_cloudflare.py": "3fbd3f0479ef2198",
+  "vendor_databricks.py": "aa01999b14c87e25",
+  "vendor_discord_wh.py": "2020223b1eb4e48d",
+  "vendor_do.py": "53fedba1d2582dbe",
+  "vendor_dockerhub.py": "93f5e0a20457ee32",
+  "vendor_google_oauth.py": "269819c22046406c",
+  "vendor_grafana.py": "11a6a357fe5a17a7",
+  "vendor_groq.py": "9cabc768db8c4091",
+  "vendor_hf.py": "2570cc2f215c19f8",
+  "vendor_newrelic.py": "9d1545eda36aa01e",
+  "vendor_notion.py": "e070fdec3d38ac57",
+  "vendor_openai.py": "94f2c2779513f80d",
+  "vendor_postman.py": "ec04d1b13fd7770a",
+  "vendor_sendgrid.py": "a218687422400bb8",
+  "vendor_sentry.py": "77e7d31b4ae919bf",
+  "vendor_shopify.py": "bc73ffba0dcd75ff",
+  "vendor_slack_wh.py": "f11a2f3cae911e47",
+  "vendor_square.py": "f9cf238e4eec540e",
+  "vendor_stripe_wh.py": "62393a19e3d85b82",
+  "vendor_telegram.py": "041d715389afde82",
+  "vendor_tfe.py": "59487df98716b5b2",
+  "vendor_twilio.py": "3a72c4e697c5dcc8",
+  "vendor_vault.py": "4fc1295dcbccdfe6",
+  "vendor_vercel.py": "a2c8b00a3ec9de9e",
   "weakpw1.py": "db03a51401c99b59",
   "weakpw2.py": "ea1c5e4157eb91b9",
   "web.config": "bc76e07468303ccb"
