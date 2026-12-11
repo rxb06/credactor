@@ -727,9 +727,10 @@ class TestShouldScanFile:
 
 
 class TestCommentProviderScan:
-    """M3: deterministic provider prefixes (critical severity) are scanned on
-    comment lines — a commented-out live key is a common leak shape — while the
-    heuristic/structural patterns stay code-only to avoid prose false-positives."""
+    """M3: deterministic rules (no entropy floor: provider prefixes and webhook
+    URLs) are scanned on comment lines, since a commented-out live key is a
+    common leak shape, while the heuristic/structural patterns stay code-only
+    to avoid prose false-positives."""
 
     _AWS = 'AKIA' + 'IOSFODNN7EXAMPLE'
 
@@ -885,7 +886,7 @@ class TestProviderEntropyFloor:
             'npm_' + 'a' * 36,  # npm
             'xoxb-' + '1' * 20,  # Slack
             'sk_live_' + '0' * 24,  # Stripe live
-            'pypi-' + 'a' * 16,  # PyPI
+            'pypi-AgEIcHlwaS5vcmc' + 'a' * 16,  # PyPI
         ],
     )
     def test_low_entropy_provider_tokens_detected(self, config, tok):
@@ -1134,3 +1135,529 @@ class TestPartialMaskSafeValue:
         for idx, line in enumerate(samples):
             findings = scan_line(idx + 1, line, 'app.py', config=cfg)
             assert findings == [], f'sample {idx} was unexpectedly flagged'
+
+
+_CHANGED_SCANNER_CASES: dict[str, tuple[str, str]] = {
+    'aws_abia': ('AWS access key', 'ABIA' + 'IOSFODNN7EXAMPLE'),
+    'aws_acca': ('AWS access key', 'ACCA' + 'IOSFODNN7EXAMPLE'),
+    'github_ghr': ('GitHub token', 'ghr_' + '1234567890abcdef' + 'ABCDEFGH'),
+    'slack_xoxe': ('Slack token', 'xoxe-' + '1234567890ab-' + 'Zq8Wm3Nx7Kp2'),
+    'slack_xapp': (
+        'Slack token',
+        'xapp-1-' + 'A01B2C3D4E5-' + '1234567890123-' + 'abcdef0123456789abcdef0123456789',
+    ),
+    'gitlab_gldt': ('GitLab token', 'gldt-' + 'aB1cD2eF3gH4iJ5kL6mN'),
+    'pypi_org': (
+        'PyPI token',
+        'pypi-AgEIcHlwaS5vcmc' + 'aB1cD2eF3gH4iJ5kL6mNoP7qR8sT9uV0wX1yZ2aB3cD4eF5gH6',
+    ),
+    'pypi_test': (
+        'PyPI token',
+        'pypi-AgENdGVzdC5weXBpLm9yZw' + 'aB1cD2eF3gH4iJ5kL6mNoP7qR8sT9uV0wX1yZ2aB3cD4eF5gH6',
+    ),
+}
+
+
+class TestChangedRulesScanner:
+    @pytest.mark.parametrize(
+        'case_id',
+        list(_CHANGED_SCANNER_CASES),
+        ids=list(_CHANGED_SCANNER_CASES),
+    )
+    def test_changed_rule_contexts_and_comment(self, case_id):
+        label, token = _CHANGED_SCANNER_CASES[case_id]
+        cfg = Config(no_color=True)
+        for ctx_id, line in [
+            ('assign', f'x = "{token}"'),
+            ('arg', f'call("{token}")'),
+            ('list', f'items = ["{token}"]'),
+            ('comment', f'# {token}'),
+        ]:
+            findings = scan_line(1, line, 'app.py', config=cfg)
+            has_expected = any(
+                f['type'] == f'pattern:{label}' and f['severity'] == 'critical' for f in findings
+            )
+            assert has_expected, f'{case_id} ({ctx_id}): expected pattern:{label}'
+
+    def test_old_pypi_package_name_not_flagged(self):
+        cfg = Config(no_color=True)
+        line = 'pkg = "pypi-' + 'simple-repository-browser"'
+        findings = scan_line(1, line, 'app.py', config=cfg)
+        assert findings == [], 'PyPI package name should not flag'
+
+
+_VENDOR_SCANNER_CASES: dict[str, tuple[str, str, str]] = {
+    'openai': ('OpenAI API key', 'critical', 'sk-proj-' + 'aB1cD2eF3gH4iJ5kL6mN_' * 2 + 'xy'),
+    'openai_legacy': (
+        'OpenAI API key',
+        'critical',
+        'sk-' + 'aB1cD2eF3gH4iJ5kL6mN' + 'T3BlbkFJ' + 'oP7qR8sT9uV0wX1yZ2aB',
+    ),
+    'anthropic': ('Anthropic API key', 'critical', 'sk-ant-api03-' + 'aB1c_' * 18 + 'xyzAA'),
+    'huggingface': (
+        'Hugging Face token',
+        'critical',
+        'hf_' + 'AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh',
+    ),
+    'groq': ('Groq API key', 'critical', 'gsk_' + 'aB1c' * 13),
+    'atlassian': ('Atlassian API token', 'critical', 'ATATT3' + 'aB1c_=' * 31),
+    'dockerhub': ('Docker Hub token', 'critical', 'dckr_pat_' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9'),
+    'digitalocean': ('DigitalOcean token', 'critical', 'dop_v1_' + 'a1b2c3d4' * 8),
+    'azure_ad': (
+        'Azure AD client secret',
+        'critical',
+        'abc8Q~' + 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456',
+    ),
+    'azure_storage': (
+        'Azure storage key',
+        'critical',
+        'AccountKey=' + 'AbCd12+/' * 10 + 'AbCd12' + '==',
+    ),
+    'vercel': ('Vercel token', 'critical', 'vcp_' + 'aB1cD2eF' * 7),
+    'cloudflare': ('Cloudflare API token', 'critical', 'cfut_' + 'Ab12' * 10 + 'a1b2c3d4'),
+    'databricks': ('Databricks token', 'critical', 'dapi' + '0123456789abcdef' * 2),
+    'vault': ('Vault token', 'critical', 'hvs.' + 'aB1cD2eF3gH4iJ5kL6' * 5),
+    'terraform': (
+        'Terraform Cloud token',
+        'critical',
+        'AbCd1234EfGh56.atlasv1.' + 'aB1cD2eF3g' * 6,
+    ),
+    'slack_webhook': (
+        'Slack webhook URL',
+        'high',
+        'https://'
+        + 'hooks.slack.com/services/'
+        + 'T12345678/B12345678/'
+        + 'AbCdEfGhIjKlMnOpQrStUvWx',
+    ),
+    'discord_webhook': (
+        'Discord webhook URL',
+        'high',
+        'https://'
+        + 'discord.com/api/v10/webhooks/'
+        + '123456789012345678/'
+        + 'aB1cD2eF3gH4iJ5kL6mN' * 3,
+    ),
+    'telegram': (
+        'Telegram bot token',
+        'critical',
+        '123456789:AA' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uVw',
+    ),
+    'sendgrid': (
+        'SendGrid API key',
+        'critical',
+        'SG.' + 'aB1cD2eF3gH4iJ5kL6mN7o' + '.' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uVwXyZ1234567',
+    ),
+    'twilio': ('Twilio API key', 'critical', 'SK' + '0123456789abcdef' * 2),
+    'stripe_webhook': ('Stripe webhook secret', 'critical', 'whsec_' + 'aB1cD2eF' * 4),
+    'square': ('Square token', 'critical', 'sq0atp-' + 'aB1cD2eF3gH4iJ5kL6mN7o'),
+    'shopify': ('Shopify token', 'critical', 'shpat_' + 'a1b2c3d4' * 4),
+    'sentry': ('Sentry auth token', 'critical', 'sntryu_' + 'a1b2c3d4' * 8),
+    'newrelic': ('New Relic key', 'critical', 'NRAK-' + 'A1b2C3d4E' * 3),
+    'grafana': ('Grafana token', 'critical', 'glsa_' + 'aB1cD2eF' * 4 + '_1234abcd'),
+    'postman': (
+        'Postman API key',
+        'critical',
+        'PMAK-' + 'a1b2c3d4' * 3 + '-' + '0123456789abcdef' * 2 + '01',
+    ),
+    'notion': ('Notion token', 'critical', 'ntn_' + '12345678901' + 'aB1cD' * 7),
+    'google_oauth': (
+        'Google OAuth client secret',
+        'critical',
+        'GOCSPX-' + 'aB1cD2eF3gH4iJ5kL6mN7oP8',
+    ),
+}
+
+
+class TestVendorRulesScanner:
+    @pytest.mark.parametrize(
+        'case_id',
+        list(_VENDOR_SCANNER_CASES),
+        ids=list(_VENDOR_SCANNER_CASES),
+    )
+    def test_vendor_contexts_and_comments(self, case_id):
+        label, expected_sev, token = _VENDOR_SCANNER_CASES[case_id]
+        cfg = Config(no_color=True)
+        for ctx_id, line in [
+            ('assign', f'x = "{token}"'),
+            ('arg', f'call("{token}")'),
+            ('list', f'items = ["{token}"]'),
+            ('comment', f'# {token}'),
+        ]:
+            findings = scan_line(1, line, 'app.py', config=cfg)
+            has_expected = any(
+                f['type'] == f'pattern:{label}' and f['severity'] == expected_sev for f in findings
+            )
+            assert has_expected, f'{case_id} ({ctx_id}): expected pattern:{label} ({expected_sev})'
+
+    @pytest.mark.parametrize(
+        'case_id',
+        ['sendgrid', 'vault', 'terraform'],
+        ids=['sendgrid', 'vault', 'terraform'],
+    )
+    def test_dotted_tokens_detected_under_api_key_and_neutral(self, case_id):
+        label, expected_sev, token = _VENDOR_SCANNER_CASES[case_id]
+        cfg = Config(no_color=True)
+        for var in ('api_key', 'x'):
+            findings = scan_line(1, f'{var} = "{token}"', 'app.py', config=cfg)
+            has_expected = any(
+                f['type'] == f'pattern:{label}' and f['severity'] == expected_sev for f in findings
+            )
+            assert has_expected, f'{case_id} ({var}): dotted token missed'
+
+
+class TestDeterministicRulesSkipUrlAndPathChecks:
+    """A deterministic rule's match is reported even when it looks like a plain
+    link or a slash-heavy path, which the safe-value checks would drop."""
+
+    _SLACK = 'hooks.slack.com/services/' + 'T12345678/B12345678/' + 'AbCdEfGhIjKlMnOpQrStUvWx'
+
+    @pytest.mark.parametrize('scheme', ['https://', 'http://', ''])
+    def test_webhook_with_or_without_scheme(self, config, scheme):
+        url = scheme + self._SLACK
+        findings = scan_line(1, f'x = "{url}"', 'a.py', config=config)
+        assert [(f['type'], f['full_value']) for f in findings] == [
+            ('pattern:Slack webhook URL', url)
+        ]
+
+    def test_webhook_in_comment_keeps_scheme(self, config):
+        url = 'https://' + self._SLACK
+        findings = scan_line(1, f'# post to {url}', 'a.py', config=config)
+        assert [f['full_value'] for f in findings] == [url]
+
+    def test_slash_heavy_azure_storage_key(self, config):
+        key = 'a/b/' * 21 + 'ab' + '=='
+        findings = scan_line(1, f'conn = "AccountKey={key};"', 'a.py', config=config)
+        assert [(f['type'], f['full_value']) for f in findings] == [
+            ('pattern:Azure storage key', key)
+        ]
+
+    def test_plain_links_and_paths_stay_safe(self, config):
+        for line in (
+            'x = "https://hooks.slack.com/services/"',
+            'x = "https://discord.com/api/webhooks/"',
+            'x = "/usr/local/share/a/b/c"',
+        ):
+            assert scan_line(1, line, 'a.py', config=config) == []
+
+
+class TestVendorRuleFalsePositivesAndContexts:
+    _TG = '123456789:AA' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uVw'
+    _EAAA = 'EAAA' + 'aB1cD2eF3gH4' * 5
+
+    def _types(self, line, config, name='a.py'):
+        return [(f['type'], f['full_value']) for f in scan_line(1, line, name, config=config)]
+
+    def test_telegram_token_in_bot_api_url(self, config):
+        line = f'URL = "https://api.telegram.org/bot{self._TG}/sendMessage"'
+        assert self._types(line, config) == [('pattern:Telegram bot token', self._TG)]
+
+    @pytest.mark.parametrize(
+        'line',
+        [
+            'const slug = "xoxo-gossip-girl-recap";',
+            '<div className="xoxo-message-container">hi</div>',
+            '// Love you xoxo-forever-and-always',
+        ],
+    )
+    def test_xoxo_words_are_not_slack_tokens(self, config, line):
+        assert scan_line(1, line, 'a.js', config=config) == []
+
+    @pytest.mark.parametrize(
+        'line',
+        [
+            f'SQUARE_ACCESS_TOKEN = "{_EAAA}"',
+            f'SQUARE_ACCESS_TOKEN={_EAAA}',
+            f'square_token: {_EAAA}',
+            f'# Square sandbox token {_EAAA}',
+            f'headers = {{"Authorization": "Bearer {_EAAA}"}}',
+        ],
+    )
+    def test_square_eaaa_token_with_square_context(self, config, line):
+        assert self._types(line, config) == [('pattern:Square access token', self._EAAA)]
+
+    @pytest.mark.parametrize(
+        'line',
+        [
+            # base64 of binary data wrapped at 64 or 76 columns
+            'EAAA' + 'AAorugA3ADMACiu6ACYAKwAKK7oACAAYAAorQRsAFgAQACYAEAA2ABAARgAQ',
+            '"/tkAAP4xAAD+'
+            + 'EAAA'
+            + 'AIMAAABWAAAAhwAAAG4AAABWAAAAVgAAAH8AAABaAAAAYgAAAHoAAAByAAAA"',
+            f'blob = "{_EAAA}"',
+        ],
+    )
+    def test_eaaa_without_square_context_is_not_a_square_token(self, config, line):
+        assert not any('Square' in t for t, _v in self._types(line, config))
+
+    def test_webhook_in_multiline_block_on_a_long_line(self, config, tmp_path):
+        url = (
+            'https://hooks.slack.com/services/'
+            + 'T12345678/B12345678/'
+            + 'AbCdEfGhIjKlMnOpQrStUvWx'
+        )
+        # The line is longer than the per-line cap, so only the multiline pass
+        # sees the URL.
+        body = 'x ' * 2100 + url
+        path = tmp_path / 'a.py'
+        path.write_text(f'DOC = """\n{body}\n"""\n', encoding='utf-8')
+        findings = scan_file(str(path), config=config)
+        assert ('multiline:Slack webhook URL', url) in [
+            (f['type'], f['full_value']) for f in findings
+        ]
+
+    def test_square_context_applies_to_the_multiline_pass(self, config, tmp_path):
+        filler = 'x ' * 2100
+        no_ctx = tmp_path / 'a.py'
+        no_ctx.write_text(f'DOC = """\n{filler}{self._EAAA}\n"""\n', encoding='utf-8')
+        assert not any('Square' in f['type'] for f in scan_file(str(no_ctx), config=config))
+        ctx = tmp_path / 'b.py'
+        ctx.write_text(f'DOC = """\nsquare\n{filler}{self._EAAA}\n"""\n', encoding='utf-8')
+        found = [(f['type'], f['full_value']) for f in scan_file(str(ctx), config=config)]
+        assert ('multiline:Square access token', self._EAAA) in found
+
+    @pytest.mark.parametrize(
+        'line',
+        [
+            'GUIDES = {"BRCA1_1": "ACCAGTTGACCTAGGCTAAG", "TP53_1": "ACCATGGCGTACGATCGATT"}',
+            '# primer: ACCAGGTCATGCATGCAAGT',
+            'sgRNA,ACCATGGCGTACGATCGATT,BRCA1',
+        ],
+    )
+    def test_dna_sequence_after_acca_is_not_an_aws_key(self, config, line):
+        assert scan_line(1, line, 'a.py', config=config) == []
+
+    def test_acca_key_with_a_real_body_is_still_found(self, config):
+        key = 'ACCA' + 'Z7Q2M9X4K8P3W6N1'
+        assert self._types(f'k = "{key}"', config) == [('pattern:AWS access key', key)]
+
+    @pytest.mark.parametrize('scheme', ['bearer', 'BEARER'])
+    def test_square_token_after_any_case_bearer(self, config, scheme):
+        line = f'headers = {{"Authorization": "{scheme} {self._EAAA}"}}'
+        assert self._types(line, config) == [('pattern:Square access token', self._EAAA)]
+
+    @pytest.mark.parametrize(
+        'line',
+        [
+            f'square_logo = "{_EAAA}+AAAA"',
+            f'square_logo = "{_EAAA}/wD"',
+            f'square_logo = "{_EAAA}="',
+            f'square_logo = "AAAA/{_EAAA}"',
+            f'square_logo = "AAAA+{_EAAA}"',
+        ],
+    )
+    def test_square_eaaa_glued_to_base64_is_not_a_square_token(self, config, line):
+        assert not any('Square' in t for t, _v in self._types(line, config))
+
+
+class TestMultilineSkipsValuesTheLineScanFound:
+    """A token on a normal line inside a triple-quoted or template block is
+    reported once, at its own line, so --fix-all does not count a stale
+    duplicate at the block's opening line as failed."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    @pytest.mark.parametrize(
+        ('name', 'template'),
+        [
+            ('a.py', 'DOC = """\nconfig:\n  key: {tok}\n"""\n'),
+            ('a.js', 'const doc = `\nconfig:\n  key: {tok}\n`;\n'),
+        ],
+    )
+    @pytest.mark.parametrize('kind', ['github', 'openai', 'sendgrid'])
+    def test_token_in_block_is_reported_once_and_fixed(self, tmp_path, name, template, kind):
+        import random
+
+        from credactor.redactor import fix_all
+
+        rng = random.Random(4)
+
+        def r(n):
+            return ''.join(rng.choice(self._ALNUM) for _ in range(n))
+
+        tok = {
+            'github': 'gh' + 'p_' + r(36),
+            'openai': 'sk-' + 'proj-' + r(60),
+            'sendgrid': 'SG.' + r(22) + '.' + r(43),
+        }[kind]
+        path = tmp_path / name
+        path.write_text(template.format(tok=tok), encoding='utf-8')
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+        assert [f['line'] for f in findings if f['full_value'] == tok] == [3]
+        assert not [f for f in findings if f['type'].startswith('multiline:')]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        assert tok not in path.read_text(encoding='utf-8')
+
+    def test_one_block_value_is_reported_once(self, tmp_path):
+        tok = 'EA' + 'AA' + 'Mn34Op56Qr78St90Uv12Wx34Yz56Ab78Cd90Ef12Gh34Ij56Kl78Mn90Op12'
+        path = tmp_path / 'cfg.js'
+        path.write_text(
+            f'const cfg = `\nprimary: {tok}\nnote: Bearer, rotate\n`;\n', encoding='utf-8'
+        )
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+        assert [(f['line'], f['type']) for f in findings] == [(2, 'multiline:Square access token')]
+        from credactor.redactor import fix_all
+
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        assert tok not in path.read_text(encoding='utf-8')
+
+    def test_copy_on_a_block_opening_line_is_still_reported(self, tmp_path):
+        from credactor.redactor import fix_all
+
+        hexval = 'eee65f53e9421ce5' + '0211670eae679f02e8d28a79'
+        path = tmp_path / 'a.py'
+        path.write_text(
+            f'HELP = """\nUse the service key below:\n  {hexval}\n"""\n\n'
+            f'CFG = """apikey {hexval}\nregion: eu\n"""\n',
+            encoding='utf-8',
+        )
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+        assert 6 in [f['line'] for f in findings]
+        fix_all(findings, str(tmp_path), cfg)
+        assert hexval not in path.read_text(encoding='utf-8')
+
+    def test_hash_keyed_copy_in_block_keeps_its_finding(self, tmp_path):
+        from credactor.redactor import fix_all
+
+        hexval = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        path = tmp_path / 'a.py'
+        path.write_text(
+            f'api_secret = "{hexval}"\ndoc = """\nsha256 = "{hexval}"\n"""\n', encoding='utf-8'
+        )
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+        # The sweep keeps a hash-keyed copy (SR-21), so the block's copy has a
+        # finding of its own, at its line, and is replaced there.
+        assert sorted(f['line'] for f in findings) == [1, 3]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        assert hexval not in path.read_text(encoding='utf-8')
+
+
+class TestMultilineFindingIsAtTheValueLine:
+    """A value the multiline pass alone finds (past the per-line cap, or a
+    bare value on a line inside a block) is reported at its own line, where
+    --fix-all can replace it."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    def _tok(self, kind):
+        import random
+
+        rng = random.Random(11)
+
+        def r(n):
+            return ''.join(rng.choice(self._ALNUM) for _ in range(n))
+
+        return {
+            'github': 'gh' + 'p_' + r(36),
+            'openai': 'sk-' + 'proj-' + r(60),
+            'groq': 'gsk_' + r(52),
+        }[kind]
+
+    @pytest.mark.parametrize(
+        ('name', 'template', 'line'),
+        [
+            ('a.py', 'DOC = """\n{pad} key: {tok}\n"""\n', 2),
+            ('a.py', 'X = 1\nDOC = """\nintro\n\n{pad} key: {tok}\n"""\n', 5),
+            ('a.js', 'const doc = `\n{pad} key: {tok}\n`;\n', 2),
+            ('a.py', 'DOC = """{pad} key: {tok}\n"""\n', 1),
+        ],
+    )
+    @pytest.mark.parametrize('kind', ['github', 'openai', 'groq'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    def test_value_past_the_line_cap_is_fixed(self, tmp_path, name, template, line, kind, mode):
+        from credactor.redactor import fix_all
+
+        tok = self._tok(kind)
+        path = tmp_path / name
+        path.write_text(template.format(pad='x' * 4100, tok=tok), encoding='utf-8')
+        cfg = Config(no_backup=True, replace_mode=mode)
+        findings = scan_file(str(path), config=cfg)
+        assert [(f['line'], f['full_value']) for f in findings] == [(line, tok)]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        assert tok not in path.read_text(encoding='utf-8')
+
+    def test_file_line_suppression_of_either_line_holds(self, tmp_path):
+        from credactor.suppressions import AllowList
+
+        tok = self._tok('github')
+        path = tmp_path / 'a.py'
+        path.write_text(f'DOC = """\n{"x" * 4100} key: {tok}\n"""\n', encoding='utf-8')
+        for lineno in (1, 2):
+            (tmp_path / '.credactorignore').write_text(f'a.py:{lineno}\n', encoding='utf-8')
+            allow = AllowList(str(tmp_path))
+            assert scan_file(str(path), config=Config(), allowlist=allow) == []
+
+    def test_every_value_in_a_block_is_reported_and_fixed(self, tmp_path):
+        from credactor.redactor import fix_all
+
+        h1 = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        h2 = '9a1d33e0f4b2c6a8' + '7e5d1f0b3c2a9e8d7f6a5b4c'
+        path = tmp_path / 'a.py'
+        path.write_text(f'DOC = """\nalpha {h1}\nbeta {h2}\n"""\n', encoding='utf-8')
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+        assert sorted((f['line'], f['full_value']) for f in findings) == [(2, h1), (3, h2)]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        after = path.read_text(encoding='utf-8')
+        assert h1 not in after and h2 not in after
+
+    def test_suppressing_one_line_keeps_the_others(self, tmp_path):
+        from credactor.suppressions import AllowList
+
+        h1 = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        h2 = '9a1d33e0f4b2c6a8' + '7e5d1f0b3c2a9e8d7f6a5b4c'
+        (tmp_path / '.credactorignore').write_text('a.py:2\n', encoding='utf-8')
+        allow = AllowList(str(tmp_path))
+        path = tmp_path / 'a.py'
+        path.write_text(f'DOC = """\nalpha {h1}\nbeta {h2}\ngamma {h1}\n"""\n', encoding='utf-8')
+        found = sorted(
+            (f['line'], f['full_value'])
+            for f in scan_file(str(path), config=Config(), allowlist=allow)
+        )
+        assert found == [(3, h2), (4, h1)]
+
+    def test_hash_field_alone_in_a_block_is_not_reported(self, tmp_path):
+        hexval = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        path = tmp_path / 'a.py'
+        path.write_text(f'DOC = """\nstart\nsha256 = "{hexval}"\n"""\n', encoding='utf-8')
+        assert scan_file(str(path), config=Config()) == []
+
+    @pytest.mark.parametrize(
+        'template',
+        [
+            'A = """\nsha: {h}\n"""\nB = """\ntoken {h}\n"""\n',
+            'B = """\ntoken {h}\n"""\nA = """\nsha: {h}\n"""\n',
+            'B = \'\'\'\ntoken {h}\n\'\'\'\nA = """\nsha: {h}\n"""\n',
+        ],
+    )
+    def test_hash_copy_counts_whatever_the_block_order(self, tmp_path, template):
+        from credactor.redactor import fix_all
+
+        hexval = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        path = tmp_path / 'a.py'
+        path.write_text(template.format(h=hexval), encoding='utf-8')
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+        assert sorted(f['line'] for f in findings) == [2, 5]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        assert hexval not in path.read_text(encoding='utf-8')
+
+    def test_inline_ignore_on_a_block_line_holds(self, tmp_path):
+        h1 = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        h2 = '9a1d33e0f4b2c6a8' + '7e5d1f0b3c2a9e8d7f6a5b4c'
+        path = tmp_path / 'a.py'
+        path.write_text(
+            f'DOC = """\nfirst {h1}  # credactor:ignore\nsecond {h2}\n"""\n', encoding='utf-8'
+        )
+        found = [(f['line'], f['full_value']) for f in scan_file(str(path), config=Config())]
+        assert found == [(3, h2)]
+
+    def test_hash_field_copy_of_a_block_secret_is_reported(self, tmp_path):
+        hexval = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        path = tmp_path / 'a.py'
+        path.write_text(f'DOC = """\nkey {hexval}\nsha256 = "{hexval}"\n"""\n', encoding='utf-8')
+        assert sorted(f['line'] for f in scan_file(str(path), config=Config())) == [2, 3]

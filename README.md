@@ -237,11 +237,16 @@ versions are in the
 
 | Category | Examples | Severity |
 |---|---|---|
-| Cloud and SaaS keys | AWS (`AKIA…`, `ASIA…`), GCP (`AIza…`), Stripe live (`sk_live_…`, `rk_live_…`), Slack (`xoxb-…`, `xoxp-…`) | Critical |
-| Platform tokens | GitHub (`ghp_`, `gho_`, `ghs_`, `github_pat_`), GitLab (`glpat-`), npm (`npm_`), PyPI (`pypi-`) | Critical |
+| AI providers | OpenAI (`sk-proj-…`, `sk-svcacct-…`, `sk-admin-…`), Anthropic (`sk-ant-…`), Hugging Face (`hf_…`, `api_org_…`), Groq (`gsk_…`) | Critical |
+| Source control, CI and registries | GitHub (`ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, `github_pat_`), GitLab (`glpat-`, `gldt-`, `glrt-`, `glft-`, `glsoat-`, `glffct-`, `glimt-`, `glagent-`, `gloas-`, `glcbt-`, `glptt-`), npm (`npm_`), PyPI (`pypi-AgE…`), Atlassian (`ATATT3…`), Docker Hub (`dckr_pat_…`, `dckr_oat_…`) | Critical |
+| Cloud and infrastructure | AWS (`AKIA…`, `ASIA…`, `ABIA…`, `ACCA…`), GCP (`AIza…`), Google OAuth (`GOCSPX-…`), Azure AD (`…Q~…`) and storage (`AccountKey=…`), DigitalOcean (`doo_v1_…`, `dop_v1_…`, `dor_v1_…`), Vercel (`vcp_…`, `vca_…`, `vcr_…`, `vci_…`, `vck_…`), Cloudflare (`cfut_…`, `cfat_…`), Databricks (`dapi…`), Vault (`hvs.…`, `hvb.…`), Terraform Cloud (`….atlasv1.…`) | Critical |
+| Messaging and email | Slack (`xoxb-…`, `xoxp-…`, `xoxe-…`, `xoxo-…`, `xoxr-…`, `xapp-…`), Telegram (`…:AA…`), SendGrid (`SG.…`), Twilio (`SK…`) | Critical |
+| Payments and commerce | Stripe live (`sk_live_…`, `rk_live_…`) and webhook (`whsec_…`), Square (`sq0atp-…`, `sq0csp-…`, and `EAAA…` on a line that mentions Square or `Bearer`), Shopify (`shpat_…`, `shpca_…`, `shppa_…`, `shpss_…`) | Critical |
+| Observability and dev tools | Sentry (`sntryu_…`, `sntrys_…`), New Relic (`NRAK-…`, `NRII-…`, `NRJS-…`), Grafana (`glsa_…`, `glc_…`), Postman (`PMAK-…`), Notion (`ntn_…`) | Critical |
 | Private keys | PEM blocks (`-----BEGIN … PRIVATE KEY-----`, encrypted ones included), PGP private key blocks | Critical |
 | JWTs | `eyJ…` three-segment tokens | High |
 | Connection strings | URLs with inline credentials (`scheme://user:pass@host`) | High |
+| Webhook URLs | Slack (`hooks.slack.com/…`), Discord (`discord.com/api/…/webhooks/…`) | High |
 | Credential variables | `password = "…"`, `api_key = "…"`, `secret_key = "…"` | High, Medium or Low |
 | XML attributes | `<add key="Password" value="…" />` | High, Medium or Low |
 | Stripe test keys | `sk_test_…` | Medium |
@@ -269,9 +274,10 @@ references are not flagged.
   includes a local `.env`. The text report lists them, but `-f json` and
   `-f sarif` say nothing about them. To check one, name it directly:
   `credactor --dry-run .env`.
-- **Some formats are out of scope natively**, for example SendGrid and Twilio
-  keys and Slack webhooks, as are secrets built at runtime and values under 8
-  characters.
+- **Unprefixed keys are matched by variable name only**, for example AWS secret
+  access keys, Datadog keys and Twilio auth tokens (plain hex, UUIDs or
+  unprefixed Base64). Secrets built at runtime and values under 8 characters
+  are out of scope.
 
 The full rules are in the
 [Manual](https://github.com/rxb06/credactor/blob/main/docs/manual.md#detection--severity),

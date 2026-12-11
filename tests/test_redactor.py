@@ -2,7 +2,9 @@
 
 import errno
 import hashlib
+import io
 import os
+import random
 import shutil
 import stat
 import sys
@@ -461,6 +463,19 @@ class TestDeriveEnvVarName:
     def test_provider_prefix_in_the_label_is_kept(self):
         finding = {'type': 'pattern:Stripe live key', 'full_value': 'sk_live_' + 'Ab12Cd34Ef56Gh78'}
         assert _derive_env_var_name(finding) == 'STRIPE_LIVE_KEY'
+
+    def test_pattern_env_name_lookup_and_sec53_fallback(self, monkeypatch):
+        from credactor import redactor
+
+        monkeypatch.setitem(redactor.VALUE_PATTERN_ENV_NAMES, 'Vendor token', 'VENDOR_API_KEY')
+        normal = {'type': 'pattern:Vendor token', 'full_value': 'vtok_' + 'Ab12Cd34Ef56Gh78'}
+        assert _derive_env_var_name(normal) == 'VENDOR_API_KEY'
+        # Existing rows with env_name=None still derive from the label.
+        existing = {'type': 'pattern:AWS access key', 'full_value': _AWS_KEY}
+        assert _derive_env_var_name(existing) == 'AWS_ACCESS_KEY'
+        # SEC-53 still overrides env_name when the secret shares 8 characters with it.
+        leaking = {'type': 'pattern:Vendor token', 'full_value': 'vtok_' + 'VENDORAP' + '12345678'}
+        assert _derive_env_var_name(leaking) == 'CREDENTIAL'
 
     def test_env_mode_leaves_no_copy_of_the_secret(self, make_file):
         value = 'Zq7wPx2mTr9vLk3nQ8sB'
@@ -3132,3 +3147,736 @@ class TestMaskModeRedactor:
         assert len(actual_text) == len(expected_text)
         assert self._h(actual_text) == self._h(expected_text)
         assert (cfg.mask_masked, cfg.mask_fallback) == (0, 1)
+
+
+_VENDOR_ENV_CASES: dict[str, tuple[str, str]] = {
+    'openai': ('OPENAI_API_KEY', 'sk-proj-' + 'aB1cD2eF3gH4iJ5kL6mN_' * 2 + 'xy'),
+    'anthropic': ('ANTHROPIC_API_KEY', 'sk-ant-api03-' + 'aB1c_' * 18 + 'xyzAA'),
+    'huggingface': ('HF_TOKEN', 'hf_' + 'AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh'),
+    'groq': ('GROQ_API_KEY', 'gsk_' + 'aB1c' * 13),
+    'atlassian': ('ATLASSIAN_API_TOKEN', 'ATATT3' + 'aB1c_=' * 31),
+    'dockerhub': ('DOCKERHUB_TOKEN', 'dckr_pat_' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9'),
+    'digitalocean': ('DIGITALOCEAN_TOKEN', 'dop_v1_' + 'a1b2c3d4' * 8),
+    'azure_ad': ('AZURE_CLIENT_SECRET', 'abc8Q~' + 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456'),
+    'vercel': ('VERCEL_TOKEN', 'vcp_' + 'aB1cD2eF' * 7),
+    'cloudflare': ('CLOUDFLARE_API_TOKEN', 'cfut_' + 'Ab12' * 10 + 'a1b2c3d4'),
+    'databricks': ('DATABRICKS_TOKEN', 'dapi' + '0123456789abcdef' * 2),
+    'vault': ('VAULT_TOKEN', 'hvs.' + 'aB1cD2eF3gH4iJ5kL6' * 5),
+    'terraform': ('TFE_TOKEN', 'AbCd1234EfGh56.atlasv1.' + 'aB1cD2eF3g' * 6),
+    'slack_webhook': (
+        'SLACK_WEBHOOK_URL',
+        'hooks.slack.com/services/' + 'T12345678/B12345678/' + 'AbCdEfGhIjKlMnOpQrStUvWx',
+    ),
+    'discord_webhook': (
+        'DISCORD_WEBHOOK_URL',
+        'discord.com/api/v10/webhooks/' + '123456789012345678/' + 'aB1cD2eF3gH4iJ5kL6mN' * 3,
+    ),
+    'telegram': ('TELEGRAM_BOT_TOKEN', '123456789:AA' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uVw'),
+    'sendgrid': (
+        'SENDGRID_API_KEY',
+        'SG.' + 'aB1cD2eF3gH4iJ5kL6mN7o' + '.' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uVwXyZ1234567',
+    ),
+    'twilio': ('TWILIO_API_KEY', 'SK' + '0123456789abcdef' * 2),
+    'stripe_webhook': ('STRIPE_WEBHOOK_SECRET', 'whsec_' + 'aB1cD2eF' * 4),
+    'square': ('SQUARE_ACCESS_TOKEN', 'sq0atp-' + 'aB1cD2eF3gH4iJ5kL6mN7o'),
+    'shopify': ('SHOPIFY_ACCESS_TOKEN', 'shpat_' + 'a1b2c3d4' * 4),
+    'sentry': ('SENTRY_AUTH_TOKEN', 'sntryu_' + 'a1b2c3d4' * 8),
+    'newrelic': ('NEW_RELIC_API_KEY', 'NRAK-' + 'A1b2C3d4E' * 3),
+    'grafana': ('GRAFANA_TOKEN', 'glsa_' + 'aB1cD2eF' * 4 + '_1234abcd'),
+    'postman': ('POSTMAN_API_KEY', 'PMAK-' + 'a1b2c3d4' * 3 + '-' + '0123456789abcdef' * 2 + '01'),
+    'notion': ('NOTION_TOKEN', 'ntn_' + '12345678901' + 'aB1cD' * 7),
+    'google_oauth': ('GOOGLE_CLIENT_SECRET', 'GOCSPX-' + 'aB1cD2eF3gH4iJ5kL6mN7oP8'),
+}
+
+
+class TestVendorEnvNames:
+    @pytest.mark.parametrize('case_id', list(_VENDOR_ENV_CASES), ids=list(_VENDOR_ENV_CASES))
+    def test_vendor_env_mode_writes_vendor_var_name(self, make_file, case_id):
+        env_name, token = _VENDOR_ENV_CASES[case_id]
+        path = make_file('app.py', f'x = "{token}"\n')
+        cfg = Config(replace_mode='env', no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1, f'{case_id}: expected 1 finding'
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+        actual = Path(path).read_text(encoding='utf-8')
+        assert actual == f'x = os.environ["{env_name}"]\n', f'{case_id}: unexpected env output'
+
+    def test_azure_storage_key_env_mode_preserves_account_key_prefix(self, make_file):
+        key = 'AbCd12+/' * 10 + 'AbCd12' + '=='
+        path = make_file('app.env', f'AZURE_CONN=DefaultEndpointsProtocol=https;AccountKey={key}\n')
+        cfg = Config(replace_mode='env', no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        assert findings[0]['type'] == 'pattern:Azure storage key'
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+        actual = Path(path).read_text(encoding='utf-8')
+        assert (
+            actual == 'AZURE_CONN=DefaultEndpointsProtocol=https;AccountKey=${AZURE_STORAGE_KEY}\n'
+        )
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'https://hooks.slack.com/services/'
+            + 'T12345678/B12345678/'
+            + 'AbCdEfGhIjKlMnOpQrStUvWx',
+            'https://discord.com/api/webhooks/'
+            + '123456789012345678/'
+            + 'aB1cD2eF3gH4iJ5kL6mN' * 3,
+            'http://ptb.discord.com/api/webhooks/'
+            + '123456789012345678/'
+            + 'aB1cD2eF3gH4iJ5kL6mN' * 3,
+        ],
+        ids=['slack', 'discord', 'discord-ptb'],
+    )
+    @pytest.mark.parametrize('name', ['app.py', '.env'])
+    def test_webhook_env_mode_replaces_the_scheme_too(self, make_file, url, name):
+        # The variable holds the whole URL, so the scheme must not be left in
+        # front of the reference (https://${SLACK_WEBHOOK_URL} would break it).
+        line = f'x = "{url}"\n' if name == 'app.py' else f'HOOK={url}\n'
+        path = make_file(name, line)
+        cfg = Config(replace_mode='env', no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert [f['full_value'] for f in findings] == [url]
+        assert batch_replace_in_file(path, findings, cfg) == (1, 0)
+        actual = Path(path).read_text(encoding='utf-8')
+        assert '://' not in actual
+        assert 'WEBHOOK_URL' in actual
+
+
+def _rand(rng, alphabet, n):
+    return ''.join(rng.choice(alphabet) for _ in range(n))
+
+
+class TestNestedVendorTokenDoesNotShadowWiderSecret:
+    """A vendor token inside a wider credential (a user:password@ URL, a longer
+    api_key value) must not win dedup on severity and leave the rest unredacted."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    def _tokens(self):
+        import random
+
+        rng = random.Random(41)
+        pw = 'Pw' + _rand(rng, self._ALNUM, 14)
+        openai = 'sk-' + 'proj-' + _rand(rng, self._ALNUM, 60)
+        sid = 'S' + 'K' + _rand(rng, '0123456789abcdef', 32)
+        tw_secret = _rand(rng, self._ALNUM, 32)
+        return pw, openai, sid, tw_secret
+
+    @pytest.mark.parametrize(
+        'name,template',
+        [
+            ('a.py', 'PROXY = "https://admin:{pw}@gw.internal/v1?key={tok}"\n'),
+            ('.env', 'DATABASE_URL=postgresql://app:{pw}@db.internal:5432/x?k={tok}\n'),
+            ('c.yaml', 'url: https://admin:{pw}@gw.internal/v1?token={tok}\n'),
+            ('d.yaml', 'smtp_password_url: smtps://mail:{pw}@smtp.internal/?k={tok}\n'),
+            ('e.py', 'PROXY = "https://{tok}:{pw}@gw.internal/"\n'),
+        ],
+    )
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    def test_password_next_to_a_vendor_token_is_redacted(self, make_file, name, template, mode):
+        pw, openai, _sid, _sec = self._tokens()
+        path = make_file(name, template.format(pw=pw, tok=openai))
+        cfg = Config(replace_mode=mode, no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([pw, openai])
+        assert batch_replace_in_file(path, findings, cfg) == (2, 0)
+        text = Path(path).read_text(encoding='utf-8')
+        assert pw not in text and openai[8:] not in text
+        # Only the two secrets change: the URL around them stays.
+        assert '://' in text and '.internal' in text
+
+    def test_username_equal_to_password_takes_the_whole_userinfo(self, make_file):
+        pw, openai, _sid, _sec = self._tokens()
+        path = make_file('a.py', f'PROXY = "https://{pw}:{pw}@gw.internal/?key={openai}"\n')
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([f'{pw}:{pw}', openai])
+        assert batch_replace_in_file(path, findings, cfg) == (2, 0)
+        assert pw not in Path(path).read_text(encoding='utf-8')
+
+    @pytest.mark.parametrize(
+        'template',
+        [
+            'HEADS=$(git ls-remote https://ci:{tok}@github.com/org/repo.git)\n',
+            'fetch(`https://oauth2:{tok}@gitlab.com/api/v4/projects`).then(r => r);\n',
+            'git clone https://x-access-token:{tok}@github.com/acme/w.git /src/w\n',
+        ],
+    )
+    def test_token_used_as_url_password_redacts_only_the_token(self, make_file, template):
+        _pw, openai, _sid, _sec = self._tokens()
+        path = make_file('a.sh', template.format(tok=openai))
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert [f['full_value'] for f in findings] == [openai]
+        assert batch_replace_in_file(path, findings, cfg) == (1, 0)
+        assert Path(path).read_text(encoding='utf-8') == template.format(
+            tok='REDACTED_BY_CREDACTOR'
+        )
+
+    def test_same_token_twice_on_a_line_is_redacted_twice(self, make_file):
+        _pw, openai, _sid, _sec = self._tokens()
+        line = (
+            f'curl -d "token={openai}&channel=C123" -H "X-Token: {openai}" https://api.x/y\n'
+            f'git clone https://x:{openai}@github.com/a/b.git'
+            f' && curl -H "Authorization: {openai}"\n'
+        )
+        path = make_file('a.sh', line)
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert failed == 0
+        assert openai[8:] not in Path(path).read_text(encoding='utf-8')
+
+    @pytest.mark.parametrize(
+        'name,template',
+        [
+            ('a.py', 'BASE = "https://{sid}:{sec}@api.twilio.com/2010-04-01/Accounts"\n'),
+            ('b.sh', 'curl -u {sid}:{sec} https://api.twilio.com/2010-04-01/Accounts\n'),
+            ('c.env', 'TWILIO_CREDS={sid}:{sec}\n'),
+            ('d.py', 'api_key = "{sid}:{sec}"\n'),
+        ],
+    )
+    def test_twilio_secret_after_sid_is_masked_and_redacted(
+        self, make_file, capsys, name, template
+    ):
+        from credactor.cli import main
+
+        _pw, _tok, sid, sec = self._tokens()
+        path = make_file(name, template.format(sid=sid, sec=sec))
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--no-color', os.path.dirname(path)])
+        assert exc.value.code == 1
+        out = capsys.readouterr()
+        assert sec not in out.out + out.err
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert batch_replace_in_file(path, findings, cfg)[1] == 0
+        assert sec not in Path(path).read_text(encoding='utf-8')
+
+
+class TestLongWebhookUrlsAreRedactedWhole:
+    def _workflow_url(self):
+        import random
+
+        rng = random.Random(7)
+        up = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+        secret = _rand(rng, TestNestedVendorTokenDoesNotShadowWiderSecret._ALNUM, 24)
+        return (
+            'https://hooks.slack.com/workflows/'
+            + 'T'
+            + _rand(rng, up, 10)
+            + '/A'
+            + _rand(rng, up, 10)
+            + '/'
+            + _rand(rng, '0123456789', 18)
+            + '/'
+            + secret
+        ), secret
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    @pytest.mark.parametrize('name', ['a.py', '.env'])
+    def test_workflow_url_leaves_no_tail(self, make_file, mode, name):
+        url, secret = self._workflow_url()
+        line = f'SLACK_URL = "{url}"\n' if name == 'a.py' else f'SLACK_URL={url}\n'
+        path = make_file(name, line)
+        cfg = Config(replace_mode=mode, no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert [f['full_value'] for f in findings] == [url]
+        assert batch_replace_in_file(path, findings, cfg) == (1, 0)
+        text = Path(path).read_text(encoding='utf-8')
+        assert secret[-6:] not in text and '://' not in text
+
+    def test_overlong_path_is_not_partly_matched(self, make_file):
+        url = 'https://hooks.slack.com/services/' + 'T12345678/B12345678/' + 'Ab1' * 40
+        path = make_file('a.py', f'x = "{url}"\n')
+        findings = scan_file(path, config=Config())
+        assert not any(f['type'] == 'pattern:Slack webhook URL' for f in findings)
+
+    def _discord_url(self, body_len):
+        body = ('aB1cD2eF3g' * 11)[:body_len]
+        return 'https://discord.com/api/webhooks/' + '123456789012345678/' + body
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    def test_long_discord_url_leaves_no_tail(self, make_file, mode):
+        url = self._discord_url(85)
+        path = make_file('a.py', f'HOOK = "{url}"\n')
+        cfg = Config(replace_mode=mode, no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert [f['full_value'] for f in findings] == [url]
+        assert batch_replace_in_file(path, findings, cfg) == (1, 0)
+        assert url[-15:] not in Path(path).read_text(encoding='utf-8')
+
+    def test_overlong_discord_body_is_not_partly_matched(self, make_file):
+        path = make_file('a.py', f'x = "{self._discord_url(101)}"\n')
+        findings = scan_file(path, config=Config())
+        assert not any(f['type'] == 'pattern:Discord webhook URL' for f in findings)
+
+
+class TestConnectionStringPartsAreGated:
+    """Parts cut out of a connection string (when a token in the URL wins dedup)
+    get the same checks as an assignment and are never swept file-wide."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    def _tok(self):
+        import random
+
+        rng = random.Random(5)
+        return 'ghp_' + _rand(rng, self._ALNUM, 36), 'Pw' + _rand(rng, self._ALNUM, 14)
+
+    @pytest.mark.parametrize(
+        'password',
+        [
+            '%s',
+            '%-10s',
+            '%(pw)s',
+            '{pw}',
+            '{}',
+            '<password>',
+            '[password]',
+            '${GIT_PASSWORD}',
+            '****',
+            'xxxx',
+        ],
+    )
+    def test_placeholder_password_is_not_a_finding(self, make_file, password):
+        tok, _pw = self._tok()
+        path = make_file(
+            'a.py', f'URL = f"https://ci:{password}@git.example.com/r.git?token={tok}"\n'
+        )
+        findings = scan_file(path, config=Config())
+        assert [f['full_value'] for f in findings] == [tok]
+
+    def test_common_word_password_does_not_rewrite_the_file(self, make_file):
+        tok, _pw = self._tok()
+        text = (
+            f'DATABASE_URL = "postgres://app:secret@db.example:5432/app?stripe={tok}"\n'
+            '\n'
+            'def rows(items, secret):\n'
+            '    for x in items:\n'
+            '        yield x, secret\n'
+        )
+        path = make_file('settings.py', text)
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        fix_all(findings, os.path.dirname(path), cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        # The weak password goes with the scheme and user name on its own
+        # line; the parameter named secret elsewhere is not touched.
+        expected = text.replace(tok, 'REDACTED_BY_CREDACTOR').replace(
+            'postgres://app:secret', 'REDACTED_BY_CREDACTOR'
+        )
+        assert after == expected
+
+    def test_template_reference_in_url_is_kept(self, make_file):
+        tok, _pw = self._tok()
+        text = (
+            'git:\n'
+            '  password: ${GIT_PASSWORD}\n'
+            f'  remote: https://ci:${{GIT_PASSWORD}}@git.example.com/o/r.git?token={tok}\n'
+            '  login: echo ${GIT_PASSWORD} | docker login -u ci --password-stdin\n'
+        )
+        path = make_file('ci.yaml', text)
+        cfg = Config(no_backup=True)
+        fix_all(scan_file(path, config=cfg), os.path.dirname(path), cfg)
+        assert Path(path).read_text(encoding='utf-8') == text.replace(tok, 'REDACTED_BY_CREDACTOR')
+
+    def test_real_password_part_is_not_swept_elsewhere(self, make_file):
+        tok, pw = self._tok()
+        text = f'URL = "https://ci:{pw}@git.example.com/r.git?token={tok}"\n{pw} = 1\n'
+        path = make_file('a.py', text)
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([pw, tok])
+        fix_all(findings, os.path.dirname(path), cfg)
+        lines = Path(path).read_text(encoding='utf-8').splitlines()
+        assert pw not in lines[0] and lines[1] == f'{pw} = 1'
+
+    def test_allowlisted_password_value_stays_suppressed(self, make_file, tmp_dir):
+        from credactor.suppressions import AllowList
+
+        tok, pw = self._tok()
+        path = make_file('a.py', f'URL = "https://ci:{pw}@git.example.com/r.git?token={tok}"\n')
+        ignore = os.path.join(tmp_dir, '.credactorignore')
+        with open(ignore, 'w', encoding='utf-8') as fh:
+            fh.write(f'value:{pw}\n')
+        allow = AllowList(tmp_dir)
+        findings = scan_file(path, config=Config(), allowlist=allow)
+        assert [f['full_value'] for f in findings] == [tok]
+
+    def test_credential_query_value_next_to_a_token_is_redacted(self, make_file):
+        import random
+
+        rng = random.Random(9)
+        hf = 'hf_' + _rand(rng, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ', 34)
+        cs = _rand(rng, self._ALNUM, 32)
+        pw = 'Vt' + _rand(rng, self._ALNUM, 12)
+        line = (
+            f'ENDPOINT = "https://svc:{pw}@inference.example.com/v1'
+            f'?hf_token={hf}&client_secret={cs}"\n'
+        )
+        path = make_file('a.py', line)
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([pw, hf, cs])
+        assert batch_replace_in_file(path, findings, cfg) == (3, 0)
+        after = Path(path).read_text(encoding='utf-8')
+        assert cs not in after and pw not in after and '&client_secret=' in after
+
+    def test_unquoted_assignment_takes_back_a_narrowed_part(self, make_file):
+        import random
+
+        rng = random.Random(11)
+        pw = 'Wq' + _rand(rng, self._ALNUM, 12)
+        ssl = _rand(rng, self._ALNUM, 28)
+        tok, _pw = self._tok()
+        line = (
+            f'DATABASE_URL: postgres://app:{pw}@db.example.com/app?sslpassword={ssl},token={tok}\n'
+        )
+        path = make_file('db.yaml', line)
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        batch_replace_in_file(path, findings, cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        assert pw not in after and ssl not in after and tok not in after
+
+    def test_same_url_twice_on_a_line_loses_both_passwords(self, make_file):
+        tok, pw = self._tok()
+        url = f'https://svc:{pw}@host.example:5432/db?a=1&key={tok}'
+        path = make_file('a.py', f'x = f("{url}", "{url}")\n')
+        cfg = Config(no_backup=True)
+        fix_all(scan_file(path, config=cfg), os.path.dirname(path), cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        assert pw not in after and tok not in after
+        assert after.count('@host.example:5432/db?a=1&key=') == 2
+
+    def test_interactive_review_sweeps_password_also_assigned_on_the_line(
+        self, make_file, monkeypatch
+    ):
+        tok, pw = self._tok()
+        content = (
+            f'db = connect("https://ci:{pw}@git.example.com/r.git?token={tok}", password="{pw}")\n'
+            f'# rotated from {pw} last week\n'
+            f'NOTES = "login with {pw}"\n'
+        )
+        path = make_file('a.py', content)
+        findings = scan_file(path, config=Config())
+        assert sum(f['full_value'] == pw for f in findings) == 2
+        monkeypatch.setattr('builtins.input', lambda *a: 'y')
+        interactive_review(findings, os.path.dirname(path), Config(no_backup=True))
+        assert pw not in Path(path).read_text(encoding='utf-8')
+
+    def test_env_mode_part_takes_sentinel_and_assignment_keeps_its_name(self, make_file):
+        tok, pw = self._tok()
+        key = 'W3x9KsQuKf0ElTELYCRP'
+        content = (
+            f'client.get("https://bot:{pw}@api.example.com/{tok}?api_key={key}", api_key="{key}")\n'
+        )
+        path = make_file('a.py', content)
+        cfg = Config(replace_mode='env', no_backup=True)
+        fix_all(scan_file(path, config=cfg), os.path.dirname(path), cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        assert pw not in after and key not in after and tok not in after
+        assert 'api_key=os.environ["API_KEY"])' in after
+        assert 'CONNECTION_STRING' not in after
+        compile(after, 'a.py', 'exec')
+
+    def test_env_mode_yaml_parts_are_not_named_connection_string(self, make_file):
+        tok, pw = self._tok()
+        key = 'mMDd7Qx2LwPz8VnKe3Rt'
+        path = make_file(
+            'docker-compose.yaml',
+            f'UPSTREAM: https://bot:{pw}@api.example.com/{tok}?api_key={key}\n',
+        )
+        cfg = Config(replace_mode='env', no_backup=True)
+        fix_all(scan_file(path, config=cfg), os.path.dirname(path), cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        assert pw not in after and key not in after and tok not in after
+        assert 'CONNECTION_STRING' not in after
+
+    @pytest.mark.parametrize(
+        ('name', 'template'),
+        [
+            ('a.py', 'body = "{{\\"url\\": \\"{url}\\"}}"\n'),
+            ('cfg.yaml', 'cfg: {{url: {url}}}\n'),
+            ('list.yaml', 'urls: [{url}]\n'),
+            ('README.md', 'Call {url}, then retry.\n'),
+        ],
+    )
+    def test_query_value_stops_before_delimiters(self, make_file, name, template):
+        tok, pw = self._tok()
+        key = 'UEiJQbhg6jS5ldruoNbM'
+        url = f'https://bot:{pw}@api.example.com/{tok}?access_token={key}'
+        path = make_file(name, template.format(url=url))
+        cfg = Config(no_backup=True)
+        fix_all(scan_file(path, config=cfg), os.path.dirname(path), cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        assert key not in after and tok not in after
+        expected = template.format(url=url).replace(pw, 'REDACTED_BY_CREDACTOR')
+        expected = expected.replace(tok, 'REDACTED_BY_CREDACTOR').replace(
+            key, 'REDACTED_BY_CREDACTOR'
+        )
+        assert after == expected
+        if name.endswith('.py'):
+            compile(after, name, 'exec')
+
+    @pytest.mark.parametrize('route', ['interactive', 'ingest'])
+    def test_env_mode_password_assigned_next_to_url_keeps_its_name(
+        self, make_file, monkeypatch, route
+    ):
+        from credactor.ingest import deduplicate_findings
+
+        tok, pw = self._tok()
+        content = (
+            f'db = connect("https://bot:{pw}@api.example.com/x?gh={tok}", password="{pw}")\n'
+            f'# old: {pw}\n'
+        )
+        path = make_file('a.py', content)
+        cfg = Config(replace_mode='env', no_backup=True)
+        findings = scan_file(path, config=cfg)
+        if route == 'interactive':
+            monkeypatch.setattr('builtins.input', lambda *a: 'y')
+            interactive_review(findings, os.path.dirname(path), cfg)
+        else:
+            fix_all(deduplicate_findings(findings), os.path.dirname(path), cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        assert pw not in after and tok not in after
+        assert 'password=os.environ["PASSWORD"])' in after
+        assert 'CONNECTION_STRING' not in after
+        compile(after, 'a.py', 'exec')
+
+    @pytest.mark.parametrize('key', ['private_token', 'signature', 'sig', 'X-Amz-Signature'])
+    def test_any_high_entropy_query_value_is_redacted(self, make_file, key):
+        tok, pw = self._tok()
+        val = 'QmPNENDjflTh2aGF49peQI6DeMRf'
+        path = make_file(
+            'a.py',
+            f'DATABASE_URL = "postgres://app:{pw}@db.internal/app?{key}={val}&k={tok}&sslmode=require"\n',
+        )
+        cfg = Config(no_backup=True)
+        fix_all(scan_file(path, config=cfg), os.path.dirname(path), cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        assert pw not in after and val not in after and tok not in after
+        assert f'@db.internal/app?{key}=REDACTED_BY_CREDACTOR&k=' in after
+        assert 'sslmode=require' in after
+
+    def test_sweep_stays_linear_with_many_url_parts(self, make_file, monkeypatch):
+        import random
+        import re
+
+        rng = random.Random(3)
+        rows = []
+        for i in range(2000):
+            pw = 'Pw' + _rand(rng, self._ALNUM, 14)
+            tok = 'ghp_' + _rand(rng, self._ALNUM, 36)
+            rows.append(f'url{i} = "postgres://admin:{pw}@db{i}.example.com/app?k={tok}"\n')
+        content = ''.join(rows)
+        path = make_file('many.py', content)
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 4000
+        # The sweep compiles the file-wide alternation once, not once per line
+        # with a URL part. Count the pattern text compiled rather than timing
+        # it, so a slow CI runner cannot fail the test.
+        compiled = []
+        real_compile = re.compile
+
+        def counting_compile(pattern, flags=0):
+            if isinstance(pattern, str):
+                compiled.append(len(pattern))
+            return real_compile(pattern, flags)
+
+        monkeypatch.setattr(re, 'compile', counting_compile)
+        batch_replace_in_file(path, findings, cfg)
+        monkeypatch.undo()
+        assert sum(compiled) < 2 * len(content)
+        after = Path(path).read_text(encoding='utf-8')
+        assert after.count('REDACTED_BY_CREDACTOR') == 4000
+
+
+class TestContextRuleInHashField:
+    """A value only a context-gated rule (Square EAAA) recognises is a known
+    format on a line with that context only, as the scanner sees it."""
+
+    _B64URL = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-'
+
+    def _value(self):
+        import random
+
+        return 'EA' + 'AA' + _rand(random.Random(9), self._B64URL, 60)
+
+    def test_hash_copy_without_context_is_kept(self, make_file):
+        v = self._value()
+        path = make_file('a.py', f'token = "{v}"\nsha256 = "{v}"\n')
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert [f['line'] for f in findings] == [1]
+        fix_all(findings, os.path.dirname(path), cfg)
+        assert Path(path).read_text(encoding='utf-8').splitlines() == [
+            'token = "REDACTED_BY_CREDACTOR"',
+            f'sha256 = "{v}"',
+        ]
+
+    def test_hash_copy_with_context_is_swept(self, make_file):
+        v = self._value()
+        path = make_file('a.py', f'token = "{v}"\nx = 1\n')
+        findings = scan_file(path, config=Config())
+        Path(path).write_text(f'token = "{v}"\nsha256 = "{v}"  # Bearer\n', encoding='utf-8')
+        cfg = Config(no_backup=True)
+        fix_all(findings, os.path.dirname(path), cfg)
+        assert v not in Path(path).read_text(encoding='utf-8')
+
+
+class TestWeakUrlPasswordNextToToken:
+    """A short or low-entropy URL password next to a provider token is removed
+    with the scheme and user name, so no report shows the start of it."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    @pytest.mark.parametrize('password', ['password', 'secret', 'a', 'admin1', 'Pw9x', 'root'])
+    def test_weak_password_is_removed_with_scheme_and_user(self, make_file, password):
+        import json
+
+        from credactor.report import json_report, sarif_report
+
+        key = 'sk-' + 'proj-' + _rand(__import__('random').Random(8), self._ALNUM, 60)
+        line = f'DB = "postgres://admin:{password}@db.example.com/app?key={key}"\n'
+        path = make_file('a.py', line)
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted(
+            [key, f'postgres://admin:{password}']
+        )
+        out = json_report(findings, os.path.dirname(path)) + sarif_report(
+            findings, os.path.dirname(path)
+        )
+        assert f':{password}' not in out
+        assert all(
+            f['value'] != f'postgres://admin:{password}'
+            for f in json.loads(json_report(findings, os.path.dirname(path)))['findings']
+        )
+        fix_all(findings, os.path.dirname(path), cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        assert after == (
+            'DB = "REDACTED_BY_CREDACTOR@db.example.com/app?key=REDACTED_BY_CREDACTOR"\n'
+        )
+
+    @pytest.mark.parametrize(
+        'password',
+        [
+            '{Tr0ub4dor&3-horse}',
+            '<9fK2#xLq!7Zp>',
+            '[a8Gk2Lp9Qz]',
+            '%(Kq9vT2mZ8pLw)s',
+            '%4083619274051x',
+        ],
+    )
+    def test_strong_password_in_brackets_is_not_a_placeholder(self, make_file, password):
+        key = 'gsk_' + _rand(random.Random(8), self._ALNUM, 52)
+        path = make_file('a.py', f'DB = "postgres://app:{password}@db.local:5432/x?token={key}"\n')
+        cfg = Config(no_backup=True)
+        fix_all(scan_file(path, config=cfg), os.path.dirname(path), cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        assert password not in after and key not in after
+
+    @pytest.mark.parametrize('password', ['Vh7qLp2xR9tK', 'admin1'])
+    def test_same_credentials_in_two_urls_on_a_line(self, make_file, password):
+        from credactor.report import json_report
+
+        key = 'gsk_' + _rand(random.Random(8), self._ALNUM, 52)
+        line = (
+            f'DBS = {{"primary": "postgres://app:{password}@db1.local/x", '
+            f'"replica": "postgres://app:{password}@db2.local/x?token={key}"}}\n'
+        )
+        path = make_file('a.py', line)
+        cfg = Config(no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert f':{password}' not in json_report(findings, os.path.dirname(path))
+        fix_all(findings, os.path.dirname(path), cfg)
+        after = Path(path).read_text(encoding='utf-8')
+        assert password not in after and key not in after
+        compile(after, 'a.py', 'exec')
+
+
+class TestTokenAsUrlUserName:
+    """A provider token used as the URL's user name: the password after it is
+    still removed, and no report shows any character of it."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    def _token(self, kind):
+        rng = random.Random(21)
+        return {
+            'github': 'gh' + 'p_' + _rand(rng, self._ALNUM, 36),
+            'openai': 'sk-' + 'proj-' + _rand(rng, self._ALNUM, 60),
+        }[kind]
+
+    @pytest.mark.parametrize('password', ['weak1', 'a', 'pw', 'admin', 'Vh7qLp2xR9tK'])
+    @pytest.mark.parametrize('kind', ['github', 'openai'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    def test_password_after_token_is_removed(self, make_file, password, kind, mode):
+        tok = self._token(kind)
+        path = make_file('a.py', f'DB = "postgres://{tok}:{password}@db.example.com/app"\n')
+        cfg = Config(no_backup=True, replace_mode=mode)
+        findings = scan_file(path, config=cfg)
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        assert tok not in after and f':{password}@' not in after
+        compile(after, 'a.py', 'exec')
+
+    @pytest.mark.parametrize('password', ['weak1', 'a', 'pw', 'admin', 'Vh7qLp2xR9tK'])
+    def test_reports_show_no_character_of_the_password(self, make_file, password):
+        from credactor.report import json_report, print_report, sarif_report
+
+        tok = self._token('github')
+        path = make_file('a.py', f'DB = "postgres://{tok}:{password}@db.example.com/app"\n')
+        findings = scan_file(path, config=Config())
+        assert any(password in f['full_value'] and tok not in f['full_value'] for f in findings)
+        root = os.path.dirname(path)
+        buf = io.StringIO()
+        print_report(findings, root, no_color=True, stream=buf)
+        outputs = [json_report(findings, root), sarif_report(findings, root), buf.getvalue()]
+        for out in outputs:
+            assert f':{password[:1]}' not in out
+            assert f'{password[:1]}[REDACTED]' not in out
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    def test_short_password_does_not_rewrite_other_words(self, make_file, mode):
+        tok = self._token('github')
+        path = make_file(
+            'a.py', f'db = connect("postgres://{tok}:a@db/orders", pool=a, b=a, name="orders")\n'
+        )
+        cfg = Config(no_backup=True, replace_mode=mode)
+        assert fix_all(scan_file(path, config=cfg), os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        assert tok not in after and ':a@' not in after
+        assert after.endswith('/orders", pool=a, b=a, name="orders")\n')
+
+
+class TestHiddenSpan:
+    """The hidden-value check in report masking."""
+
+    @pytest.mark.parametrize(
+        ('text', 'hidden', 'expected'),
+        [
+            ('weak1', ['weak1'], '[REDACTED]'),
+            (':weak1@', [':weak1@'], '[REDACTED]'),
+            ('xyweak1rest', ['weak1'], '[REDACTED]'),
+            ('xyzwweak1', ['weak1'], 'xyzw[REDACTED]'),
+            ('xyzpw', ['pw'], '[REDACTED]'),
+            ('abcdefgh', ['zz'], 'abcd[REDACTED]'),
+            ('abwe', ['weak1'], '[REDACTED]'),
+            ('abcdefgh', ['abcdefghij'], '[REDACTED]'),
+        ],
+    )
+    def test_mask_span(self, text, hidden, expected):
+        from credactor.utils import _Hidden, _mask_span
+
+        assert _mask_span(text, _Hidden(hidden)) == expected
+        assert _mask_span(text, None) == (
+            '[REDACTED]' if len(text) <= 4 else text[:4] + '[REDACTED]'
+        )

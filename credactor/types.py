@@ -42,6 +42,10 @@ class Finding(TypedDict):
     refuse_reason:  optional; set when the finding is reported but must
                     never drive a rewrite (for example a path under .git).
                     The redactor counts it unresolved and says why.
+    no_sweep:       optional; set on a value cut out of a wider match (the
+                    password of a connection string). It is replaced where it
+                    was found but never swept from the rest of the file: a
+                    short password can equal an ordinary word in the code.
     """
 
     file: str
@@ -53,6 +57,7 @@ class Finding(TypedDict):
     raw: str
     commit: NotRequired[str]
     refuse_reason: NotRequired[str]
+    no_sweep: NotRequired[bool]
 
 
 # Severity ordering, highest first. Shared by the scanner's per-line span dedup

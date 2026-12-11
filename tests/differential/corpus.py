@@ -50,6 +50,29 @@ PEM_HEADER = '-----BEGIN ' + 'RSA PRIVATE KEY-----'
 PEM_FOOTER = '-----END ' + 'RSA PRIVATE KEY-----'
 PEM_BODY = 'MIIEowIBAAKCAQEA' + 'q8Zx3Kp9Wm2Nv7Lt4Rs6Yb1Hc5Jd0Fg3Ue8Io2Aa'
 
+_VENDOR_OPENAI = 'sk-proj-' + 'q9Wp2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2Ue4Io8Kx3Mz6'
+_VENDOR_ANTHROPIC = (
+    'sk-ant-api03-'
+    + 'm4Np8Qr2St6Uv0Wx3Yz5Ab7Cd9Ef1Gh3Ij5Kl7Mn9Op1Qr3St5Uv7Wx9Yz1Ab3Cd5Ef7Gh9Ij1Kl3Mn5Op7Qr9St1Uv'
+    + 'WxAA'
+)
+_VENDOR_HF = 'hf_' + 'AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh'
+_VENDOR_GROQ = 'gsk_' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uVwXyZ1234567890AbCdEf'
+_VENDOR_DOCKERHUB = 'dckr_pat_' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9'
+_VENDOR_DO = 'dop_v1_' + '0123456789abcdef' * 4
+_VENDOR_AZURE_STORAGE = 'AbCd12+/' * 10 + 'AbCd12' + '=='
+_VENDOR_VAULT = 'hvs.' + 'aB1cD2eF3gH4iJ5kL6' * 5
+_VENDOR_SLACK_WH = 'hooks.slack.com/services/' + 'T12345678/B12345678/' + 'AbCdEfGhIjKlMnOpQrStUvWx'
+_VENDOR_DISCORD_WH = (
+    'discord.com/api/v10/webhooks/' + '987654321012345678/' + 'aB1cD2eF3gH4iJ5kL6mN' * 3
+)
+_VENDOR_SENDGRID = (
+    'SG.' + 'aB1cD2eF3gH4iJ5kL6mN7o' + '.' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uVwXyZ1234567'
+)
+_VENDOR_STRIPE_WH = 'whsec_' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV'
+_VENDOR_SENTRY = 'sntryu_' + 'fedcba9876543210' * 4
+_VENDOR_GOOGLE_OAUTH = 'GOCSPX-' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9s'
+
 # Every constructed value, so the snapshot writer can mask any that appear in
 # a raw line or a log message even when it was not that finding's own value,
 # and the guards can check that none of them ever reaches a snapshot. The full
@@ -67,6 +90,20 @@ SECRETS = [
     CONN_PASSWORD,
     HEX,
     PEM_BODY,
+    _VENDOR_OPENAI,
+    _VENDOR_ANTHROPIC,
+    _VENDOR_HF,
+    _VENDOR_GROQ,
+    _VENDOR_DOCKERHUB,
+    _VENDOR_DO,
+    _VENDOR_AZURE_STORAGE,
+    _VENDOR_VAULT,
+    _VENDOR_SLACK_WH,
+    _VENDOR_DISCORD_WH,
+    _VENDOR_SENDGRID,
+    _VENDOR_STRIPE_WH,
+    _VENDOR_SENTRY,
+    _VENDOR_GOOGLE_OAUTH,
 ]
 
 
@@ -989,5 +1026,33 @@ CASES: list[Case] = [
         files={'app.py': _t('x = 1\n')},
         argv=('--keep-end', '2', '.'),
         note='--keep-end without --replace-with mask exits 2',
+    ),
+    Case(
+        id='vendor-signatures',
+        files={
+            'app.py': _t(
+                f'a = "{_VENDOR_OPENAI}"\n'
+                f'b = "{_VENDOR_ANTHROPIC}"\n'
+                f'c = "{_VENDOR_GOOGLE_OAUTH}"\n'
+                f'd = "{_VENDOR_DISCORD_WH}"\n'
+            ),
+            'app.js': _t(f'const g = "{_VENDOR_GROQ}";\nconst h = "{_VENDOR_HF}";\n'),
+            'app.env': _t(
+                f'AZURE_CONN=DefaultEndpointsProtocol=https;AccountKey={_VENDOR_AZURE_STORAGE}\n'
+                f'STRIPE_HOOK={_VENDOR_STRIPE_WH}\n'
+            ),
+            'cfg.yaml': _t(f'vault: "{_VENDOR_VAULT}"\ndo: "{_VENDOR_DO}"\n'),
+            'run.sh': _t(
+                f'export SG_KEY="{_VENDOR_SENDGRID}"\nexport SLACK_HOOK="https://{_VENDOR_SLACK_WH}"\n'
+            ),
+            'web.xml': _t(
+                '<configuration>\n'
+                f'  <add key="Docker" value="{_VENDOR_DOCKERHUB}" />\n'
+                f'  <setting name="Sentry" value="{_VENDOR_SENTRY}" />\n'
+                '</configuration>\n'
+            ),
+        },
+        argv=('--fix-all', '--yes', '--no-backup', '--replace-with', 'env', '.'),
+        note='vendor key rules across file types in env mode',
     ),
 ]

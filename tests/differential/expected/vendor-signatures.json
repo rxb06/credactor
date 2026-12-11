@@ -1,0 +1,169 @@
+{
+ "argv": [
+  "--fix-all",
+  "--yes",
+  "--no-backup",
+  "--replace-with",
+  "env",
+  "."
+ ],
+ "case": "vendor-signatures",
+ "exit": 0,
+ "findings": {
+  "app.env": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "b5345f88e0e46620",
+    "raw": "AZURE_CONN=DefaultEndpointsProtocol=https;AccountKey=<v:1d303c998b8cbfa1>",
+    "severity": "critical",
+    "type": "pattern:Azure storage key",
+    "value": "1d303c998b8cbfa1"
+   },
+   {
+    "commit": null,
+    "line": 2,
+    "preview": "fad5de094e05826d",
+    "raw": "STRIPE_HOOK=<v:fad5de094e05826d>",
+    "severity": "critical",
+    "type": "pattern:Stripe webhook secret",
+    "value": "fad5de094e05826d"
+   }
+  ],
+  "app.js": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "f689398e26c5f0e3",
+    "raw": "const g = \"<v:f689398e26c5f0e3>\";",
+    "severity": "critical",
+    "type": "pattern:Groq API key",
+    "value": "f689398e26c5f0e3"
+   },
+   {
+    "commit": null,
+    "line": 2,
+    "preview": "b5789fbaa173ce6f",
+    "raw": "const h = \"<v:b5789fbaa173ce6f>\";",
+    "severity": "critical",
+    "type": "pattern:Hugging Face token",
+    "value": "b5789fbaa173ce6f"
+   }
+  ],
+  "app.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "1956660dfed31b5f",
+    "raw": "a = \"<v:1956660dfed31b5f>\"",
+    "severity": "critical",
+    "type": "pattern:OpenAI API key",
+    "value": "1956660dfed31b5f"
+   },
+   {
+    "commit": null,
+    "line": 2,
+    "preview": "540921265af750a1",
+    "raw": "b = \"<v:2cc259983a7a8af9>\"",
+    "severity": "critical",
+    "type": "pattern:Anthropic API key",
+    "value": "2cc259983a7a8af9"
+   },
+   {
+    "commit": null,
+    "line": 3,
+    "preview": "79a52bb4873521da",
+    "raw": "c = \"<v:79a52bb4873521da>\"",
+    "severity": "critical",
+    "type": "pattern:Google OAuth client secret",
+    "value": "79a52bb4873521da"
+   },
+   {
+    "commit": null,
+    "line": 4,
+    "preview": "286d5c32d5ec5d01",
+    "raw": "d = \"<v:05faa2e86daed9de>\"",
+    "severity": "high",
+    "type": "pattern:Discord webhook URL",
+    "value": "05faa2e86daed9de"
+   }
+  ],
+  "cfg.yaml": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "9f08e7c6f042fb70",
+    "raw": "vault: \"<v:8bf994792444dfd9>\"",
+    "severity": "critical",
+    "type": "pattern:Vault token",
+    "value": "8bf994792444dfd9"
+   },
+   {
+    "commit": null,
+    "line": 2,
+    "preview": "e15f24b928bf3014",
+    "raw": "do: \"<v:9e4a4330bc71d7ac>\"",
+    "severity": "critical",
+    "type": "pattern:DigitalOcean token",
+    "value": "9e4a4330bc71d7ac"
+   }
+  ],
+  "run.sh": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "faa42ec830c6ea37",
+    "raw": "export SG_KEY=\"<v:9eb0fdd99b323e74>\"",
+    "severity": "critical",
+    "type": "pattern:SendGrid API key",
+    "value": "9eb0fdd99b323e74"
+   },
+   {
+    "commit": null,
+    "line": 2,
+    "preview": "fc8360b5b155a90d",
+    "raw": "export SLACK_HOOK=\"<v:81c7a9cd65d337bb>\"",
+    "severity": "high",
+    "type": "pattern:Slack webhook URL",
+    "value": "81c7a9cd65d337bb"
+   }
+  ],
+  "web.xml": [
+   {
+    "commit": null,
+    "line": 2,
+    "preview": "a7a2221a7a31c8f4",
+    "raw": "  <add key=\"Docker\" value=\"<v:a7a2221a7a31c8f4>\" />",
+    "severity": "critical",
+    "type": "pattern:Docker Hub token",
+    "value": "a7a2221a7a31c8f4"
+   },
+   {
+    "commit": null,
+    "line": 3,
+    "preview": "9a89a971e070ff5b",
+    "raw": "  <setting name=\"Sentry\" value=\"<v:b95c6b4fe05e251f>\" />",
+    "severity": "critical",
+    "type": "pattern:Sentry auth token",
+    "value": "b95c6b4fe05e251f"
+   }
+  ]
+ },
+ "log": [
+  [
+   "WARNING",
+   "--replace-with env changes string literals to function calls. Ensure environment variables are set before running the modified code.",
+   1
+  ]
+ ],
+ "note": "vendor key rules across file types in env mode",
+ "reported": true,
+ "tree_after": {
+  "app.env": "7c4852a0a8839dc9",
+  "app.js": "94b47865b1e593d0",
+  "app.py": "1f697427ec5b44c4",
+  "cfg.yaml": "f08f5a2121548bee",
+  "run.sh": "8b694cc016326c7e",
+  "web.xml": "502ed0a421641e19"
+ }
+}

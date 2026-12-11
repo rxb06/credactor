@@ -440,14 +440,16 @@ class TestMultilineRawIsWhole:
     """A multi-line finding's raw holds the whole block, so the report can
     mask a value that sits past the first 120 characters before cutting."""
 
-    TOKEN = 'ghp_' + 'Mn34Op56Qr78St90Uv12Wx34Yz56Ab78Cd90'
+    # A Square token whose Bearer context is on another line of the block: only
+    # the multi-line pass reports it.
+    TOKEN = 'EA' + 'AA' + 'Mn34Op56Qr78St90Uv12Wx34Yz56Ab78Cd90Ef12Gh34Ij56Kl78Mn90Op12'
 
     def _scan(self, tmp_path):
         path = tmp_path / 'cfg.js'
         path.write_text(
             'const cfg = `\n'
             f'primary: {self.TOKEN}\n'
-            'note: rotate this one every ninety\n'
+            'note: Bearer, rotate\n'
             f'backup: {self.TOKEN}\n'
             '`;\n',
             encoding='utf-8',
