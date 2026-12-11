@@ -210,6 +210,12 @@ changes … Review these for detection-bypass attempts.`, a deliberate
 anti-bypass signal.
 Staged content gets the identical full scan as a working-tree file,
 including PEM blocks and secrets inside triple-quoted / template-literal strings.
+Each distinct secret found inside such a string is reported at the line that
+holds it, not the line that opens the string, so `--fix-all` can replace it
+there. A `.credactorignore` `path:line` entry for the opening line suppresses
+the string; one for another line, or a `credactor:ignore` comment on it,
+suppresses the copy on that line. A value found only in hash fields is not
+reported; a hash field copy of a reported secret is.
 Staged `.json` files follow the same opt-in as the directory walk: scanned only
 with `--scan-json`, otherwise skipped with a warning naming the file.
 
@@ -1273,13 +1279,15 @@ detail; these are the behaviours most likely to surprise.)
   their own. A password that passes the usual checks (at least
   `min_value_length` characters, the entropy floor) is replaced alone. A
   shorter or plainer one is replaced together with the scheme and user name
-  (`postgres://admin:admin1`), so a report's preview shows the scheme and not
-  the start of the password. Template references and placeholders (`${DB_PASS}`,
-  `{pw}`, `%s`, `<password>`, `****`) are left, as are query values under hash
-  keys such as `sha=` or `commit=`. When the token is the URL's user name, a
-  short or plain password after it is left. With `--replace-with env` these
-  values take the sentinel, since one variable cannot stand for a piece of a
-  URL.
+  (`postgres://admin:admin1`), or on its own when the token is the URL's user
+  name. Reports (text, JSON, SARIF and the interactive prompt) show no
+  character of these values, since the first characters of a short password
+  are most of it; a text report line holding one shorter than 4 characters
+  is shown as the masked value only. Template references and placeholders
+  (`${DB_PASS}`, `{pw}`, `%s`, `<password>`, `****`) are left, as are query
+  values under hash keys such as `sha=` or `commit=`. With `--replace-with
+  env` these values take the sentinel, since one variable cannot stand for a
+  piece of a URL.
 - **Overlap-tail artifacts.** When any scanner (native or ingested) reports a
   shorter substring of a longer on-disk secret (overlapping rules, or a
   connection string truncated at the port), redacting the substring leaves a

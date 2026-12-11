@@ -658,8 +658,10 @@ def _connection_secret_parts(
     occurrence, so a password that also appears earlier on the line
     (``admin:admin@``) is taken as the whole ``user:password`` instead. A
     password too short or too plain for those checks, but not a placeholder,
-    is taken with the scheme and user name in front of it. Parts are marked
-    ``no_sweep``: they replace only where found.
+    is taken with the scheme and user name in front of it, or with the ':' and
+    '@' around it when a kept span (a token used as the user name) starts
+    before it. Parts are marked ``no_sweep``: they replace only where found,
+    and reports show no character of them.
     """
     if finding['type'] != 'pattern:connection string':
         return []
@@ -692,11 +694,13 @@ def _connection_secret_parts(
             )
             # A short or low-entropy password (or one whose text appears
             # earlier on the line) is still the URL's credential. It goes with
-            # the scheme and user name, so a report's preview (the first
-            # characters) shows the scheme and not the password. If that text
-            # also appears earlier on the line (the same credentials in two
-            # URLs), the URL up to the first kept finding in it is used, which
-            # holds the host and is unique.
+            # the scheme and user name. If that text also appears earlier on
+            # the line (the same credentials in two URLs), the URL up to the
+            # first kept finding in it is used, which holds the host and is
+            # unique. If a kept finding starts before the password (a token
+            # used as the user name), the password is taken with the ':' and
+            # '@' around it, or from the ':' to the next kept finding.
+            # Reports mask a part in full, so no character of it is shown.
             if (
                 not alone
                 and (strong or accept(password, 'password', True))
@@ -706,8 +710,23 @@ def _connection_secret_parts(
                     (ks - start for ks, _ke in kept_spans if start <= ks < start + len(url)),
                     default=len(url),
                 )
-                if cut >= m.end('password'):
-                    take(url[:cut], 0)
+                ps, pe = m.start('password'), m.end('password')
+                if not (cut >= pe and take(url[:cut], 0)):
+                    # The delimited forms first: on its own, a short password
+                    # would be swept from every word on the line that equals it.
+                    after = min(
+                        (
+                            ks - start
+                            for ks, _ke in kept_spans
+                            if start + pe <= ks < start + len(url)
+                        ),
+                        default=len(url),
+                    )
+                    _ = (
+                        take(url[ps - 1 : pe + 1], ps - 1)
+                        or take(url[ps - 1 : after], ps - 1)
+                        or take(password, ps)
+                    )
     for q in _URL_PARAM_RE.finditer(url):
         key = q.group('key')
         # Any key: the whole URL would otherwise have been redacted, so a
@@ -882,6 +901,30 @@ def _sweep_leaves_a_copy(value: str, block: str, opening_line: str) -> bool:
     return False
 
 
+def _block_value_copies(
+    block: str, block_lineno: int, prefix: str, val: str
+) -> list[tuple[int, bool, str]]:
+    """``(line, hash_keyed, line_text)`` for each copy of *val* in *block*, in
+    order. *prefix* is the opening line's text before the block. The line text
+    is the line's part inside the block (with *prefix* on the opening line). A
+    value that spans lines gives one copy, at the opening line."""
+    if '\n' in val:
+        return [(block_lineno, False, prefix)]
+    copies: list[tuple[int, bool, str]] = []
+    pos = block.find(val)
+    while pos >= 0:
+        nl = block.rfind('\n', 0, pos)
+        end = block.find('\n', pos)
+        text = block[nl + 1 : len(block) if end < 0 else end]
+        if nl < 0:
+            text = prefix + text
+        col = pos - nl - 1 + (len(prefix) if nl < 0 else 0)
+        lineno = block_lineno + block.count('\n', 0, pos)
+        copies.append((lineno, _hash_keyed(text, col) and not _known_format(val, text), text))
+        pos = block.find(val, pos + len(val))
+    return copies
+
+
 def _scan_multiline_strings(
     filepath: str,
     lines: list[str],
@@ -904,6 +947,9 @@ def _scan_multiline_strings(
     covered = {
         f['full_value'] for f in existing_findings if f['full_value'] and not f.get('no_sweep')
     }
+    taken: dict[str, set[int]] = {}
+    for f in existing_findings:
+        taken.setdefault(f['full_value'], set()).add(f['line'])
     min_len = config.min_value_length if config else MIN_LEN_DEFAULT
     extra_safe = config.extra_safe_values if config else None
     safe_set = SAFE_VALUES | extra_safe if extra_safe else SAFE_VALUES
@@ -912,6 +958,11 @@ def _scan_multiline_strings(
     delimiters = [('"""', '"""'), ("'''", "'''"), ('`', '`')]
 
     full_text = ''.join(lines)
+    # Values found in blocks, in scan order, with the copies of each:
+    # (block, opening line, displayed block, rule label, severity, value,
+    # copies). Findings are made after every block is read, so whether a
+    # copy in a hash field counts does not depend on the order of the blocks.
+    found: list[tuple[str, int, str, str, str, str, list[tuple[int, bool, str]]]] = []
 
     for open_delim, close_delim in delimiters:
         start = 0
@@ -931,7 +982,14 @@ def _scan_multiline_strings(
                 start = end_idx + len(close_delim)
                 continue
 
-            # Run value patterns on the block
+            # Run value patterns on the block. Each distinct value is handled
+            # once per block, whichever rule matches it first.
+            done: set[str] = set()
+            body_start = idx + len(open_delim)
+            prefix = full_text[full_text.rfind('\n', 0, body_start) + 1 : body_start]
+            # The whole block (already capped at _MAX_BLOCK_SIZE): the report
+            # cuts it for display only after masking (SR-05).
+            shown = block.replace('\n', '\\n')
             gate_hit = _KEYWORD_GATE.search(block) is not None
             rows = VALUE_PATTERNS if gate_hit else _UNGATED_PATTERNS
             for vp in rows:
@@ -942,6 +1000,8 @@ def _scan_multiline_strings(
                 deterministic = vp.min_entropy == 0.0
                 for match in vp.pattern.finditer(block):
                     val = match.group(0)
+                    if val in done:
+                        continue
                     if (
                         _evaluate_candidate(
                             val,
@@ -958,27 +1018,53 @@ def _scan_multiline_strings(
                         is None
                     ):
                         continue
-                    if val in covered and not _sweep_leaves_a_copy(
-                        val, block, lines[block_lineno - 1]
-                    ):
-                        break  # reported already, and the sweep clears this copy
-                    covered.add(val)
-                    existing_findings.append(
-                        _make_finding(
-                            filepath,
-                            block_lineno,
-                            type=f'multiline:{vp.label}',
-                            severity=vp.severity,
-                            value=val,
-                            # The whole block (already capped at
-                            # _MAX_BLOCK_SIZE): the report cuts it for
-                            # display only after masking (SR-05).
-                            raw=block.replace('\n', '\\n'),
-                        )
-                    )
-                    break  # one finding per block is enough
+                    done.add(val)
+                    copies = _block_value_copies(block, block_lineno, prefix, val)
+                    found.append((block, block_lineno, shown, vp.label, vp.severity, val, copies))
 
             start = end_idx + len(close_delim)
+
+    # A value is a secret when some copy of it is outside a hash field, in any
+    # block, or when the line scan reported it.
+    secrets = covered | {v for *_rest, v, copies in found if not all(h for _ln, h, _t in copies)}
+    # Blocks with a copy outside a hash field go first, so a value is reported
+    # at such a copy, and a hash field copy elsewhere is reported on its own.
+    found.sort(key=lambda c: all(h for _ln, h, _t in c[6]))
+    for block, block_lineno, shown, label, severity, val, copies in found:
+        if val not in secrets:
+            continue  # only in hash fields (SR-21)
+        if val in covered and not _sweep_leaves_a_copy(val, block, lines[block_lineno - 1]):
+            continue  # reported already, and the sweep clears this copy
+        # The value is reported at the line of its first copy, so the redactor
+        # finds it there (one past the per-line cap is seen only here); the
+        # sweep clears the other copies. A copy in a hash field is kept by the
+        # sweep, so it is reported at its own line too. A line that already
+        # has a finding of the value, that a file:line entry names, or that
+        # carries an inline ignore marker is skipped.
+        first = True
+        for lineno, hashed, text in copies:
+            if lineno in taken.setdefault(val, set()):
+                continue
+            if lineno != block_lineno and (
+                (allowlist and allowlist.is_line_suppressed(filepath, lineno))
+                or has_inline_suppression(text)
+            ):
+                continue
+            if not (first or hashed):
+                continue
+            first = False
+            covered.add(val)
+            taken[val].add(lineno)
+            existing_findings.append(
+                _make_finding(
+                    filepath,
+                    lineno,
+                    type=f'multiline:{label}',
+                    severity=severity,
+                    value=val,
+                    raw=shown,
+                )
+            )
 
 
 def should_scan_file(

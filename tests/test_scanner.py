@@ -1495,8 +1495,13 @@ class TestMultilineSkipsValuesTheLineScanFound:
         path.write_text(
             f'const cfg = `\nprimary: {tok}\nnote: Bearer, rotate\n`;\n', encoding='utf-8'
         )
-        findings = scan_file(str(path), config=Config())
-        assert [(f['line'], f['type']) for f in findings] == [(1, 'multiline:Square access token')]
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+        assert [(f['line'], f['type']) for f in findings] == [(2, 'multiline:Square access token')]
+        from credactor.redactor import fix_all
+
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        assert tok not in path.read_text(encoding='utf-8')
 
     def test_copy_on_a_block_opening_line_is_still_reported(self, tmp_path):
         from credactor.redactor import fix_all
@@ -1524,7 +1529,135 @@ class TestMultilineSkipsValuesTheLineScanFound:
         )
         cfg = Config(no_backup=True)
         findings = scan_file(str(path), config=cfg)
-        assert sorted(f['line'] for f in findings) == [1, 2]
-        # The sweep keeps the hash-keyed copy (SR-21), so the run must not
-        # report success while it is still in the file.
-        assert fix_all(findings, str(tmp_path), cfg) == 1
+        # The sweep keeps a hash-keyed copy (SR-21), so the block's copy has a
+        # finding of its own, at its line, and is replaced there.
+        assert sorted(f['line'] for f in findings) == [1, 3]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        assert hexval not in path.read_text(encoding='utf-8')
+
+
+class TestMultilineFindingIsAtTheValueLine:
+    """A value the multiline pass alone finds (past the per-line cap, or a
+    bare value on a line inside a block) is reported at its own line, where
+    --fix-all can replace it."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    def _tok(self, kind):
+        import random
+
+        rng = random.Random(11)
+
+        def r(n):
+            return ''.join(rng.choice(self._ALNUM) for _ in range(n))
+
+        return {
+            'github': 'gh' + 'p_' + r(36),
+            'openai': 'sk-' + 'proj-' + r(60),
+            'groq': 'gsk_' + r(52),
+        }[kind]
+
+    @pytest.mark.parametrize(
+        ('name', 'template', 'line'),
+        [
+            ('a.py', 'DOC = """\n{pad} key: {tok}\n"""\n', 2),
+            ('a.py', 'X = 1\nDOC = """\nintro\n\n{pad} key: {tok}\n"""\n', 5),
+            ('a.js', 'const doc = `\n{pad} key: {tok}\n`;\n', 2),
+            ('a.py', 'DOC = """{pad} key: {tok}\n"""\n', 1),
+        ],
+    )
+    @pytest.mark.parametrize('kind', ['github', 'openai', 'groq'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    def test_value_past_the_line_cap_is_fixed(self, tmp_path, name, template, line, kind, mode):
+        from credactor.redactor import fix_all
+
+        tok = self._tok(kind)
+        path = tmp_path / name
+        path.write_text(template.format(pad='x' * 4100, tok=tok), encoding='utf-8')
+        cfg = Config(no_backup=True, replace_mode=mode)
+        findings = scan_file(str(path), config=cfg)
+        assert [(f['line'], f['full_value']) for f in findings] == [(line, tok)]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        assert tok not in path.read_text(encoding='utf-8')
+
+    def test_file_line_suppression_of_either_line_holds(self, tmp_path):
+        from credactor.suppressions import AllowList
+
+        tok = self._tok('github')
+        path = tmp_path / 'a.py'
+        path.write_text(f'DOC = """\n{"x" * 4100} key: {tok}\n"""\n', encoding='utf-8')
+        for lineno in (1, 2):
+            (tmp_path / '.credactorignore').write_text(f'a.py:{lineno}\n', encoding='utf-8')
+            allow = AllowList(str(tmp_path))
+            assert scan_file(str(path), config=Config(), allowlist=allow) == []
+
+    def test_every_value_in_a_block_is_reported_and_fixed(self, tmp_path):
+        from credactor.redactor import fix_all
+
+        h1 = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        h2 = '9a1d33e0f4b2c6a8' + '7e5d1f0b3c2a9e8d7f6a5b4c'
+        path = tmp_path / 'a.py'
+        path.write_text(f'DOC = """\nalpha {h1}\nbeta {h2}\n"""\n', encoding='utf-8')
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+        assert sorted((f['line'], f['full_value']) for f in findings) == [(2, h1), (3, h2)]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        after = path.read_text(encoding='utf-8')
+        assert h1 not in after and h2 not in after
+
+    def test_suppressing_one_line_keeps_the_others(self, tmp_path):
+        from credactor.suppressions import AllowList
+
+        h1 = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        h2 = '9a1d33e0f4b2c6a8' + '7e5d1f0b3c2a9e8d7f6a5b4c'
+        (tmp_path / '.credactorignore').write_text('a.py:2\n', encoding='utf-8')
+        allow = AllowList(str(tmp_path))
+        path = tmp_path / 'a.py'
+        path.write_text(f'DOC = """\nalpha {h1}\nbeta {h2}\ngamma {h1}\n"""\n', encoding='utf-8')
+        found = sorted(
+            (f['line'], f['full_value'])
+            for f in scan_file(str(path), config=Config(), allowlist=allow)
+        )
+        assert found == [(3, h2), (4, h1)]
+
+    def test_hash_field_alone_in_a_block_is_not_reported(self, tmp_path):
+        hexval = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        path = tmp_path / 'a.py'
+        path.write_text(f'DOC = """\nstart\nsha256 = "{hexval}"\n"""\n', encoding='utf-8')
+        assert scan_file(str(path), config=Config()) == []
+
+    @pytest.mark.parametrize(
+        'template',
+        [
+            'A = """\nsha: {h}\n"""\nB = """\ntoken {h}\n"""\n',
+            'B = """\ntoken {h}\n"""\nA = """\nsha: {h}\n"""\n',
+            'B = \'\'\'\ntoken {h}\n\'\'\'\nA = """\nsha: {h}\n"""\n',
+        ],
+    )
+    def test_hash_copy_counts_whatever_the_block_order(self, tmp_path, template):
+        from credactor.redactor import fix_all
+
+        hexval = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        path = tmp_path / 'a.py'
+        path.write_text(template.format(h=hexval), encoding='utf-8')
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+        assert sorted(f['line'] for f in findings) == [2, 5]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        assert hexval not in path.read_text(encoding='utf-8')
+
+    def test_inline_ignore_on_a_block_line_holds(self, tmp_path):
+        h1 = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        h2 = '9a1d33e0f4b2c6a8' + '7e5d1f0b3c2a9e8d7f6a5b4c'
+        path = tmp_path / 'a.py'
+        path.write_text(
+            f'DOC = """\nfirst {h1}  # credactor:ignore\nsecond {h2}\n"""\n', encoding='utf-8'
+        )
+        found = [(f['line'], f['full_value']) for f in scan_file(str(path), config=Config())]
+        assert found == [(3, h2)]
+
+    def test_hash_field_copy_of_a_block_secret_is_reported(self, tmp_path):
+        hexval = 'c7f0b0eca9c98f07' + '8743e6b6d655d1c7a568e79a'
+        path = tmp_path / 'a.py'
+        path.write_text(f'DOC = """\nkey {hexval}\nsha256 = "{hexval}"\n"""\n', encoding='utf-8')
+        assert sorted(f['line'] for f in scan_file(str(path), config=Config())) == [2, 3]

@@ -27,9 +27,10 @@ from .utils import (
     OutputMasker,
     detect_encoding,
     group_by_file,
+    hidden_values,
     in_git_dir,
     is_within_root,
-    mask_secret,
+    mask_value,
     relativize,
     sanitize_for_display,
 )
@@ -1309,12 +1310,13 @@ def interactive_review(
 
     # PA-04, SR-07: the type (an ingested one holds a report's label) and the
     # path can hold a secret.
-    masker = OutputMasker(f['full_value'] for f in findings)
+    hidden = hidden_values(findings)
+    masker = OutputMasker((f['full_value'] for f in findings), hidden)
 
     for i, finding in enumerate(findings, 1):
         rel = relativize(finding['file'], root_path)
 
-        masked = mask_secret(finding['full_value'])
+        masked = mask_value(finding['full_value'], hidden)
 
         safe_rel = masker.show_name(rel)
         safe_type = masker.show_name(finding['type'])

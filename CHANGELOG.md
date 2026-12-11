@@ -63,11 +63,21 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   and so on, except hash fields) are now findings of their own when they pass
   the usual checks (length, entropy, placeholders, `.credactorignore`). A
   shorter or plainer password is replaced with the scheme and user name in
-  front of it, so no report shows its first characters. Placeholders such as
-  `${DB_PASS}`, `{pw}` or `****` are left. They are
+  front of it, or on its own when the token is the URL's user name. Reports
+  show no character of these values. Placeholders such as `${DB_PASS}`,
+  `{pw}` or `****` are left. They are
   replaced where found (with the sentinel under `--replace-with env`), not
   swept from the rest of the file unless they are also reported on their own,
   and the rest of the URL is kept.
+- **Secrets in triple-quoted and template strings are reported at their own
+  line.** A secret only the block scan finds (a bare value on a line inside
+  the string, or one past the 4,096-character line limit) was reported at the
+  line that opens the string, so `--fix-all` could not find it there and
+  counted it as failed. Only the first such value in a string was reported,
+  so others were missed. Each distinct value is now reported at the line that
+  holds it and replaced. A value found only in hash fields (`sha256 =`,
+  `checksum:`) is not reported. A `.credactorignore` entry for the opening
+  line still applies.
 - **PyPI token false positives.** Tightened the PyPI rule to require the
   macaroon prefix (`pypi-AgEIcHlwaS5vcmc` or `pypi-AgENdGVzdC5weXBpLm9yZw`) so
   package names such as `pypi-simple-repository-browser` are no longer

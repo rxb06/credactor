@@ -2,6 +2,7 @@
 
 import errno
 import hashlib
+import io
 import os
 import random
 import shutil
@@ -3799,3 +3800,83 @@ class TestWeakUrlPasswordNextToToken:
         after = Path(path).read_text(encoding='utf-8')
         assert password not in after and key not in after
         compile(after, 'a.py', 'exec')
+
+
+class TestTokenAsUrlUserName:
+    """A provider token used as the URL's user name: the password after it is
+    still removed, and no report shows any character of it."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    def _token(self, kind):
+        rng = random.Random(21)
+        return {
+            'github': 'gh' + 'p_' + _rand(rng, self._ALNUM, 36),
+            'openai': 'sk-' + 'proj-' + _rand(rng, self._ALNUM, 60),
+        }[kind]
+
+    @pytest.mark.parametrize('password', ['weak1', 'a', 'pw', 'admin', 'Vh7qLp2xR9tK'])
+    @pytest.mark.parametrize('kind', ['github', 'openai'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    def test_password_after_token_is_removed(self, make_file, password, kind, mode):
+        tok = self._token(kind)
+        path = make_file('a.py', f'DB = "postgres://{tok}:{password}@db.example.com/app"\n')
+        cfg = Config(no_backup=True, replace_mode=mode)
+        findings = scan_file(path, config=cfg)
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        assert tok not in after and f':{password}@' not in after
+        compile(after, 'a.py', 'exec')
+
+    @pytest.mark.parametrize('password', ['weak1', 'a', 'pw', 'admin', 'Vh7qLp2xR9tK'])
+    def test_reports_show_no_character_of_the_password(self, make_file, password):
+        from credactor.report import json_report, print_report, sarif_report
+
+        tok = self._token('github')
+        path = make_file('a.py', f'DB = "postgres://{tok}:{password}@db.example.com/app"\n')
+        findings = scan_file(path, config=Config())
+        assert any(password in f['full_value'] and tok not in f['full_value'] for f in findings)
+        root = os.path.dirname(path)
+        buf = io.StringIO()
+        print_report(findings, root, no_color=True, stream=buf)
+        outputs = [json_report(findings, root), sarif_report(findings, root), buf.getvalue()]
+        for out in outputs:
+            assert f':{password[:1]}' not in out
+            assert f'{password[:1]}[REDACTED]' not in out
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    def test_short_password_does_not_rewrite_other_words(self, make_file, mode):
+        tok = self._token('github')
+        path = make_file(
+            'a.py', f'db = connect("postgres://{tok}:a@db/orders", pool=a, b=a, name="orders")\n'
+        )
+        cfg = Config(no_backup=True, replace_mode=mode)
+        assert fix_all(scan_file(path, config=cfg), os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        assert tok not in after and ':a@' not in after
+        assert after.endswith('/orders", pool=a, b=a, name="orders")\n')
+
+
+class TestHiddenSpan:
+    """The hidden-value check in report masking."""
+
+    @pytest.mark.parametrize(
+        ('text', 'hidden', 'expected'),
+        [
+            ('weak1', ['weak1'], '[REDACTED]'),
+            (':weak1@', [':weak1@'], '[REDACTED]'),
+            ('xyweak1rest', ['weak1'], '[REDACTED]'),
+            ('xyzwweak1', ['weak1'], 'xyzw[REDACTED]'),
+            ('xyzpw', ['pw'], '[REDACTED]'),
+            ('abcdefgh', ['zz'], 'abcd[REDACTED]'),
+            ('abwe', ['weak1'], '[REDACTED]'),
+            ('abcdefgh', ['abcdefghij'], '[REDACTED]'),
+        ],
+    )
+    def test_mask_span(self, text, hidden, expected):
+        from credactor.utils import _Hidden, _mask_span
+
+        assert _mask_span(text, _Hidden(hidden)) == expected
+        assert _mask_span(text, None) == (
+            '[REDACTED]' if len(text) <= 4 else text[:4] + '[REDACTED]'
+        )
