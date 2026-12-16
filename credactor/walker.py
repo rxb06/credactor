@@ -443,6 +443,63 @@ def scan_staged_files(
 # ---------------------------------------------------------------------------
 # #11 — Git history scanning
 # ---------------------------------------------------------------------------
+_C_ESCAPES: dict[str, int] = {
+    '\\': ord('\\'),
+    '"': ord('"'),
+    'a': 0x07,
+    'b': 0x08,
+    'f': 0x0C,
+    'n': 0x0A,
+    'r': 0x0D,
+    't': 0x09,
+    'v': 0x0B,
+}
+
+
+def _unquote_git_path(text: str) -> str:
+    """Decode C-style octal and backslash escapes in a quoted git diff path."""
+    out = bytearray()
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '\\' and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt in _C_ESCAPES:
+                out.append(_C_ESCAPES[nxt])
+                i += 2
+                continue
+            if '0' <= nxt <= '7':
+                digits = ''
+                for d in text[i + 1 : min(i + 4, n)]:
+                    if '0' <= d <= '7':
+                        digits += d
+                    else:
+                        break
+                out.append(int(digits, 8) & 0xFF)
+                i += 1 + len(digits)
+                continue
+        out.extend(ch.encode('utf-8'))
+        i += 1
+    return out.decode('utf-8', 'replace')
+
+
+def _parse_diff_plus_path(line: str) -> str | None:
+    """Extract the target path from a unified diff ``+++ `` header line."""
+    if line == '+++ /dev/null':
+        return ''
+    if line.startswith('+++ b/'):
+        rest = line[6:]
+        return rest[:-1] if rest.endswith('\t') else rest
+    if line.startswith('+++ "b/'):
+        body = line[4:]
+        if body.endswith('\t'):
+            body = body[:-1]
+        if len(body) >= 4 and body.endswith('"'):
+            return _unquote_git_path(body[3:-1])
+    return None
+
+
 def _group_hunk_runs(hunk_lines: dict[int, str]) -> list[tuple[int, list[str]]]:
     """Group sorted line numbers in *hunk_lines* into contiguous runs."""
     runs: list[tuple[int, list[str]]] = []
@@ -518,6 +575,8 @@ def scan_git_history(
         result = subprocess.run(
             [
                 'git',
+                '-c',
+                'core.quotePath=false',
                 'log',
                 f'-{max_commits}',
                 '-p',
@@ -605,19 +664,21 @@ def scan_git_history(
             _flush()
             current_file = ''
             continue
-        if line.startswith('+++ b/'):
-            _flush()
-            current_file = line[6:]
-            # Reject '..' path components from git output (traversal guard).
-            if not _is_safe_relpath(current_file):
-                current_file = ''
-            diff_lineno = 0
-            continue
+        if line.startswith('+++ '):
+            parsed = _parse_diff_plus_path(line)
+            if parsed is not None:
+                _flush()
+                current_file = parsed if parsed and _is_safe_relpath(parsed) else ''
+                in_hunk = False
+                diff_lineno = 0
+                continue
         if line.startswith('@@'):
             in_hunk = True
             # Parse hunk header: @@ -old,count +new,count @@
             hunk_match = re.search(r'\+(\d+)', line)
             diff_lineno = int(hunk_match.group(1)) - 1 if hunk_match else 0
+            continue
+        if line.startswith('\\'):
             continue
         if line.startswith('+') and not line.startswith('+++'):
             diff_lineno += 1
@@ -640,7 +701,7 @@ def scan_git_history(
             findings.extend(line_findings)
         elif not line.startswith('-'):
             diff_lineno += 1
-            if in_hunk and not line.startswith('\\'):
+            if in_hunk:
                 hunk_lines[diff_lineno] = (line[1:] if line.startswith(' ') else line) + '\n'
 
     _flush()

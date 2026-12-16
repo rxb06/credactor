@@ -13,6 +13,7 @@ from credactor.suppressions import AllowList
 from credactor.walker import (
     GitUnavailableError,
     _is_safe_relpath,
+    _parse_diff_plus_path,
     scan_git_history,
     scan_staged_files,
     walk_and_scan,
@@ -305,7 +306,7 @@ class TestStagedScanning:
         real_run = subprocess.run
 
         def run(args, **kwargs):
-            if args[:2] == ['git', 'log']:
+            if 'log' in args:
                 return mock.Mock(returncode=128, stdout='', stderr='fatal: bad object')
             return real_run(args, **kwargs)
 
@@ -321,7 +322,7 @@ class TestStagedScanning:
         real_run = subprocess.run
 
         def run(args, **kwargs):
-            if args[:2] == ['git', 'log']:
+            if 'log' in args:
                 raise subprocess.TimeoutExpired('git', 30)
             return real_run(args, **kwargs)
 
@@ -361,7 +362,7 @@ class TestStagedScanning:
         def run(args, **kwargs):
             if args[:2] == ['git', 'rev-parse']:
                 return mock.Mock(returncode=0, stdout='.git\n', stderr='')
-            if args[:2] == ['git', 'log']:
+            if 'log' in args:
                 return mock.Mock(returncode=128, stdout='', stderr='fatal: no commits')
             raise subprocess.TimeoutExpired('git', 30)
 
@@ -901,6 +902,137 @@ class TestStagedScanning:
         assert len(norm_history) == 4
         assert norm_history == norm_staged
 
+    def test_scan_history_non_ascii_filename_not_misattributed_or_hidden(self, tmp_dir):
+        import random
+
+        repo = self._init_repo(tmp_dir)
+        env = dict(check=True, capture_output=True, cwd=repo)
+        subprocess.run(['git', 'config', 'user.email', 't@t'], **env)
+        subprocess.run(['git', 'config', 'user.name', 't'], **env)
+
+        alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+        rng = random.Random(71)
+        fx_tok = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+        accent_tok = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+
+        os.makedirs(os.path.join(repo, 'tests'), exist_ok=True)
+        with open(os.path.join(repo, 'tests', 'fx.py'), 'w', encoding='utf-8') as f:
+            f.write(f'tok = "{fx_tok}"\n')
+        with open(os.path.join(repo, 'é.py'), 'w', encoding='utf-8') as f:
+            f.write(f'tok = "{accent_tok}"\n')
+        with open(os.path.join(repo, '.credactorignore'), 'w', encoding='utf-8') as f:
+            f.write('tests/*\n')
+
+        subprocess.run(['git', 'add', '-A'], **env)
+        subprocess.run(['git', 'commit', '-m', 'add fixture and non-ascii file'], **env)
+        head = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True, cwd=repo
+        ).stdout.strip()[:12]
+
+        allowlist = AllowList(repo)
+        findings = scan_git_history(repo, config=Config(no_color=True), allowlist=allowlist)
+        accent_hits = [f for f in findings if f['full_value'] == accent_tok]
+        assert len(accent_hits) == 1, findings
+        assert accent_hits[0]['file'] == f'é.py (commit {head})'
+        assert not any(f['full_value'] == fx_tok for f in findings), findings
+
+    def test_scan_history_filename_with_space_has_no_trailing_tab(self, tmp_dir):
+        import random
+
+        repo = self._init_repo(tmp_dir)
+        env = dict(check=True, capture_output=True, cwd=repo)
+        subprocess.run(['git', 'config', 'user.email', 't@t'], **env)
+        subprocess.run(['git', 'config', 'user.name', 't'], **env)
+
+        alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+        rng = random.Random(72)
+        tok = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+
+        with open(os.path.join(repo, 'sp ace.py'), 'w', encoding='utf-8') as f:
+            f.write(f'tok = "{tok}"\n')
+        subprocess.run(['git', 'add', '-A'], **env)
+        subprocess.run(['git', 'commit', '-m', 'add spaced file'], **env)
+
+        findings = scan_git_history(repo, config=Config(no_color=True))
+        hits = [f for f in findings if f['full_value'] == tok]
+        assert len(hits) == 1, findings
+        assert hits[0]['file'].startswith('sp ace.py (commit ')
+        assert '\t' not in hits[0]['file']
+
+    def test_scan_history_line_number_after_no_newline_marker(self, tmp_dir):
+        import random
+
+        repo = self._init_repo(tmp_dir)
+        env = dict(check=True, capture_output=True, cwd=repo)
+        subprocess.run(['git', 'config', 'user.email', 't@t'], **env)
+        subprocess.run(['git', 'config', 'user.name', 't'], **env)
+
+        alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+        rng = random.Random(73)
+        tok = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+
+        path = os.path.join(repo, 'noeol.py')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('x = 1')
+        subprocess.run(['git', 'add', '-A'], **env)
+        subprocess.run(['git', 'commit', '-m', 'initial without newline'], **env)
+
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(f'x = 1\ntok = "{tok}"\n')
+        subprocess.run(['git', 'add', '-A'], **env)
+        subprocess.run(['git', 'commit', '-m', 'add secret on line 2'], **env)
+
+        findings = scan_git_history(repo, config=Config(no_color=True))
+        hits = [f for f in findings if f['full_value'] == tok]
+        assert len(hits) == 1, findings
+        assert hits[0]['line'] == 2
+
+    def test_scan_history_honors_credactorignore_and_inline_parity(self, tmp_dir):
+        import random
+
+        repo = self._init_repo(tmp_dir)
+        env = dict(check=True, capture_output=True, cwd=repo)
+        subprocess.run(['git', 'config', 'user.email', 't@t'], **env)
+        subprocess.run(['git', 'config', 'user.name', 't'], **env)
+
+        alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+        rng = random.Random(74)
+        tok_exact = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+        tok_line1 = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+        tok_line2 = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+        tok_glob = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+        tok_value = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+        tok_inline = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+        tok_keep = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+
+        with open(os.path.join(repo, 'bb.py'), 'w', encoding='utf-8') as f:
+            f.write(f'tok = "{tok_exact}"\n')
+        with open(os.path.join(repo, 'a.py'), 'w', encoding='utf-8') as f:
+            f.write(f't1 = "{tok_line1}"\nt2 = "{tok_line2}"\n')
+        os.makedirs(os.path.join(repo, 'sub'), exist_ok=True)
+        with open(os.path.join(repo, 'sub', 'c.py'), 'w', encoding='utf-8') as f:
+            f.write(f'tok = "{tok_glob}"\n')
+        with open(os.path.join(repo, 'misc.py'), 'w', encoding='utf-8') as f:
+            f.write(f'v = "{tok_value}"\ninl = "{tok_inline}"  # credactor:ignore\n')
+        with open(os.path.join(repo, 'keep.py'), 'w', encoding='utf-8') as f:
+            f.write(f'tok = "{tok_keep}"\n')
+        with open(os.path.join(repo, '.credactorignore'), 'w', encoding='utf-8') as f:
+            f.write(f'bb.py\na.py:1\nsub/*\n{tok_value}\n')
+
+        subprocess.run(['git', 'add', '-A'], **env)
+        subprocess.run(['git', 'commit', '-m', 'seed suppressions'], **env)
+
+        allowlist = AllowList(repo)
+        tree_findings, _, _, _ = walk_and_scan(
+            repo, config=Config(no_color=True), allowlist=allowlist
+        )
+        history_findings = scan_git_history(repo, config=Config(no_color=True), allowlist=allowlist)
+
+        tree_values = sorted(f['full_value'] for f in tree_findings)
+        history_values = sorted(f['full_value'] for f in history_findings)
+        assert tree_values == sorted([tok_line2, tok_keep])
+        assert history_values == tree_values
+
 
 class TestSequentialScanErrors:
     """The sequential scanner records per-file failures and keeps going —
@@ -946,6 +1078,22 @@ class TestIsSafeRelpath:
         # 'secret..py' contains '..' as a substring but not as a path component.
         assert _is_safe_relpath('secret..py') is True
         assert _is_safe_relpath('a/b/c.py') is True
+
+
+class TestParseDiffPlusPath:
+    def test_dev_null_returns_empty(self):
+        assert _parse_diff_plus_path('+++ /dev/null') == ''
+
+    def test_plain_and_trailing_tab_paths(self):
+        assert _parse_diff_plus_path('+++ b/app.py') == 'app.py'
+        assert _parse_diff_plus_path('+++ b/sp ace.py\t') == 'sp ace.py'
+
+    def test_quoted_octal_and_backslash_escapes(self):
+        assert _parse_diff_plus_path(r'+++ "b/\303\251.py"') == 'é.py'
+        assert _parse_diff_plus_path('+++ "b/a \\"b\\"\\\\c\\td\\ne.py"\t') == 'a "b"\\c\td\ne.py'
+
+    def test_unrecognized_header_returns_none(self):
+        assert _parse_diff_plus_path('+++ something') is None
 
 
 class TestWalkErrorAccounting:
