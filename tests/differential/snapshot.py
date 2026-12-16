@@ -196,6 +196,9 @@ def run_case(
     monkeypatch.chdir(root)
     if case.answers:
         monkeypatch.setattr(sys, 'stdin', _TTYInput(''.join(a + '\n' for a in case.answers)))
+        # The user answers at a terminal; output is captured, so say the
+        # prompt stream is one too.
+        monkeypatch.setattr(cli, '_is_terminal', lambda _stream: True)
     capture = _Capture()
     logger.addHandler(capture)
     try:

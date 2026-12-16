@@ -514,6 +514,14 @@ def _prompt_stream(config: Config) -> TextIO:
     return sys.stderr
 
 
+def _is_terminal(stream: TextIO | None) -> bool:
+    """Whether *stream* is open on a terminal."""
+    try:
+        return stream is not None and stream.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
 def _flush_stdin() -> None:
     """Discard buffered type-ahead from stdin before a safety prompt."""
     if sys.stdin is None:
@@ -574,6 +582,15 @@ def _confirm_mask(config: Config) -> None:
         print(
             '  Aborted: --replace-with mask asks for confirmation on every run and needs a '
             'terminal. --yes does not answer it.',
+            file=out,
+        )
+        sys.exit(1)
+    if not _is_terminal(out):
+        # stdout and stderr both redirected: the warning above went to a file,
+        # so an answer typed now would be given without seeing it.
+        print(
+            '  Aborted: --replace-with mask shows its warning on the terminal, but '
+            'stdout and stderr are both redirected.',
             file=out,
         )
         sys.exit(1)

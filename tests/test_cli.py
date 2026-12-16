@@ -2786,6 +2786,7 @@ class TestMaskConfirmationPrompt:
         assert exc.value.code == 0
 
     def test_json_fix_all_separates_stdout_and_stderr_c9_w13(self, tmp_dir, monkeypatch, capsys):
+        monkeypatch.setattr('credactor.cli._is_terminal', lambda _stream: True)
         self._repo(tmp_dir)
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', lambda *_a: 'yes')
@@ -3005,6 +3006,7 @@ class TestHiddenUrlPartCliRegression:
             assert run not in captured.out
 
     def test_cli_verbose_mask_fallback_masks_hidden_dir(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr('credactor.cli._is_terminal', lambda _stream: True)
         pw = self._pw()
         tok = self._tok()
         repo = tmp_path / 'repo'
@@ -3258,6 +3260,7 @@ class TestMaskPromptStreamAndFlush:
 
     @pytest.mark.parametrize('fmt', ['json', 'sarif'])
     def test_non_text_fix_all_mask_stdout_is_valid_json(self, tmp_path, monkeypatch, capsys, fmt):
+        monkeypatch.setattr('credactor.cli._is_terminal', lambda _stream: True)
         src, token = self._repo(tmp_path)
         answers = iter(['y', 'y'])
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
@@ -3272,3 +3275,19 @@ class TestMaskPromptStreamAndFlush:
         assert 'Keep these fragments in the files? [y/N]:' in captured.err
         assert 'Proceed? [y/N]:' in captured.err
         assert token not in src.read_text(encoding='utf-8')
+
+
+class TestMaskPromptNeedsATerminal:
+    def test_mask_aborts_when_stdout_and_stderr_are_both_redirected(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        app = tmp_path / 'app.py'
+        app.write_text(f'token = "{tok}"\n', encoding='utf-8')
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda *a: 'y')
+        with pytest.raises(SystemExit) as exc:
+            main(['--fix-all', '--replace-with', 'mask', '--no-backup', str(tmp_path)])
+        assert exc.value.code == 1
+        assert app.read_text(encoding='utf-8') == f'token = "{tok}"\n'
+        assert 'stdout and stderr are both redirected' in capsys.readouterr().err
