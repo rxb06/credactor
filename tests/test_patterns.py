@@ -1264,3 +1264,86 @@ class TestVendorRules:
             vp.pattern.search(line)
             elapsed = time.perf_counter() - t0
             assert elapsed < 0.25, f'{case_id}: {elapsed:.3f}s exceeds 0.25s'
+
+
+def _end_guard_cases() -> dict[str, tuple[str, str]]:
+    """Return case_id -> (label, synthetic overlong/tailed token)."""
+    rng = random.Random(2026)
+    return {
+        'atlassian_overlong': (
+            'Atlassian API token',
+            'ATATT3' + _pick(rng, _ALNUM + '_=-', 210),
+        ),
+        'atlassian_eq_hex_tail': (
+            'Atlassian API token',
+            'ATATT3' + _pick(rng, _ALNUM + '_=-', 186) + '===' + _pick(rng, _HEX_LOWER, 16),
+        ),
+        'terraform_overlong': (
+            'Terraform Cloud token',
+            _pick(rng, _ALNUM, 14) + '.atlasv1.' + _pick(rng, _ALNUM + '_=-', 90),
+        ),
+        'terraform_eq_alnum_tail': (
+            'Terraform Cloud token',
+            _pick(rng, _ALNUM, 14)
+            + '.atlasv1.'
+            + _pick(rng, _ALNUM + '_=-', 64)
+            + '=='
+            + _pick(rng, _ALNUM, 12),
+        ),
+        'grafana_overlong': (
+            'Grafana token',
+            'glc_' + _pick(rng, _B64_CHARS, 424) + '==',
+        ),
+        'grafana_dash_tail': (
+            'Grafana token',
+            'glc_' + _pick(rng, _B64_CHARS, 48) + '-' + _pick(rng, _ALNUM, 12),
+        ),
+        'sentry_overlong': (
+            'Sentry auth token',
+            'sntrys_eyJ' + _pick(rng, _ALNUM + '+/=_-', 525),
+        ),
+        'sentry_dot_tail': (
+            'Sentry auth token',
+            'sntrys_eyJ' + _pick(rng, _ALNUM + '+/=_-', 80) + '.' + _pick(rng, _ALNUM + '_-', 24),
+        ),
+        'pypi_dot_tail': (
+            'PyPI token',
+            'pypi-AgEIcHlwaS5vcmc'
+            + _pick(rng, _ALNUM_DASH, 24)
+            + '.'
+            + _pick(rng, _ALNUM_DASH, 16),
+        ),
+        'pypi_test_dot_tail': (
+            'PyPI token',
+            'pypi-AgENdGVzdC5weXBpLm9yZw'
+            + _pick(rng, _ALNUM_DASH, 24)
+            + '.'
+            + _pick(rng, _ALNUM_DASH, 16),
+        ),
+    }
+
+
+_END_GUARD_CASES = _end_guard_cases()
+
+
+class TestVendorEndGuards:
+    """Overlong bodies and trailing segments match whole without absorbing sentence periods."""
+
+    @pytest.mark.parametrize('case_id', list(_END_GUARD_CASES), ids=list(_END_GUARD_CASES))
+    def test_overlong_and_tailed_tokens_match_whole(self, case_id):
+        label, token = _END_GUARD_CASES[case_id]
+        vp = next(r for r in VALUE_PATTERNS if r.label == label)
+        m = vp.pattern.search(token)
+        assert m is not None, f'{case_id}: token did not match'
+        assert m.group(0) == token, f'{case_id}: partial match {len(m.group(0))} != {len(token)}'
+        m_quoted = vp.pattern.search(f'"{token}"')
+        assert m_quoted is not None and m_quoted.group(0) == token
+
+    @pytest.mark.parametrize('case_id', list(_END_GUARD_CASES), ids=list(_END_GUARD_CASES))
+    def test_sentence_ending_period_not_absorbed(self, case_id):
+        label, token = _END_GUARD_CASES[case_id]
+        vp = next(r for r in VALUE_PATTERNS if r.label == label)
+        for text in (f'Use {token}.', f'Use {token}. Then rotate it.'):
+            m = vp.pattern.search(text)
+            assert m is not None, f'{case_id}: did not match in {text!r}'
+            assert m.group(0) == token, f'{case_id}: absorbed trailing period in {text!r}'

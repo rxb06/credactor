@@ -245,7 +245,9 @@ _GITLAB_RE = re.compile(
     rf'|\b(?:gldt|glrt|glft|glsoat|glffct|glimt|glagent|gloas|glcbt|glptt)-[0-9A-Za-z_-]{{20,70}}{_END}'
 )
 _NPM_RE = re.compile(r'\bnpm_[0-9a-zA-Z]{36}\b')
-_PYPI_RE = re.compile(r'\bpypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[0-9A-Za-z_-]{16,}')
+_PYPI_RE = re.compile(
+    rf'\bpypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[0-9A-Za-z_-]{{16,}}(?:\.[0-9A-Za-z_-]+)*{_END}'
+)
 
 # #17 – Connection strings with embedded credentials (scheme://user:pass@host)
 _CONN_STRING_RE = re.compile(
@@ -275,7 +277,7 @@ _OPENAI_RE = re.compile(
 _ANTHROPIC_RE = re.compile(rf'\bsk-ant-(?:api03|admin01)-[A-Za-z0-9_-]{{93}}AA{_END}')
 _HUGGINGFACE_RE = re.compile(r'\b(?:hf|api_org)_[A-Za-z]{34}\b')
 _GROQ_RE = re.compile(r'\bgsk_[A-Za-z0-9]{52}\b')
-_ATLASSIAN_RE = re.compile(r'\bATATT3[A-Za-z0-9_=-]{186}')
+_ATLASSIAN_RE = re.compile(r'\bATATT3[A-Za-z0-9_=-]{186,}(?:\.[A-Za-z0-9_=-]+)*(?![A-Za-z0-9_=-])')
 _DOCKERHUB_RE = re.compile(rf'\bdckr_(?:pat_[A-Za-z0-9_-]{{27}}|oat_[A-Za-z0-9_-]{{32}}){_END}')
 _DIGITALOCEAN_RE = re.compile(r'\bdo[opr]_v1_[a-f0-9]{64}\b')
 _AZURE_AD_RE = re.compile(
@@ -286,7 +288,9 @@ _VERCEL_RE = re.compile(rf'\bvc[parik]_[A-Za-z0-9_-]{{56}}{_END}')
 _CLOUDFLARE_RE = re.compile(r'\bcf[ua]t_[A-Za-z0-9]{40}[a-f0-9]{8}\b')
 _DATABRICKS_RE = re.compile(r'\bdapi[a-f0-9]{32}(?:-\d)?\b')
 _VAULT_RE = re.compile(rf'\bhv[sb]\.[A-Za-z0-9_-]{{90,300}}{_END}')
-_TERRAFORM_CLOUD_RE = re.compile(r'\b[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{60,70}')
+_TERRAFORM_CLOUD_RE = re.compile(
+    r'\b[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{60,}(?:\.[A-Za-z0-9_=-]+)*(?![A-Za-z0-9_=-])'
+)
 # Webhook URLs match whole, scheme included when present, so env mode can
 # swap the full URL for one variable. The path must end where the match ends:
 # a match that stopped inside a longer path would leave the rest of the secret
@@ -313,10 +317,12 @@ _SQUARE_RE = re.compile(rf'\b(?:sq0atp|sq0csp)-[A-Za-z0-9_-]{{22,43}}{_END}')
 # base64, so it may precede the token (SQUARE_TOKEN=EAAA...).
 _SQUARE_EAAA_RE = re.compile(r'(?<![A-Za-z0-9+/_-])EAAA[A-Za-z0-9_-]{60}(?![A-Za-z0-9+/=_-])')
 _SHOPIFY_RE = re.compile(r'\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b')
-_SENTRY_RE = re.compile(r'\bsntryu_[a-f0-9]{64}\b|\bsntrys_eyJ[A-Za-z0-9+/=_-]{60,500}')
+_SENTRY_RE = re.compile(
+    r'\bsntryu_[a-f0-9]{64}\b|\bsntrys_eyJ[A-Za-z0-9+/=_-]{60,}(?:\.[A-Za-z0-9+/=_-]+)*(?![A-Za-z0-9+/=_-])'
+)
 _NEW_RELIC_RE = re.compile(r'\bNR(?:AK-[A-Za-z0-9]{27}|II-[A-Za-z0-9-]{32}|JS-[a-f0-9]{19})\b')
 _GRAFANA_RE = re.compile(
-    r'\bglsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}\b|\bglc_[A-Za-z0-9+/]{32,400}={0,3}'
+    r'\bglsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}\b|\bglc_[A-Za-z0-9+/=_-]{32,}(?:\.[A-Za-z0-9+/=_-]+)*(?![A-Za-z0-9+/=_-])'
 )
 _POSTMAN_RE = re.compile(r'\bPMAK-[a-f0-9]{24}-[a-f0-9]{34}\b')
 _NOTION_RE = re.compile(r'\bntn_[0-9]{11}[A-Za-z0-9]{35}\b')

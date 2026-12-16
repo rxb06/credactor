@@ -5,6 +5,7 @@ import hashlib
 import io
 import os
 import random
+import re
 import shutil
 import stat
 import sys
@@ -3880,3 +3881,138 @@ class TestHiddenSpan:
         assert _mask_span(text, None) == (
             '[REDACTED]' if len(text) <= 4 else text[:4] + '[REDACTED]'
         )
+
+
+def _vendor_end_guard_cases() -> dict[str, tuple[str, str, str]]:
+    """Return case_id -> (rule_label, public_prefix, synthetic_token)."""
+    rng = random.Random(2026)
+    alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    hex_lower = '0123456789abcdef'
+    b64 = alnum + '+/'
+    return {
+        'atlassian_overlong': (
+            'Atlassian API token',
+            'ATATT3',
+            'ATATT3' + _rand(rng, alnum + '_=-', 210),
+        ),
+        'atlassian_eq_hex': (
+            'Atlassian API token',
+            'ATATT3',
+            'ATATT3' + _rand(rng, alnum + '_=-', 186) + '===' + _rand(rng, hex_lower, 16),
+        ),
+        'atlassian_dot_tail': (
+            'Atlassian API token',
+            'ATATT3',
+            'ATATT3' + _rand(rng, alnum + '_=-', 186) + '.' + _rand(rng, alnum + '_-', 16),
+        ),
+        'terraform_overlong': (
+            'Terraform Cloud token',
+            '.atlasv1.',
+            _rand(rng, alnum, 14) + '.atlasv1.' + _rand(rng, alnum + '_=-', 90),
+        ),
+        'terraform_eq_tail': (
+            'Terraform Cloud token',
+            '.atlasv1.',
+            _rand(rng, alnum, 14)
+            + '.atlasv1.'
+            + _rand(rng, alnum + '_=-', 64)
+            + '=='
+            + _rand(rng, alnum, 12),
+        ),
+        'terraform_dot_tail': (
+            'Terraform Cloud token',
+            '.atlasv1.',
+            _rand(rng, alnum, 14)
+            + '.atlasv1.'
+            + _rand(rng, alnum + '_=-', 64)
+            + '.'
+            + _rand(rng, alnum + '_-', 12),
+        ),
+        'grafana_overlong': (
+            'Grafana token',
+            'glc_',
+            'glc_' + _rand(rng, b64, 424) + '==',
+        ),
+        'grafana_dash_tail': (
+            'Grafana token',
+            'glc_',
+            'glc_' + _rand(rng, b64, 48) + '-' + _rand(rng, alnum, 12),
+        ),
+        'grafana_dot_tail': (
+            'Grafana token',
+            'glc_',
+            'glc_' + _rand(rng, b64, 48) + '.' + _rand(rng, alnum, 12),
+        ),
+        'sentry_overlong': (
+            'Sentry auth token',
+            'sntrys_eyJ',
+            'sntrys_eyJ' + _rand(rng, alnum + '+/=_-', 525),
+        ),
+        'sentry_dot_tail': (
+            'Sentry auth token',
+            'sntrys_eyJ',
+            'sntrys_eyJ' + _rand(rng, alnum + '+/=_-', 80) + '.' + _rand(rng, alnum + '_-', 20),
+        ),
+        'pypi_overlong_dot_tail': (
+            'PyPI token',
+            'pypi-AgEIcHlwaS5vcmc',
+            'pypi-AgEIcHlwaS5vcmc'
+            + _rand(rng, alnum + '_-', 80)
+            + '.'
+            + _rand(rng, alnum + '_-', 16),
+        ),
+        'pypi_dash_dot_tail': (
+            'PyPI token',
+            'pypi-AgENdGVzdC5weXBpLm9yZw',
+            'pypi-AgENdGVzdC5weXBpLm9yZw'
+            + _rand(rng, alnum + '_-', 24)
+            + '-'
+            + _rand(rng, alnum, 8)
+            + '.'
+            + _rand(rng, alnum + '_-', 14),
+        ),
+    }
+
+
+_VENDOR_END_GUARD_CASES = _vendor_end_guard_cases()
+_MASK_OR_SENTINEL_RE = re.compile(
+    r'(?:[A-Za-z0-9_-]{0,4}\.{4}[A-Za-z0-9_-]{0,4}|REDACTED_BY_CREDACTOR)'
+)
+
+
+class TestVendorEndGuardRedaction:
+    """Overlong and tailed vendor tokens redact whole across all 4 replace modes."""
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    @pytest.mark.parametrize(
+        'case_id',
+        list(_VENDOR_END_GUARD_CASES),
+        ids=list(_VENDOR_END_GUARD_CASES),
+    )
+    def test_overlong_and_tailed_tokens_redacted_whole(self, make_file, case_id, mode):
+        label, public_prefix, token = _VENDOR_END_GUARD_CASES[case_id]
+        path = make_file('app.py', f'API_TOKEN = "{token}"\n')
+        cfg = (
+            Config(replace_mode='custom', custom_replacement='CUSTOM_REDACTED', no_backup=True)
+            if mode == 'custom'
+            else Config(replace_mode=mode, no_backup=True)
+        )
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1, f'{case_id} ({mode}): expected 1 finding, got {findings}'
+        assert findings[0]['type'] == f'pattern:{label}'
+        assert findings[0]['full_value'] == token
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+        after = Path(path).read_text(encoding='utf-8')
+        secret_body = token.split(public_prefix, 1)[1]
+        for idx in range(len(secret_body) - 4):
+            assert secret_body[idx : idx + 5] not in after, (
+                f'{case_id} ({mode}): 5-char run survived in {after!r}'
+            )
+        assert scan_file(path, config=cfg) == []
+        if mode == 'mask':
+            assert after.startswith('API_TOKEN = "') and after.endswith('"\n')
+            written = after.split('"', 2)[1]
+            assert _MASK_OR_SENTINEL_RE.fullmatch(written) is not None, (
+                f'{case_id}: unexpected mask output {written!r}'
+            )
