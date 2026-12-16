@@ -20,6 +20,7 @@ from credactor.patterns import (
     _PYPI_RE,
     _SLACK_RE,
     _STRIPE_LIVE_RE,
+    _TELEGRAM_RE,
     _TWILIO_RE,
     ASSIGNMENT_RE,
     CRED_VAR_PATTERNS,
@@ -1414,3 +1415,46 @@ class TestTwilioPairAndBoundary:
         match = _TWILIO_RE.search(line)
         assert match is not None
         assert match.group(0) == sk_sid
+
+
+class TestTelegramBotBoundary:
+    @staticmethod
+    def _build_token() -> str:
+        rng = random.Random(20261217)
+        return f'{_pick(rng, string.digits, 9)}:AA{_pick(rng, _ALNUM_DASH, 33)}'
+
+    @pytest.mark.parametrize(
+        ('case_id', 'template'),
+        [
+            ('myrobot_comment', '# see myrobot{token}'),
+            ('robot_prefix', 'robot{token}'),
+            ('chatbot_prefix', 'chatbot{token}'),
+        ],
+        ids=['myrobot_comment', 'robot_prefix', 'chatbot_prefix'],
+    )
+    def test_word_ending_in_bot_does_not_match(self, case_id, template):
+        token = self._build_token()
+        line = template.format(token=token)
+        assert _TELEGRAM_RE.search(line) is None, f'{case_id}: unexpectedly matched _TELEGRAM_RE'
+        assert scanner.scan_line(1, line, 'sample.py', config=Config()) == []
+
+    @pytest.mark.parametrize(
+        ('case_id', 'template'),
+        [
+            ('bot_api_url', 'https://api.telegram.org/bot{token}/getMe'),
+            ('quoted_bot_prefix', '"bot{token}"'),
+            ('leading_bot_prefix', 'bot{token}'),
+            ('bare_token', '{token}'),
+        ],
+        ids=['bot_api_url', 'quoted_bot_prefix', 'leading_bot_prefix', 'bare_token'],
+    )
+    def test_valid_bot_prefix_and_bare_token_match_only_token(self, case_id, template):
+        token = self._build_token()
+        line = template.format(token=token)
+        match = _TELEGRAM_RE.search(line)
+        assert match is not None, f'{case_id}: did not match _TELEGRAM_RE'
+        assert match.group(0) == token
+        findings = scanner.scan_line(1, line, 'sample.py', config=Config())
+        assert [(f['type'], f['full_value']) for f in findings] == [
+            ('pattern:Telegram bot token', token)
+        ]

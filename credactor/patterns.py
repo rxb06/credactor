@@ -304,7 +304,11 @@ _DISCORD_WEBHOOK_RE = re.compile(
     rf'webhooks/\d{{17,20}}/[A-Za-z0-9_-]{{60,100}}{_END}'
 )
 # The token also appears in Bot API URLs, glued to the path: .../bot<id>:AA...
-_TELEGRAM_RE = re.compile(rf'(?:(?<=bot)|\b)\d{{8,10}}:AA[A-Za-z0-9_-]{{33}}{_END}')
+# Require a non-letter or start-of-string before "bot" so words ending in
+# "bot" (like "robot" or "chatbot") do not trigger the prefix lookbehind.
+_TELEGRAM_RE = re.compile(
+    rf'(?:(?<=[^A-Za-z]bot)|(?<=^bot)|\b)\d{{8,10}}:AA[A-Za-z0-9_-]{{33}}{_END}'
+)
 _SENDGRID_RE = re.compile(rf'\bSG\.[A-Za-z0-9_-]{{22}}\.[A-Za-z0-9_-]{{43}}{_END}')
 # SK... is the key SID and AC... is the account SID. Take the secret too when
 # it follows as SID:secret, so the secret is not left in clear next to a
