@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 from ._log import logger
 
 if TYPE_CHECKING:
-    from collections.abc import Container, Iterable, Mapping
+    from collections.abc import Iterable, Mapping
 
     from .types import Finding
 
@@ -244,13 +244,23 @@ def mask_secret(value: str, *, visible: int = 4) -> str:
 
 def hidden_values(findings: Iterable[Mapping[str, Any]]) -> frozenset[str]:
     """The values reports show no character of: parts cut out of a URL
-    (``no_sweep``). Their first characters can be most of a short password."""
-    return frozenset(f['full_value'] for f in findings if f.get('no_sweep') and f['full_value'])
+    (``no_sweep``) or merged from one (``hidden``). Their first characters can
+    be most of a short password."""
+    return frozenset(
+        f['full_value']
+        for f in findings
+        if (f.get('no_sweep') or f.get('hidden')) and f['full_value']
+    )
 
 
-def mask_value(value: str, hidden: Container[str] = ()) -> str:
-    """``mask_secret(value)``, or no character of it when it is in *hidden*."""
-    return '[REDACTED]' if value in hidden else mask_secret(value)
+def mask_value(value: str, hidden: _Hidden | Iterable[str] = ()) -> str:
+    """``mask_secret(value)``, or no character of it when a hidden value
+    begins among the characters ``mask_secret`` would show."""
+    if isinstance(hidden, _Hidden):
+        return _mask_span(value, hidden)
+    if not hidden:
+        return mask_secret(value)
+    return _mask_span(value, _Hidden(hidden))
 
 
 class _Hidden:

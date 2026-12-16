@@ -16,12 +16,65 @@ import copy
 import logging
 import os
 import sys
-from collections.abc import Mapping
-from typing import Any, ClassVar, TextIO
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, ClassVar, TextIO
+
+if TYPE_CHECKING:
+    from .utils import OutputMasker
 
 logger = logging.getLogger('credactor')
 logger.setLevel(logging.DEBUG)  # let the handler filter; logger sees everything
 logger.propagate = False
+
+_masker: OutputMasker | None = None
+_deferring: bool = False
+_deferred_records: list[logging.LogRecord] = []
+
+
+def set_masker(masker: OutputMasker | None) -> None:
+    """Install or clear the active stderr log masker."""
+    global _masker
+    _masker = masker
+
+
+@contextmanager
+def use_log_masker(findings: Iterable[Mapping[str, Any]]) -> Iterator[None]:
+    """Mask stderr log arguments with *findings* for the duration of a call."""
+    if _masker is not None:
+        yield
+        return
+    from .utils import OutputMasker, hidden_values
+
+    items = list(findings)
+    set_masker(OutputMasker((f['full_value'] for f in items), hidden_values(items)))
+    try:
+        yield
+    finally:
+        set_masker(None)
+
+
+def flush_stderr() -> None:
+    """Disable stderr deferral and emit all buffered records."""
+    global _deferring
+    _deferring = False
+    pending = list(_deferred_records)
+    _deferred_records.clear()
+    for rec in pending:
+        _handler.emit(rec)
+
+
+@contextmanager
+def defer_stderr() -> Iterator[None]:
+    """Buffer stderr log records until ``flush_stderr()`` or block exit."""
+    global _deferring
+    prev = _deferring
+    _deferring = True
+    try:
+        yield
+    finally:
+        if not prev:
+            flush_stderr()
 
 
 class _BracketFormatter(logging.Formatter):
@@ -51,10 +104,9 @@ class _BracketFormatter(logging.Formatter):
 def _sanitize_arg(value: object) -> object:
     from .utils import sanitize_for_display
 
-    if isinstance(value, str):
-        return sanitize_for_display(value)
-    if isinstance(value, (os.PathLike, BaseException)):
-        return sanitize_for_display(str(value))
+    if isinstance(value, (str, os.PathLike, BaseException)):
+        text = value if isinstance(value, str) else str(value)
+        return _masker.show_name(text) if _masker is not None else sanitize_for_display(text)
     return value
 
 
@@ -74,6 +126,9 @@ class _DynamicStderrHandler(logging.StreamHandler[TextIO]):
     """
 
     def emit(self, record: logging.LogRecord) -> None:
+        if _deferring:
+            _deferred_records.append(record)
+            return
         self.stream = sys.stderr
         super().emit(record)
 
@@ -86,4 +141,8 @@ logger.addHandler(_handler)
 
 def configure(verbose: bool = False) -> None:
     """Adjust log output level.  Call once at the start of main()."""
+    global _masker, _deferring
+    _masker = None
+    _deferring = False
+    _deferred_records.clear()
     _handler.setLevel(logging.DEBUG if verbose else logging.WARNING)

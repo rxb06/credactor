@@ -991,3 +991,95 @@ class TestUnknownLine:
         print_report([finding], str(tmp_path))
         assert 'Line    0' in capsys.readouterr().out
         assert json.loads(json_report([finding], str(tmp_path)))['findings'][0]['line'] == 0
+
+
+def _runs_of_len(text: str, n: int) -> list[str]:
+    return [text[i : i + n] for i in range(len(text) - n + 1)]
+
+
+class TestHiddenUrlPartReportLeaks:
+    """Reports show no character of a hidden URL password."""
+
+    @staticmethod
+    def _pw() -> str:
+        return 'X9kL' + 'm2PqR7vT'
+
+    def _findings(self, tmp_path: Path, pw: str) -> list[dict]:
+        app = str(tmp_path / 'app.py')
+        return [
+            {
+                'file': app,
+                'line': 1,
+                'type': 'pattern:connection string',
+                'severity': 'high',
+                'full_value': pw,
+                'value_preview': pw,
+                'raw': f'url = "postgres://u:{pw}@db.example.com/app"',
+                'no_sweep': True,
+            },
+            {
+                'file': app,
+                'line': 2,
+                'type': 'variable:token',
+                'severity': 'high',
+                'full_value': f'{pw}_suffix1',
+                'value_preview': f'{pw}_suffix1',
+                'raw': 'token = "<encoded>"',
+            },
+            {
+                'file': app,
+                'line': 3,
+                'type': 'variable:other',
+                'severity': 'high',
+                'full_value': f'zz{pw}_suffix2',
+                'value_preview': f'zz{pw}_suffix2',
+                'raw': f'other = "zz{pw}_suffix2"',
+            },
+        ]
+
+    def test_reports_hide_findings_starting_with_or_near_hidden_pw(self, tmp_path):
+        pw = self._pw()
+        findings = self._findings(tmp_path, pw)
+        runs = _runs_of_len(pw, 3)
+
+        json_out = json_report(findings, str(tmp_path))
+        sarif_out = sarif_report(findings, str(tmp_path))
+        buf = io.StringIO()
+        print_report(findings, str(tmp_path), no_color=True, stream=buf)
+        text_out = buf.getvalue()
+
+        for out in (json_out, sarif_out, text_out):
+            for run in runs:
+                assert run not in out
+            assert f'zz{pw[:2]}' not in out
+
+    def test_gitignore_skipped_masks_hidden_pw_completely(self, tmp_path, capsys):
+        pw = self._pw()
+        skipped = str(tmp_path / f'{pw}.log')
+        buf = io.StringIO()
+        print_gitignore_skipped(
+            [skipped],
+            str(tmp_path),
+            no_color=True,
+            stream=buf,
+            values=[pw],
+            hidden=[pw],
+        )
+        direct_out = buf.getvalue()
+        assert '    [REDACTED].log\n' in direct_out
+        for run in _runs_of_len(pw, 3):
+            assert run not in direct_out
+
+        tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        (tmp_path / '.gitignore').write_text('*.log\n', encoding='utf-8')
+        (tmp_path / 'app.py').write_text(
+            f'DSN = "postgres://{tok}:{pw}@db.example.com/app"\n',
+            encoding='utf-8',
+        )
+        (tmp_path / f'{pw}.log').write_text('ignored\n', encoding='utf-8')
+        with pytest.raises(SystemExit):
+            main(['--ci', '--no-color', str(tmp_path)])
+        cli_out = capsys.readouterr().out
+        assert '    [REDACTED].log\n' in cli_out
+        for run in _runs_of_len(pw, 3):
+            assert run not in cli_out

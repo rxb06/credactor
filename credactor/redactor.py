@@ -17,7 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from ._log import logger
+from ._log import logger, use_log_masker
 from .config import DEFAULT_REPLACEMENT, Config
 from .masking import mask_spans, partial_mask
 from .patterns import VALUE_PATTERN_ENV_NAMES, _hash_keyed, _known_format
@@ -25,6 +25,7 @@ from .suppressions import AllowList, has_inline_suppression
 from .types import Finding
 from .utils import (
     OutputMasker,
+    _Hidden,
     detect_encoding,
     group_by_file,
     hidden_values,
@@ -1266,6 +1267,16 @@ def interactive_review(
 
     Returns the number of unresolved findings (for exit-code use).
     """
+    with use_log_masker(findings):
+        return _interactive_review_inner(findings, root, config, allowlist)
+
+
+def _interactive_review_inner(
+    findings: list[Finding],
+    root: str,
+    config: Config,
+    allowlist: AllowList | None = None,
+) -> int:
     root_path = Path(root).resolve()
 
     # Two same-value findings on one line cannot be adjudicated separately —
@@ -1282,8 +1293,9 @@ def interactive_review(
         elif not f.get('no_sweep') and deduped[seen[key]].get('no_sweep'):
             # The value is also a finding of its own (an assignment of the
             # password next to the URL). Keep that one: its type names the env
-            # var, and its value is swept from the whole file.
-            deduped[seen[key]] = f
+            # var, and its value is swept from the whole file, while keeping
+            # it hidden in reports.
+            deduped[seen[key]] = {**f, 'hidden': True}
     findings = deduped
 
     total = len(findings)
@@ -1347,12 +1359,13 @@ def interactive_review(
     # PA-04, SR-07: the type (an ingested one holds a report's label) and the
     # path can hold a secret.
     hidden = hidden_values(findings)
+    hidden_idx: _Hidden | tuple[()] = _Hidden(hidden) if hidden else ()
     masker = OutputMasker((f['full_value'] for f in findings), hidden)
 
     for i, finding in enumerate(findings, 1):
         rel = relativize(finding['file'], root_path)
 
-        masked = mask_value(finding['full_value'], hidden)
+        masked = mask_value(finding['full_value'], hidden_idx)
 
         safe_rel = masker.show_name(rel)
         safe_type = masker.show_name(finding['type'])
@@ -1432,6 +1445,16 @@ def fix_all(
 
     Returns the number of unresolved findings.
     """
+    with use_log_masker(findings):
+        return _fix_all_inner(findings, root, config, allowlist)
+
+
+def _fix_all_inner(
+    findings: list[Finding],
+    root: str,
+    config: Config,
+    allowlist: AllowList | None = None,
+) -> int:
     # Group by file for batch replacement
     by_file = group_by_file(findings)
 

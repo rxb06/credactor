@@ -46,6 +46,9 @@ class Finding(TypedDict):
                     password of a connection string). It is replaced where it
                     was found but never swept from the rest of the file: a
                     short password can equal an ordinary word in the code.
+    hidden:         optional; set when a finding was merged from a ``no_sweep``
+                    part that reports must keep completely hidden even though
+                    the surviving duplicate sweeps.
     """
 
     file: str
@@ -58,6 +61,7 @@ class Finding(TypedDict):
     commit: NotRequired[str]
     refuse_reason: NotRequired[str]
     no_sweep: NotRequired[bool]
+    hidden: NotRequired[bool]
 
 
 # Severity ordering, highest first. Shared by the scanner's per-line span dedup

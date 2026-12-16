@@ -2836,3 +2836,213 @@ class TestMaskConfirmationPrompt:
         with pytest.raises(SystemExit) as exc:
             main(['--replace-with', 'mask', '--fix-all', '--yes', tmp_dir])
         assert exc.value.code == 1
+
+
+class TestHiddenUrlPartCliRegression:
+    """Messages that print a file path keep a hidden URL password masked."""
+
+    @staticmethod
+    def _pw() -> str:
+        return 'X9kL' + 'm2PqR7vT'
+
+    @staticmethod
+    def _tok() -> str:
+        return 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+
+    @staticmethod
+    def _runs3(text: str) -> list[str]:
+        return [text[i : i + 3] for i in range(len(text) - 2)]
+
+    def _write_external_report(
+        self, tmp_path: Path, scanner: str, rel_file: str, app: Path, pw: str
+    ) -> tuple[str, Path]:
+        if scanner == 'gitleaks':
+            rp = tmp_path / 'gl.json'
+            rp.write_text(
+                json.dumps(
+                    [
+                        {
+                            'File': rel_file,
+                            'StartLine': 1,
+                            'EndLine': 1,
+                            'Secret': pw,
+                            'Match': pw,
+                            'RuleID': 'generic-api-key',
+                            'Tags': [],
+                            'Commit': '',
+                            'SymlinkFile': '',
+                        }
+                    ]
+                ),
+                encoding='utf-8',
+            )
+            return '--from-gitleaks', rp
+        if scanner == 'trufflehog':
+            rp = tmp_path / 'th.json'
+            rp.write_text(
+                json.dumps(
+                    {
+                        'DetectorName': 'Generic',
+                        'Verified': True,
+                        'Raw': pw,
+                        'SourceMetadata': {
+                            'Data': {'Filesystem': {'file': str(app), 'line': 1}},
+                        },
+                    }
+                )
+                + '\n',
+                encoding='utf-8',
+            )
+            return '--from-trufflehog', rp
+        rp = tmp_path / 'bl.json'
+        rp.write_text(
+            json.dumps(
+                [
+                    {
+                        'RuleID': 'generic-api-key',
+                        'Description': 'Generic API Key',
+                        'StartLine': 1,
+                        'EndLine': 1,
+                        'StartColumn': 1,
+                        'EndColumn': 1 + len(pw),
+                        'Match': pw,
+                        'Secret': pw,
+                        'Attributes': {
+                            'path': rel_file,
+                            'resource': 'fs.content',
+                            'confidence': 'high',
+                        },
+                        'Commit': '',
+                    }
+                ]
+            ),
+            encoding='utf-8',
+        )
+        return '--from-betterleaks', rp
+
+    @pytest.mark.parametrize('scanner', ['gitleaks', 'trufflehog', 'betterleaks'])
+    def test_cli_ingest_reports_and_fix_all_hide_url_password(self, tmp_path, scanner, capsys):
+        pw = self._pw()
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        app = repo / 'app.py'
+        app.write_text(
+            f'DSN = "postgres://{tok}:{pw}@db.example.com/prod"\n',
+            encoding='utf-8',
+        )
+        flag, report = self._write_external_report(tmp_path, scanner, 'app.py', app, pw)
+        runs = self._runs3(pw)
+
+        for fmt_args in (
+            ['--ci', '--no-color'],
+            ['--ci', '--format', 'json'],
+            ['--ci', '--format', 'sarif'],
+        ):
+            with pytest.raises(SystemExit) as exc:
+                main([*fmt_args, flag, str(report), str(repo)])
+            assert exc.value.code == 1
+            out = capsys.readouterr().out
+            for run in runs:
+                assert run not in out
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--fix-all', '--yes', '--no-backup', '--no-color', flag, str(report), str(repo)])
+        assert exc.value.code == 0
+        fix_out = capsys.readouterr().out
+        for run in runs:
+            assert run not in fix_out
+        assert pw not in app.read_text(encoding='utf-8')
+
+    def test_cli_stderr_warnings_mask_hidden_dir(self, tmp_path, monkeypatch, capsys):
+        pw = self._pw()
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        subdir = repo / pw
+        subdir.mkdir(parents=True)
+        extra = 'Hx7K' + 'q2Lm9Pz4Wr5'
+        app = subdir / 'app.py'
+        app.write_text(
+            f'DSN = "postgres://{tok}:{pw}@db.example.com/prod"\n'
+            f'api_key = "{extra}"\n'
+            f'print("{extra}")\n',
+            encoding='utf-8',
+        )
+        unreadable = subdir / 'unreadable.py'
+        unreadable.write_text('x = 1\n', encoding='utf-8')
+        runs = self._runs3(pw)
+
+        orig_scan = __import__('credactor.walker', fromlist=['scan_file']).scan_file
+
+        def flaky_scan(fp, **kw):
+            if Path(fp) == unreadable:
+                raise OSError('permission denied')
+            return orig_scan(fp, **kw)
+
+        monkeypatch.setattr('credactor.walker.scan_file', flaky_scan)
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--fix-all', '--yes', '--no-backup', '--no-color', str(repo)])
+        assert exc.value.code == 0
+        captured = capsys.readouterr()
+        assert 'value-global sweep' in captured.err
+        assert 'Error scanning' in captured.err
+        assert '[REDACTED]' in captured.err
+        for run in runs:
+            assert run not in captured.err
+            assert run not in captured.out
+
+    def test_cli_verbose_mask_fallback_masks_hidden_dir(self, tmp_path, monkeypatch, capsys):
+        pw = self._pw()
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        subdir = repo / pw
+        subdir.mkdir(parents=True)
+        app = subdir / 'app.py'
+        non_plain = 'K9!mL2' + '@vQ7#nR5'
+        app.write_text(
+            f'DSN = "postgres://{tok}:{pw}@db.example.com/prod"\napi_key = "{non_plain}"\n',
+            encoding='utf-8',
+        )
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda *_a: 'y')
+        with pytest.raises(SystemExit) as exc:
+            main(
+                [
+                    '--fix-all',
+                    '--yes',
+                    '--no-backup',
+                    '--no-color',
+                    '--replace-with',
+                    'mask',
+                    '--verbose',
+                    str(repo),
+                ]
+            )
+        assert exc.value.code == 0
+        err = capsys.readouterr().err
+        assert 'mask not applied' in err
+        assert '[REDACTED]' in err
+        for run in self._runs3(pw):
+            assert run not in err
+
+    def test_cli_verbose_dedup_severity_masks_hidden_dir(self, tmp_path, capsys):
+        pw = self._pw()
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        subdir = repo / pw
+        subdir.mkdir(parents=True)
+        app = subdir / 'app.py'
+        app.write_text(
+            f'DSN = "postgres://{tok}:{pw}@db.example.com/prod"\n',
+            encoding='utf-8',
+        )
+        flag, report = self._write_external_report(tmp_path, 'trufflehog', f'{pw}/app.py', app, pw)
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--no-color', '--verbose', flag, str(report), str(repo)])
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert 'Dedup raised severity' in err
+        assert '[REDACTED]' in err
+        for run in self._runs3(pw):
+            assert run not in err

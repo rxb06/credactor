@@ -4,7 +4,16 @@ from pathlib import Path
 
 import pytest
 
-from credactor.utils import group_by_file, in_git_dir, preview, relativize, resolve_path
+from credactor.utils import (
+    _Hidden,
+    group_by_file,
+    hidden_values,
+    in_git_dir,
+    mask_value,
+    preview,
+    relativize,
+    resolve_path,
+)
 
 
 class TestInGitDir:
@@ -89,3 +98,25 @@ class TestGroupByFile:
         grouped = group_by_file(findings)
         assert list(grouped.keys()) == ['a', 'b']
         assert [x['line'] for x in grouped['a']] == [1, 2]
+
+
+class TestHiddenMasking:
+    """hidden_values and mask_value hide no_sweep and hidden values, prefixes included."""
+
+    def test_hidden_values_includes_no_sweep_and_hidden(self):
+        findings = [
+            {'full_value': 'pw1', 'no_sweep': True},
+            {'full_value': 'pw2', 'hidden': True},
+            {'full_value': 'normal_secret'},
+            {'full_value': '', 'hidden': True},
+        ]
+        assert hidden_values(findings) == frozenset({'pw1', 'pw2'})
+
+    def test_mask_value_hides_prefix_and_near_start(self):
+        pw = 'X9kL' + 'm2PqR7vT'
+        assert mask_value(f'{pw}_suffix', [pw]) == '[REDACTED]'
+        assert mask_value(f'zz{pw}_suffix', [pw]) == '[REDACTED]'
+        assert mask_value(pw[:4], [pw]) == '[REDACTED]'
+        assert mask_value(pw[:6], [pw]) == '[REDACTED]'
+        assert mask_value(f'{pw}_suffix', _Hidden([pw])) == '[REDACTED]'
+        assert mask_value('AKIA' + 'IOSFODNN7EXAMPLE', []) == 'AKIA[REDACTED]'

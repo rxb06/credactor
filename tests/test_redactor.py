@@ -4267,3 +4267,156 @@ class TestUrlPasswordRescanClean:
         assert tok not in after
         assert pw in after
         assert scan_file(str(path), config=Config(), allowlist=allow) == []
+
+
+class TestHiddenUrlPartRedactorRegression:
+    """interactive_review and redactor warnings mask a hidden password."""
+
+    @staticmethod
+    def _pw() -> str:
+        return 'X9kL' + 'm2PqR7vT'
+
+    @staticmethod
+    def _runs3(text: str) -> list[str]:
+        return [text[i : i + 3] for i in range(len(text) - 2)]
+
+    def test_interactive_review_hides_prefix_and_near_start(self, tmp_path, monkeypatch, capsys):
+        pw = self._pw()
+        app = str(tmp_path / 'app.py')
+        findings = [
+            {
+                'file': app,
+                'line': 1,
+                'type': 'pattern:connection string',
+                'severity': 'high',
+                'full_value': pw,
+                'value_preview': pw,
+                'raw': f'url = "postgres://u:{pw}@db/app"',
+                'no_sweep': True,
+            },
+            {
+                'file': app,
+                'line': 2,
+                'type': 'variable:token',
+                'severity': 'high',
+                'full_value': f'{pw}_suffix1',
+                'value_preview': f'{pw}_suffix1',
+                'raw': f'token = "{pw}_suffix1"',
+            },
+            {
+                'file': app,
+                'line': 3,
+                'type': 'variable:other',
+                'severity': 'high',
+                'full_value': f'zz{pw}_suffix2',
+                'value_preview': f'zz{pw}_suffix2',
+                'raw': f'other = "zz{pw}_suffix2"',
+            },
+        ]
+        monkeypatch.setattr('builtins.input', lambda *_a: 'n')
+        interactive_review(findings, str(tmp_path), Config(no_backup=True))
+        out = capsys.readouterr().out
+        for run in self._runs3(pw):
+            assert run not in out
+        assert f'zz{pw[:2]}' not in out
+
+    def test_interactive_review_dedup_preserves_hidden(self, tmp_path, monkeypatch, capsys):
+        pw = self._pw()
+        app = str(tmp_path / 'app.py')
+        part = _mk_finding(app, pw, ftype='pattern:connection string', line=1)
+        part['no_sweep'] = True
+        dup = _mk_finding(app, pw, ftype='variable:DB_PASS', line=1)
+        monkeypatch.setattr('builtins.input', lambda *_a: 'n')
+        interactive_review([part, dup], str(tmp_path), Config(no_backup=True))
+        out = capsys.readouterr().out
+        for run in self._runs3(pw):
+            assert run not in out
+
+    def test_fix_all_stderr_warnings_mask_hidden_dir(self, tmp_path, capsys):
+        from credactor._log import configure as _configure_log
+
+        pw = self._pw()
+        tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        subdir = tmp_path / pw
+        subdir.mkdir()
+        extra = 'Hx7K' + 'q2Lm9Pz4Wr5'
+        app = subdir / 'app.py'
+        app.write_text(
+            f'DSN = "postgres://{tok}:{pw}@db.example.com/prod"\n'
+            f'api_key = "{extra}"\n'
+            f'print("{extra}")\n',
+            encoding='utf-8',
+        )
+        # 1) Stray-copy sweep warning
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(app), config=cfg)
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        err1 = capsys.readouterr().err
+        assert 'value-global sweep' in err1
+        assert '[REDACTED]/app.py' in err1 or f'[REDACTED]{os.sep}app.py' in err1
+        for run in self._runs3(pw):
+            assert run not in err1
+
+        # 2) --verbose mask fallback warning (a non-plain token gets the sentinel and a debug line)
+        _configure_log(verbose=True)
+        app2 = subdir / 'mask_fallback.py'
+        non_plain = 'a!b@c#d$e1'
+        app2.write_text(f'pw = "{pw}"\nkey = "{non_plain}"\n', encoding='utf-8')
+        f_mask = [
+            {
+                'file': str(app2),
+                'line': 1,
+                'type': 'pattern:connection string',
+                'severity': 'high',
+                'full_value': pw,
+                'value_preview': pw,
+                'raw': f'pw = "{pw}"',
+                'no_sweep': True,
+            },
+            {
+                'file': str(app2),
+                'line': 2,
+                'type': 'variable:key',
+                'severity': 'high',
+                'full_value': non_plain,
+                'value_preview': non_plain,
+                'raw': f'key = "{non_plain}"',
+            },
+        ]
+        cfg_mask = Config(no_backup=True, replace_mode='mask')
+        fix_all(f_mask, str(tmp_path), cfg_mask)
+        err2 = capsys.readouterr().err
+        assert 'mask not applied' in err2
+        assert '[REDACTED]' in err2
+        for run in self._runs3(pw):
+            assert run not in err2
+
+        # 3) Value no longer found warning
+        _configure_log(verbose=False)
+        fix_all(f_mask[:1], str(tmp_path), Config(no_backup=True))
+        err3 = capsys.readouterr().err
+        assert 'Value no longer found' in err3
+        assert '[REDACTED]' in err3
+        for run in self._runs3(pw):
+            assert run not in err3
+
+        # 4) Unreadable file warning during fix_all
+        ghost = subdir / 'missing.py'
+        f_ghost = [
+            {
+                'file': str(ghost),
+                'line': 1,
+                'type': 'pattern:connection string',
+                'severity': 'high',
+                'full_value': pw,
+                'value_preview': pw,
+                'raw': f'key = "{pw}"',
+                'no_sweep': True,
+            }
+        ]
+        fix_all(f_ghost, str(tmp_path), Config(no_backup=True))
+        err4 = capsys.readouterr().err
+        assert 'Cannot read' in err4
+        assert '[REDACTED]' in err4
+        for run in self._runs3(pw):
+            assert run not in err4

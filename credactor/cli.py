@@ -14,7 +14,7 @@ from typing import NoReturn
 
 from . import __version__
 from ._log import configure as _configure_log
-from ._log import logger
+from ._log import defer_stderr, flush_stderr, logger, set_masker
 from .config import Config, ConfigError, apply_config_file, load_config_file
 from .masking import MASK_MAX_KEEP, MASK_TIERS
 from .redactor import fix_all, interactive_review
@@ -22,7 +22,7 @@ from .report import json_report, print_gitignore_skipped, print_report, sarif_re
 from .scanner import scan_file
 from .suppressions import AllowList
 from .types import Finding
-from .utils import group_by_file, sanitize_for_display
+from .utils import OutputMasker, group_by_file, hidden_values, sanitize_for_display
 from .walker import (
     GitUnavailableError,
     scan_git_history,
@@ -323,6 +323,8 @@ def main(argv: list[str] | None = None) -> None:
         for line in traceback.format_exc().splitlines():
             print(sanitize_for_display(line), file=sys.stderr)
         _fatal('Unexpected error; please report it with the traceback above.')
+    finally:
+        set_masker(None)
 
 
 # ---------------------------------------------------------------------------
@@ -870,6 +872,13 @@ def _ingest_external(
     return deduplicate_findings(findings)
 
 
+def _activate_log_masker(findings: list[Finding]) -> None:
+    """Install the stderr log masker from *findings* and flush buffered logs."""
+    if findings:
+        set_masker(OutputMasker((f['full_value'] for f in findings), hidden_values(findings)))
+    flush_stderr()
+
+
 def _main_inner(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     config = _config_from_args(args)
@@ -972,9 +981,11 @@ def _main_inner(argv: list[str] | None = None) -> None:
     allowlist = AllowList(target)
     _print_banner(target_resolved_path)
 
-    findings, errored_files, gitignore_skipped = _collect_findings(target, config, allowlist)
-    errored_files = allowlist.errored + errored_files  # SR-13: an unsafe .credactorignore
-    findings = _ingest_external(findings, target, config, allowlist)
+    with defer_stderr():
+        findings, errored_files, gitignore_skipped = _collect_findings(target, config, allowlist)
+        errored_files = allowlist.errored + errored_files  # SR-13: an unsafe .credactorignore
+        findings = _ingest_external(findings, target, config, allowlist)
+        _activate_log_masker(findings)
     _handle_errored_files(errored_files, config)
     if config.output_format == 'text':
         # SR-07: printed once the findings are final, so a skipped name that
@@ -984,6 +995,7 @@ def _main_inner(argv: list[str] | None = None) -> None:
             target,
             no_color=config.no_color,
             values=[f['full_value'] for f in findings],
+            hidden=hidden_values(findings),
         )
 
     _emit_report(findings, target, config)

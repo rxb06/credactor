@@ -17,7 +17,15 @@ from typing import Any
 from ._log import logger
 from .patterns import CRED_VAR_PATTERNS
 from .types import SEVERITY_RANK, Finding
-from .utils import KnownSecrets, in_git_dir, is_within_root, name_secrets, preview, read_lines
+from .utils import (
+    KnownSecrets,
+    hidden_values,
+    in_git_dir,
+    is_within_root,
+    name_secrets,
+    preview,
+    read_lines,
+)
 
 # Maximum number of findings to ingest to prevent memory exhaustion
 _MAX_FINDINGS = 10_000
@@ -1624,23 +1632,31 @@ def deduplicate_findings(
             # TruffleHog Verified duplicate may carry 'critical'; merge to the
             # higher severity so the escalation is honoured (count unchanged).
             survivor = result[seen[key]]
-            if survivor.get('no_sweep') and not f.get('no_sweep'):
-                # The survivor is a part cut out of a URL, and this finding
-                # reports the same value on its own. Keep this one: its type
-                # names the env var, and its value is swept from the whole
-                # file, as it was before parts existed.
+            if (
+                survivor.get('no_sweep')
+                and not f.get('no_sweep')
+                and not f['type'].startswith('external:')
+            ):
+                # The survivor is a part cut out of a URL, and this native
+                # finding reports the same value on its own. Keep this one: its
+                # type names the env var, and its value is swept from the whole
+                # file, while keeping it hidden in reports.
+                merged: Finding = {**f, 'hidden': True}
                 if SEVERITY_RANK.get(survivor.get('severity', 'medium'), 1) > SEVERITY_RANK.get(
                     f.get('severity', 'medium'), 1
                 ):
-                    f = {**f, 'severity': survivor['severity']}
-                result[seen[key]] = f
+                    merged['severity'] = survivor['severity']
+                result[seen[key]] = merged
                 continue
             dropped_sev = f.get('severity', 'medium')
             if SEVERITY_RANK.get(dropped_sev, 1) > SEVERITY_RANK.get(
                 survivor.get('severity', 'medium'), 1
             ):
                 if known is None:
-                    known = name_secrets(x['full_value'] for x in findings)
+                    known = name_secrets(
+                        (x['full_value'] for x in findings),
+                        hidden_values(findings),
+                    )
                 logger.info(
                     'Dedup raised severity %s -> %s at %s:%s (kept %s, merged %s).',
                     survivor.get('severity'),
