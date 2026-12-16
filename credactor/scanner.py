@@ -823,6 +823,7 @@ def scan_lines(
     # skipped, so a secret on any other line before END is still found.
     body_only = False
     pem_block_lines = 0
+    pem_skipped: set[int] = set()
     for lineno, line in enumerate(lines, start=1):
         header = _PEM_KEY_RE.search(line)
         if header:
@@ -875,12 +876,13 @@ def scan_lines(
                     scan_line(lineno, line, filepath, config=config, allowlist=allowlist)
                 )
             else:
+                pem_skipped.add(lineno)
                 continue  # skip lines inside PEM block
         else:
             findings.extend(scan_line(lineno, line, filepath, config=config, allowlist=allowlist))
 
     # basic multi-line detection: triple-quoted strings in Python
-    _scan_multiline_strings(filepath, lines, findings, config, allowlist)
+    _scan_multiline_strings(filepath, lines, findings, config, allowlist, skip_lines=pem_skipped)
 
     return findings
 
@@ -925,18 +927,35 @@ def _block_value_copies(
     return copies
 
 
+def _overlaps_line_finding(
+    val: str,
+    label: str,
+    line_text: str,
+    existing_vals: list[str],
+) -> bool:
+    """Return True if *val* overlaps an already-reported finding on the same
+    untruncated line (e.g. a hex/base64 fragment inside a vendor token, or a
+    connection string already decomposed by the per-line pass)."""
+    if len(line_text) > _MAX_LINE_LENGTH or not existing_vals:
+        return False
+    if any(val in ev for ev in existing_vals):
+        return True
+    return label == 'connection string' and any(ev in val for ev in existing_vals)
+
+
 def _scan_multiline_strings(
     filepath: str,
     lines: list[str],
     existing_findings: list[Finding],
     config: Config | None,
     allowlist: AllowList | None,
+    line_offset: int = 0,
+    skip_lines: set[int] | None = None,
 ) -> None:
     """Detect credentials inside triple-quoted strings and JS template literals.
     This is a best-effort heuristic: it concatenates the contents of multi-line
     string blocks and runs the value-pattern scan on the combined text.
     """
-    already_flagged = {f['line'] for f in existing_findings}
     # A value already reported (by the line scan, for a token on a normal line
     # inside the block, or by another rule here) is not reported again at the
     # block's opening line, where the redactor would not find it and would
@@ -948,8 +967,11 @@ def _scan_multiline_strings(
         f['full_value'] for f in existing_findings if f['full_value'] and not f.get('no_sweep')
     }
     taken: dict[str, set[int]] = {}
+    line_existing: dict[int, list[str]] = {}
     for f in existing_findings:
         taken.setdefault(f['full_value'], set()).add(f['line'])
+        if f['full_value']:
+            line_existing.setdefault(f['line'], []).append(f['full_value'])
     min_len = config.min_value_length if config else MIN_LEN_DEFAULT
     extra_safe = config.extra_safe_values if config else None
     safe_set = SAFE_VALUES | extra_safe if extra_safe else SAFE_VALUES
@@ -977,10 +999,7 @@ def _scan_multiline_strings(
             if len(block) > _MAX_BLOCK_SIZE:
                 block = block[:_MAX_BLOCK_SIZE]
             # Determine line number of the opening delimiter
-            block_lineno = full_text[:idx].count('\n') + 1
-            if block_lineno in already_flagged:
-                start = end_idx + len(close_delim)
-                continue
+            block_lineno = full_text[:idx].count('\n') + 1 + line_offset
 
             # Run value patterns on the block. Each distinct value is handled
             # once per block, whichever rule matches it first.
@@ -1033,7 +1052,9 @@ def _scan_multiline_strings(
     for block, block_lineno, shown, label, severity, val, copies in found:
         if val not in secrets:
             continue  # only in hash fields (SR-21)
-        if val in covered and not _sweep_leaves_a_copy(val, block, lines[block_lineno - 1]):
+        if val in covered and not _sweep_leaves_a_copy(
+            val, block, lines[block_lineno - 1 - line_offset]
+        ):
             continue  # reported already, and the sweep clears this copy
         # The value is reported at the line of its first copy, so the redactor
         # finds it there (one past the per-line cap is seen only here); the
@@ -1043,7 +1064,13 @@ def _scan_multiline_strings(
         # carries an inline ignore marker is skipped.
         first = True
         for lineno, hashed, text in copies:
+            if skip_lines and lineno in skip_lines:
+                continue
             if lineno in taken.setdefault(val, set()):
+                continue
+            if _overlaps_line_finding(
+                val, label, lines[lineno - 1 - line_offset], line_existing.get(lineno, [])
+            ):
                 continue
             if lineno != block_lineno and (
                 (allowlist and allowlist.is_line_suppressed(filepath, lineno))

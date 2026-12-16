@@ -778,6 +778,129 @@ class TestStagedScanning:
             assert findings == []
         assert not any('Staged .json file skipped' in r.message for r in credactor_caplog.records)
 
+    def test_staged_opening_line_and_inner_hex_both_reported(self, tmp_dir):
+        import random
+
+        repo = self._init_repo(tmp_dir)
+        alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+        rng = random.Random(53)
+        py_ghp = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+        py_hex = ''.join(rng.choice('0123456789abcdef') for _ in range(40))
+        js_ghp = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+        js_hex = ''.join(rng.choice('0123456789abcdef') for _ in range(40))
+        with open(os.path.join(repo, 'app.py'), 'w') as f:
+            f.write(f'DOC = """{py_ghp}\n  {py_hex}\n"""\n')
+        with open(os.path.join(repo, 'app.js'), 'w') as f:
+            f.write(f'const doc = `{js_ghp}\n  {js_hex}\n`;\n')
+        subprocess.run(['git', 'add', '-A'], cwd=repo, check=True, capture_output=True)
+
+        findings, errored = scan_staged_files(repo, config=Config(no_color=True))
+        assert errored == []
+        py_hits = [(f['line'], f['full_value']) for f in findings if f['file'].endswith('app.py')]
+        js_hits = [(f['line'], f['full_value']) for f in findings if f['file'].endswith('app.js')]
+        assert py_hits == [(1, py_ghp), (2, py_hex)]
+        assert js_hits == [(1, js_ghp), (2, js_hex)]
+
+    def test_scan_history_multiline_blocks_and_context_lines(self, tmp_dir):
+        import random
+
+        repo = self._init_repo(tmp_dir)
+        env = dict(check=True, capture_output=True, cwd=repo)
+        subprocess.run(['git', 'config', 'user.email', 't@t'], **env)
+        subprocess.run(['git', 'config', 'user.name', 't'], **env)
+
+        rng = random.Random(61)
+        py_hex = ''.join(rng.choice('0123456789abcdef') for _ in range(40))
+        js_hex = ''.join(rng.choice('0123456789abcdef') for _ in range(40))
+
+        py_path = os.path.join(repo, 'secrets.py')
+        js_path = os.path.join(repo, 'secrets.js')
+        with open(py_path, 'w') as f:
+            f.write(f'DOC = """\n  {py_hex}\n"""\n')
+        with open(js_path, 'w') as f:
+            f.write(f'const doc = `\nheader line\n  {js_hex}\n`;\n')
+        subprocess.run(['git', 'add', '-A'], **env)
+        subprocess.run(['git', 'commit', '-m', 'add blocks'], **env)
+        c1 = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True, cwd=repo
+        ).stdout.strip()[:12]
+
+        # Modify only line 4 so all 3 lines of the triple-quoted block appear
+        # as untouched context (' ') lines inside commit 2's diff hunk.
+        with open(py_path, 'w') as f:
+            f.write(f'DOC = """\n  {py_hex}\n"""\nextra = 1\n')
+        subprocess.run(['git', 'add', '-A'], **env)
+        subprocess.run(['git', 'commit', '-m', 'edit after block'], **env)
+
+        # Delete both files so the secrets only exist in committed history.
+        subprocess.run(['git', 'rm', 'secrets.py', 'secrets.js'], **env)
+        subprocess.run(['git', 'commit', '-m', 'remove files'], **env)
+
+        findings = scan_git_history(repo, config=Config(no_color=True))
+        py_hits = [f for f in findings if f['full_value'] == py_hex]
+        js_hits = [f for f in findings if f['full_value'] == js_hex]
+        assert len(py_hits) == 1, py_hits
+        assert py_hits[0]['line'] == 2
+        assert py_hits[0]['commit'] == c1
+        assert len(js_hits) == 1, js_hits
+        assert js_hits[0]['line'] == 3
+        assert js_hits[0]['commit'] == c1
+
+    def test_scan_history_opening_line_matches_staged_scan(self, tmp_dir):
+        import random
+
+        repo = self._init_repo(tmp_dir)
+        env = dict(check=True, capture_output=True, cwd=repo)
+        subprocess.run(['git', 'config', 'user.email', 't@t'], **env)
+        subprocess.run(['git', 'config', 'user.name', 't'], **env)
+
+        alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+        rng = random.Random(67)
+        py_ghp = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+        py_hex = ''.join(rng.choice('0123456789abcdef') for _ in range(40))
+        js_ghp = 'gh' + 'p_' + ''.join(rng.choice(alnum) for _ in range(36))
+        js_hex = ''.join(rng.choice('0123456789abcdef') for _ in range(40))
+
+        with open(os.path.join(repo, 'app.py'), 'w') as f:
+            f.write(f'DOC = """{py_ghp}\n  {py_hex}\n"""\n')
+        with open(os.path.join(repo, 'app.js'), 'w') as f:
+            f.write(f'const doc = `{js_ghp}\n  {js_hex}\n`;\n')
+        subprocess.run(['git', 'add', '-A'], **env)
+
+        cfg = Config(no_color=True)
+        staged_findings, errored = scan_staged_files(repo, config=cfg)
+        assert errored == []
+
+        subprocess.run(['git', 'commit', '-m', 'add opening line blocks'], **env)
+        c1 = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True, cwd=repo
+        ).stdout.strip()[:12]
+        history_findings = scan_git_history(repo, config=cfg)
+
+        repo_real = os.path.realpath(repo)
+        commit_suffix = f' (commit {c1})'
+
+        def _normalize(items, *, expect_commit=False):
+            rows = []
+            for item in items:
+                raw_path = item['file']
+                if expect_commit:
+                    assert item['commit'] == c1
+                    assert raw_path.endswith(commit_suffix)
+                    raw_path = raw_path[: -len(commit_suffix)]
+                rel = (
+                    os.path.relpath(os.path.realpath(raw_path), repo_real)
+                    if os.path.isabs(raw_path)
+                    else raw_path
+                ).replace(os.sep, '/')
+                rows.append((rel, item['line'], item['type'], item['severity'], item['full_value']))
+            return sorted(rows)
+
+        norm_history = _normalize(history_findings, expect_commit=True)
+        norm_staged = _normalize(staged_findings)
+        assert len(norm_history) == 4
+        assert norm_history == norm_staged
+
 
 class TestSequentialScanErrors:
     """The sequential scanner records per-file failures and keeps going —

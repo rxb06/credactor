@@ -1757,3 +1757,115 @@ class TestTwilioPairsAndAuthToken:
         assert findings[0]['type'] == f'variable:{var_name}'
         assert findings[0]['severity'] == 'high'
         assert findings[0]['full_value'] == auth_token
+
+
+class TestMultilineOpeningLineAndInnerSecret:
+    """When a multiline block's opening line already has a finding, inner
+    block-only secrets must still be scanned without emitting duplicates on
+    the opening line."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    _HEX = '0123456789abcdef'
+
+    @classmethod
+    def _ghp(cls, seed: int = 19) -> str:
+        import random
+
+        rng = random.Random(seed)
+        return 'gh' + 'p_' + ''.join(rng.choice(cls._ALNUM) for _ in range(36))
+
+    @classmethod
+    def _hex40(cls, seed: int = 23) -> str:
+        import random
+
+        rng = random.Random(seed)
+        return ''.join(rng.choice(cls._HEX) for _ in range(40))
+
+    @pytest.mark.parametrize('delim', ['"""', "'''"])
+    @pytest.mark.parametrize('prefix', ['', 'f'])
+    def test_python_opening_vendor_token_and_inner_hex(self, tmp_path, delim, prefix):
+        from credactor.redactor import fix_all
+
+        ghp = self._ghp()
+        hex40 = self._hex40()
+        path = tmp_path / 'a.py'
+        path.write_text(
+            f'DOC = {prefix}{delim}{ghp}\n  {hex40}\n{delim}\n',
+            encoding='utf-8',
+        )
+        cfg = Config(no_color=True, no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+
+        assert [(f['line'], f['full_value']) for f in findings] == [(1, ghp), (2, hex40)]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        text = path.read_text(encoding='utf-8')
+        assert ghp not in text and hex40 not in text
+        assert scan_file(str(path), config=cfg) == []
+
+    @pytest.mark.parametrize('delim', ['"""', "'''"])
+    def test_python_opening_conn_string_and_inner_hex(self, tmp_path, delim):
+        from credactor.redactor import fix_all
+
+        conn = 'postgres://u:pw' + '@h/db'
+        hex40 = self._hex40(31)
+        path = tmp_path / 'b.py'
+        path.write_text(
+            f'DOC = {delim}{conn}\n  {hex40}\n{delim}\n',
+            encoding='utf-8',
+        )
+        cfg = Config(no_color=True, no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+
+        assert sorted((f['line'], f['full_value']) for f in findings) == [
+            (1, conn),
+            (2, hex40),
+        ]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        text = path.read_text(encoding='utf-8')
+        assert conn not in text and hex40 not in text
+        assert scan_file(str(path), config=cfg) == []
+
+    @pytest.mark.parametrize('delim', ['"""', "'''"])
+    def test_python_opening_conn_string_with_token_and_inner_hex(self, tmp_path, delim):
+        from credactor.redactor import fix_all
+
+        ghp = self._ghp(37)
+        conn = 'https://u:pw' + f'@h/?k={ghp}'
+        hex40 = self._hex40(41)
+        path = tmp_path / 'c.py'
+        path.write_text(
+            f'DOC = {delim}{conn}\n  {hex40}\n{delim}\n',
+            encoding='utf-8',
+        )
+        cfg = Config(no_color=True, no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+
+        line1_vals = [f['full_value'] for f in findings if f['line'] == 1]
+        line2_vals = [f['full_value'] for f in findings if f['line'] == 2]
+        assert ghp in line1_vals
+        assert conn not in line1_vals
+        assert len(line1_vals) == len(set(line1_vals))
+        assert line2_vals == [hex40]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        text = path.read_text(encoding='utf-8')
+        assert ghp not in text and 'u:pw' not in text and hex40 not in text
+        assert scan_file(str(path), config=cfg) == []
+
+    def test_js_template_opening_token_and_inner_hex(self, tmp_path):
+        from credactor.redactor import fix_all
+
+        ghp = self._ghp(43)
+        hex40 = self._hex40(47)
+        path = tmp_path / 'a.js'
+        path.write_text(
+            f'const doc = `{ghp}\n  {hex40}\n`;\n',
+            encoding='utf-8',
+        )
+        cfg = Config(no_color=True, no_backup=True)
+        findings = scan_file(str(path), config=cfg)
+
+        assert [(f['line'], f['full_value']) for f in findings] == [(1, ghp), (2, hex40)]
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        text = path.read_text(encoding='utf-8')
+        assert ghp not in text and hex40 not in text
+        assert scan_file(str(path), config=cfg) == []

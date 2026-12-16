@@ -19,6 +19,7 @@ from .patterns import SKIP_DIRS, SKIP_FILES
 from .scanner import (
     _MAX_FILE_SIZE,
     _MAX_LINE_LENGTH,
+    _scan_multiline_strings,
     scan_file,
     scan_line,
     scan_lines,
@@ -442,6 +443,60 @@ def scan_staged_files(
 # ---------------------------------------------------------------------------
 # #11 — Git history scanning
 # ---------------------------------------------------------------------------
+def _group_hunk_runs(hunk_lines: dict[int, str]) -> list[tuple[int, list[str]]]:
+    """Group sorted line numbers in *hunk_lines* into contiguous runs."""
+    runs: list[tuple[int, list[str]]] = []
+    start_ln = 0
+    prev_ln = -1
+    run_lines: list[str] = []
+    for ln in sorted(hunk_lines):
+        if ln != prev_ln + 1:
+            if run_lines:
+                runs.append((start_ln, run_lines))
+            start_ln = ln
+            run_lines = []
+        run_lines.append(hunk_lines[ln])
+        prev_ln = ln
+    if run_lines:
+        runs.append((start_ln, run_lines))
+    return runs
+
+
+def _flush_history_blocks(
+    current_commit: str,
+    current_file: str,
+    hunk_lines: dict[int, str],
+    added_linenos: set[int],
+    file_findings: list[Finding],
+    config: Config,
+    allowlist: AllowList | None,
+) -> list[Finding]:
+    """Scan contiguous hunk runs with multiline delimiters for block-only secrets."""
+    if not current_file or not hunk_lines or not added_linenos:
+        return []
+    target = f'{current_file} (commit {current_commit})'
+    block_findings: list[Finding] = []
+    for start_ln, run_lines in _group_hunk_runs(hunk_lines):
+        if not any('"""' in ln or "'''" in ln or '`' in ln for ln in run_lines):
+            continue
+        end_ln = start_ln + len(run_lines) - 1
+        run_findings = [f for f in file_findings if start_ln <= f['line'] <= end_ln]
+        before = len(run_findings)
+        _scan_multiline_strings(
+            target,
+            run_lines,
+            run_findings,
+            config,
+            allowlist,
+            line_offset=start_ln - 1,
+        )
+        for f in run_findings[before:]:
+            if f['line'] in added_linenos:
+                f['commit'] = current_commit
+                block_findings.append(f)
+    return block_findings
+
+
 def scan_git_history(
     root: str,
     *,
@@ -517,12 +572,41 @@ def scan_git_history(
     current_file = ''
     diff_lineno = 0
     long_added = 0
+    in_hunk = False
+    hunk_lines: dict[int, str] = {}
+    added_linenos: set[int] = set()
+    file_findings: list[Finding] = []
+
+    def _flush() -> None:
+        nonlocal in_hunk
+        findings.extend(
+            _flush_history_blocks(
+                current_commit,
+                current_file,
+                hunk_lines,
+                added_linenos,
+                file_findings,
+                config,
+                allowlist,
+            )
+        )
+        in_hunk = False
+        hunk_lines.clear()
+        added_linenos.clear()
+        file_findings.clear()
 
     for line in result.stdout.splitlines():
         if line.startswith('commit '):
+            _flush()
             current_commit = line.split(' ', 1)[1][:12]
+            current_file = ''
+            continue
+        if line.startswith('diff --git '):
+            _flush()
+            current_file = ''
             continue
         if line.startswith('+++ b/'):
+            _flush()
             current_file = line[6:]
             # Reject '..' path components from git output (traversal guard).
             if not _is_safe_relpath(current_file):
@@ -530,6 +614,7 @@ def scan_git_history(
             diff_lineno = 0
             continue
         if line.startswith('@@'):
+            in_hunk = True
             # Parse hunk header: @@ -old,count +new,count @@
             hunk_match = re.search(r'\+(\d+)', line)
             diff_lineno = int(hunk_match.group(1)) - 1 if hunk_match else 0
@@ -537,6 +622,9 @@ def scan_git_history(
         if line.startswith('+') and not line.startswith('+++'):
             diff_lineno += 1
             added_line = line[1:]  # strip the leading '+'
+            if in_hunk:
+                hunk_lines[diff_lineno] = added_line + '\n'
+                added_linenos.add(diff_lineno)
             if len(added_line) > _MAX_LINE_LENGTH:
                 long_added += 1
             line_findings = scan_line(
@@ -548,9 +636,14 @@ def scan_git_history(
             )
             for f in line_findings:
                 f['commit'] = current_commit
+            file_findings.extend(line_findings)
             findings.extend(line_findings)
         elif not line.startswith('-'):
             diff_lineno += 1
+            if in_hunk and not line.startswith('\\'):
+                hunk_lines[diff_lineno] = (line[1:] if line.startswith(' ') else line) + '\n'
+
+    _flush()
 
     if long_added:
         # Same silent-FN class as scan_lines' per-file notice: scan_line
