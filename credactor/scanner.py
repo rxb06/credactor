@@ -1330,10 +1330,17 @@ def _scan_multiline_strings(
             if end_idx < 0:
                 break  # no more closing delimiters — done with this delimiter type
             block = full_text[idx + len(open_delim) : end_idx]
-            if len(block) > _MAX_BLOCK_SIZE:
-                block = block[:_MAX_BLOCK_SIZE]
             # Determine line number of the opening delimiter
             block_lineno = full_text[:idx].count('\n') + 1 + line_offset
+            if len(block) > _MAX_BLOCK_SIZE:
+                logger.warning(
+                    '%s:%d: multiline string longer than %d chars; '
+                    'content past that limit was not scanned',
+                    filepath,
+                    block_lineno,
+                    _MAX_BLOCK_SIZE,
+                )
+                block = block[:_MAX_BLOCK_SIZE]
 
             # Run value patterns on the block. Each distinct value is handled
             # once per block, whichever rule matches it first.

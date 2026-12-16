@@ -25,6 +25,11 @@
   ],
   [
    "WARNING",
+   "<root>/block_straddle.py:1: multiline string longer than 8192 chars; content past that limit was not scanned",
+   1
+  ],
+  [
+   "WARNING",
    "<root>/over_cap.py: 1 line(s) longer than 4096 chars \u2014 content past that limit was not scanned by per-line matching",
    1
   ],

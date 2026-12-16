@@ -7,11 +7,13 @@ documentation.  They MUST NOT be redacted — add this directory to
 
 import logging
 import os
+import random
 
 import pytest
 
 from credactor.config import Config
 from credactor.scanner import (
+    _MAX_BLOCK_SIZE,
     _MAX_LINE_LENGTH,
     scan_file,
     scan_line,
@@ -209,6 +211,46 @@ class TestLongLineTruncationWarning:
         ]
         assert len(warns) == 1
         assert '2 line(s)' in warns[0].getMessage()
+
+
+class TestMultilineBlockTruncationWarning:
+    """Multiline blocks longer than _MAX_BLOCK_SIZE are truncated before
+    value-pattern matching. A warning names the file and opening line
+    without echoing any block content."""
+
+    def test_oversized_triple_quoted_block_warns_without_leaking_content(self, credactor_caplog):
+        rng = random.Random(2026)
+        hex_val = ''.join(rng.choice('0123456789abcdef') for _ in range(40))
+        filler = 'filler_line_marker_padding_00\n'
+        lines = [
+            'first = 1\n',
+            'second = 2\n',
+            'blob = """\n',
+            *(filler for _ in range(300)),
+            f'{hex_val}\n',
+            '"""\n',
+        ]
+        scan_lines('big_block.py', lines, config=Config(no_color=True))
+        warns = [
+            r
+            for r in credactor_caplog.records
+            if r.levelname == 'WARNING' and 'big_block.py' in r.getMessage()
+        ]
+        assert len(warns) == 1
+        msg = warns[0].getMessage()
+        assert 'big_block.py:3:' in msg
+        assert str(_MAX_BLOCK_SIZE) in msg
+        assert 'content past that limit was not scanned' in msg
+        assert 'filler_line_marker' not in msg
+        assert hex_val not in msg
+
+    def test_block_at_or_below_cap_emits_no_warning(self, credactor_caplog):
+        line = 'a' * 63 + '\n'
+        body_lines = [line] * (_MAX_BLOCK_SIZE // len(line))
+        assert sum(len(ln) for ln in body_lines) == _MAX_BLOCK_SIZE
+        lines = ['blob = """', *body_lines, '"""\n']
+        scan_lines('exact_block.py', lines, config=Config(no_color=True))
+        assert not [r for r in credactor_caplog.records if r.levelname == 'WARNING']
 
 
 # ---------------------------------------------------------------------------

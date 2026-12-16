@@ -5,6 +5,7 @@ import errno
 import hashlib
 import json
 import os
+import random
 import select
 import shlex
 import shutil
@@ -26,6 +27,7 @@ from credactor.cli import (
 )
 from credactor.config import Config
 from credactor.masking import MASK_TIERS, partial_mask
+from credactor.scanner import _MAX_BLOCK_SIZE
 
 
 class TestConfigFromArgs:
@@ -3291,3 +3293,32 @@ class TestMaskPromptNeedsATerminal:
         assert exc.value.code == 1
         assert app.read_text(encoding='utf-8') == f'token = "{tok}"\n'
         assert 'stdout and stderr are both redirected' in capsys.readouterr().err
+
+
+class TestMultilineBlockCapCliOutput:
+    @pytest.mark.parametrize('fmt', ['json', 'sarif'])
+    def test_oversized_block_warns_on_stderr_with_valid_stdout(self, tmp_path, capsys, fmt):
+        rng = random.Random(2026)
+        hex_val = ''.join(rng.choice('0123456789abcdef') for _ in range(40))
+        filler = 'filler_line_marker_padding_00\n'
+        target = tmp_path / 'huge_block.py'
+        target.write_text(
+            'blob = """\n' + filler * 300 + f'{hex_val}\n' + '"""\n',
+            encoding='utf-8',
+        )
+        with pytest.raises(SystemExit) as exc:
+            main(['-f', fmt, '--ci', str(target)])
+        assert exc.value.code in (0, 1)
+        captured = capsys.readouterr()
+        parsed = json.loads(captured.out)
+        assert isinstance(parsed, dict)
+        if fmt == 'sarif':
+            assert 'runs' in parsed
+        else:
+            assert 'findings' in parsed
+        assert 'content past that limit was not scanned' not in captured.out
+        assert f'{target}:1:' in captured.err
+        assert str(_MAX_BLOCK_SIZE) in captured.err
+        assert 'content past that limit was not scanned' in captured.err
+        assert 'filler_line_marker' not in captured.err
+        assert hex_val not in captured.err
