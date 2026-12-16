@@ -1661,3 +1661,99 @@ class TestMultilineFindingIsAtTheValueLine:
         path = tmp_path / 'a.py'
         path.write_text(f'DOC = """\nkey {hexval}\nsha256 = "{hexval}"\n"""\n', encoding='utf-8')
         assert sorted(f['line'] for f in scan_file(str(path), config=Config())) == [2, 3]
+
+
+class TestTwilioPairsAndAuthToken:
+    @staticmethod
+    def _build_values():
+        import random
+
+        rng = random.Random(20261216)
+        hex_chars = '0123456789abcdef'
+        alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+        ac_sid = 'A' + 'C' + ''.join(rng.choice(hex_chars) for _ in range(32))
+        sk_sid = 'S' + 'K' + ''.join(rng.choice(hex_chars) for _ in range(32))
+        hex_secret = ''.join(rng.choice(hex_chars) for _ in range(32))
+        alnum_31 = ''.join(rng.choice(alnum) for _ in range(31))
+        alnum_32 = ''.join(rng.choice(alnum) for _ in range(32))
+        alnum_33 = ''.join(rng.choice(alnum) for _ in range(33))
+        dashed = (
+            ''.join(rng.choice(alnum) for _ in range(16))
+            + '-'
+            + ''.join(rng.choice(alnum) for _ in range(15))
+        )
+        pairs = [
+            f'{ac_sid}:{hex_secret}',
+            f'{sk_sid}:{alnum_31}',
+            f'{sk_sid}:{alnum_32}',
+            f'{sk_sid}:{alnum_33}',
+            f'{sk_sid}:{dashed}',
+        ]
+        return pairs, hex_secret
+
+    @pytest.mark.parametrize(
+        'case_idx',
+        [0, 1, 2, 3, 4],
+        ids=['ac_hex32', 'sk_alnum31', 'sk_alnum32', 'sk_alnum33', 'sk_dashed'],
+    )
+    def test_twilio_pairs_reported_as_single_critical_finding(self, tmp_path, case_idx):
+        pairs, _ = self._build_values()
+        pair = pairs[case_idx]
+        path = tmp_path / 'a.py'
+        path.write_text(f'creds = "{pair}"\n', encoding='utf-8')
+        findings = scan_file(str(path), config=Config(no_color=True))
+        assert len(findings) == 1
+        assert findings[0]['type'] == 'pattern:Twilio API key'
+        assert findings[0]['severity'] == 'critical'
+        assert findings[0]['full_value'] == pair
+
+    @pytest.mark.parametrize(
+        ('filename', 'var_name', 'template'),
+        [
+            ('.env', 'TWILIO_AUTH_TOKEN', 'TWILIO_AUTH_TOKEN={tok}\n'),
+            ('config.yaml', 'twilio_auth_token', 'twilio_auth_token: {tok}\n'),
+            ('settings.py', 'TWILIO_AUTH_TOKEN', 'TWILIO_AUTH_TOKEN = "{tok}"\n'),
+        ],
+        ids=['dotenv', 'yaml', 'python'],
+    )
+    def test_twilio_auth_token_reported_across_formats(
+        self, tmp_path, filename, var_name, template
+    ):
+        _, auth_token = self._build_values()
+        path = tmp_path / filename
+        path.write_text(template.format(tok=auth_token), encoding='utf-8')
+        findings = scan_file(str(path), config=Config(no_color=True))
+        assert len(findings) == 1
+        assert findings[0]['type'] == f'variable:{var_name}'
+        assert findings[0]['severity'] == 'high'
+        assert findings[0]['full_value'] == auth_token
+
+    @pytest.mark.parametrize(
+        'var_name',
+        [
+            'SLACK_BOT_TOKEN',
+            'GITHUB_OAUTH_TOKEN',
+            'GOOGLE_REFRESH_TOKEN',
+            'STRIPE_ACCESS_TOKEN',
+            'API_BEARER_TOKEN',
+        ],
+    )
+    @pytest.mark.parametrize(
+        ('filename', 'template'),
+        [
+            ('.env', '{name}={tok}\n'),
+            ('config.yaml', '{name}: {tok}\n'),
+        ],
+        ids=['dotenv', 'yaml'],
+    )
+    def test_prefixed_token_names_reported_in_dotenv_and_yaml(
+        self, tmp_path, var_name, filename, template
+    ):
+        _, auth_token = self._build_values()
+        path = tmp_path / filename
+        path.write_text(template.format(name=var_name, tok=auth_token), encoding='utf-8')
+        findings = scan_file(str(path), config=Config(no_color=True))
+        assert len(findings) == 1
+        assert findings[0]['type'] == f'variable:{var_name}'
+        assert findings[0]['severity'] == 'high'
+        assert findings[0]['full_value'] == auth_token

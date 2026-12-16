@@ -180,7 +180,7 @@ CRED_VAR_PATTERNS = re.compile(
     # prefix (which demands a _/- separator — okapi_key stays unmatched).
     # The old standalone `apikey` alternative is subsumed.
     r'(?:\w+[_\-])?api[_\-]?key|api[_\-]?token|'
-    r'auth[_\-]?token|access[_\-]?token|bearer[_\-]?token|'
+    r'(?:\w+[_\-])?(?:o?auth|access|bearer|refresh|bot)[_\-]?token|'
     r'client[_\-]?secret|secret[_\-]?key|app[_\-]?secret|'
     r'(?:\w+[_\-])?secret(?:[_\-]\w+)?|'
     r'private[_\-]?key|signing[_\-]?key|'
@@ -194,7 +194,7 @@ CRED_VAR_PATTERNS = re.compile(
     r'mongo[_\-]?(?:uri|url|password)|redis[_\-]?(?:url|password)|'
     r'database[_\-]?url|db[_\-]?(?:url|uri)|db[_\-]?conn(?:ection)?(?:[_\-]?string)?|'
     r'smtp[_\-]?password|mail[_\-]?password|'
-    r'webhook[_\-]?secret|bot[_\-]?token|'
+    r'webhook[_\-]?secret|'
     r'consumer[_\-]?key|consumer[_\-]?secret|'
     # bare `token` last: a literal alternative only — \b cannot match after
     # '_' or inside camelCase, so snake/camel compounds (csrf_token,
@@ -204,7 +204,7 @@ CRED_VAR_PATTERNS = re.compile(
     # session-token / id-token are genuine secrets (fail-closed), at the
     # accepted cost that kebab cursors (next-page-token:) with high-entropy
     # values flag too — suppressible via the usual mechanisms; see tests.
-    r'refresh[_\-]?token|oauth[_\-]?token|token'
+    r'token'
     r')\b',
     re.IGNORECASE,
 )
@@ -306,9 +306,13 @@ _DISCORD_WEBHOOK_RE = re.compile(
 # The token also appears in Bot API URLs, glued to the path: .../bot<id>:AA...
 _TELEGRAM_RE = re.compile(rf'(?:(?<=bot)|\b)\d{{8,10}}:AA[A-Za-z0-9_-]{{33}}{_END}')
 _SENDGRID_RE = re.compile(rf'\bSG\.[A-Za-z0-9_-]{{22}}\.[A-Za-z0-9_-]{{43}}{_END}')
-# SK... is the key SID. Take the secret too when it follows as SID:secret, so
-# the secret is not left in clear next to a redacted SID.
-_TWILIO_RE = re.compile(r'\bSK[0-9a-f]{32}(?::[A-Za-z0-9]{32})?\b')
+# SK... is the key SID and AC... is the account SID. Take the secret too when
+# it follows as SID:secret, so the secret is not left in clear next to a
+# redacted SID.
+_TWILIO_RE = re.compile(
+    rf'\bSK[0-9a-f]{{32}}(?::[A-Za-z0-9_-]+)?{_END}'
+    rf'|\bAC[0-9a-f]{{32}}:[0-9a-fA-F]{{32,}}{_END}'
+)
 _STRIPE_WEBHOOK_RE = re.compile(r'\bwhsec_[A-Za-z0-9]{32,64}\b')
 _SQUARE_RE = re.compile(rf'\b(?:sq0atp|sq0csp)-[A-Za-z0-9_-]{{22,43}}{_END}')
 # EAAA is a weak prefix: base64 of zero-padded binary data (fonts) often
@@ -541,7 +545,7 @@ VALUE_PATTERNS: list[ValuePattern] = [
         'Twilio API key',
         0.0,
         'critical',
-        keywords=('SK',),
+        keywords=('SK', 'AC'),
         env_name='TWILIO_API_KEY',
     ),
     ValuePattern(

@@ -4016,3 +4016,105 @@ class TestVendorEndGuardRedaction:
             assert _MASK_OR_SENTINEL_RE.fullmatch(written) is not None, (
                 f'{case_id}: unexpected mask output {written!r}'
             )
+
+
+class TestTwilioPairsAndAuthTokenRedaction:
+    _HEX = '0123456789abcdef'
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    @classmethod
+    def _build_values(cls):
+        import random
+
+        rng = random.Random(20261216)
+        ac_sid = 'A' + 'C' + _rand(rng, cls._HEX, 32)
+        sk_sid = 'S' + 'K' + _rand(rng, cls._HEX, 32)
+        hex_secret = _rand(rng, cls._HEX, 32)
+        alnum_31 = _rand(rng, cls._ALNUM, 31)
+        alnum_32 = _rand(rng, cls._ALNUM, 32)
+        alnum_33 = _rand(rng, cls._ALNUM, 33)
+        dashed = _rand(rng, cls._ALNUM, 16) + '-' + _rand(rng, cls._ALNUM, 15)
+        pairs = [
+            f'{ac_sid}:{hex_secret}',
+            f'{sk_sid}:{alnum_31}',
+            f'{sk_sid}:{alnum_32}',
+            f'{sk_sid}:{alnum_33}',
+            f'{sk_sid}:{dashed}',
+        ]
+        return pairs, hex_secret
+
+    @staticmethod
+    def _config_for_mode(mode: str) -> Config:
+        if mode == 'custom':
+            return Config(
+                replace_mode='custom', custom_replacement='CUSTOM_REDACTED', no_backup=True
+            )
+        return Config(replace_mode=mode, no_backup=True)
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    @pytest.mark.parametrize(
+        'case_idx',
+        [0, 1, 2, 3, 4],
+        ids=['ac_hex32', 'sk_alnum31', 'sk_alnum32', 'sk_alnum33', 'sk_dashed'],
+    )
+    def test_twilio_pairs_redacted_cleanly_across_modes(self, make_file, case_idx, mode):
+        pairs, _ = self._build_values()
+        pair = pairs[case_idx]
+        sid, secret = pair.split(':', 1)
+        path = make_file('a.py', f'creds = "{pair}"\n')
+        cfg = self._config_for_mode(mode)
+        findings = scan_file(path, config=cfg)
+        assert [f['full_value'] for f in findings] == [pair]
+        assert batch_replace_in_file(path, findings, cfg) == (1, 0)
+        text = Path(path).read_text(encoding='utf-8')
+        assert sid not in text
+        assert secret not in text
+        assert secret[:8] not in text and secret[-8:] not in text
+        expected_by_mode = {
+            'sentinel': 'creds = "REDACTED_BY_CREDACTOR"\n',
+            'mask': 'creds = "REDACTED_BY_CREDACTOR"\n',
+            'custom': 'creds = "CUSTOM_REDACTED"\n',
+            'env': 'creds = os.environ["TWILIO_API_KEY"]\n',
+        }
+        assert text == expected_by_mode[mode]
+        assert scan_file(path, config=cfg) == []
+
+    @pytest.mark.parametrize(
+        ('filename', 'var_name', 'template', 'expected_env_line'),
+        [
+            (
+                '.env',
+                'TWILIO_AUTH_TOKEN',
+                'TWILIO_AUTH_TOKEN={tok}\n',
+                'TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN}\n',
+            ),
+            (
+                'config.yaml',
+                'twilio_auth_token',
+                'twilio_auth_token: {tok}\n',
+                'twilio_auth_token: ${TWILIO_AUTH_TOKEN}\n',
+            ),
+            (
+                'settings.py',
+                'TWILIO_AUTH_TOKEN',
+                'TWILIO_AUTH_TOKEN = "{tok}"\n',
+                'TWILIO_AUTH_TOKEN = os.environ["TWILIO_AUTH_TOKEN"]\n',
+            ),
+        ],
+        ids=['dotenv', 'yaml', 'python'],
+    )
+    def test_twilio_auth_token_reported_and_redacted_across_formats(
+        self, make_file, filename, var_name, template, expected_env_line
+    ):
+        _, auth_token = self._build_values()
+        path = make_file(filename, template.format(tok=auth_token))
+        cfg = Config(replace_mode='env', no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        assert findings[0]['type'] == f'variable:{var_name}'
+        assert findings[0]['full_value'] == auth_token
+        assert batch_replace_in_file(path, findings, cfg) == (1, 0)
+        text = Path(path).read_text(encoding='utf-8')
+        assert auth_token not in text
+        assert text == expected_env_line
+        assert scan_file(path, config=cfg) == []

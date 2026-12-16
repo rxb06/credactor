@@ -20,6 +20,7 @@ from credactor.patterns import (
     _PYPI_RE,
     _SLACK_RE,
     _STRIPE_LIVE_RE,
+    _TWILIO_RE,
     ASSIGNMENT_RE,
     CRED_VAR_PATTERNS,
     DYNAMIC_LOOKUP_RE,
@@ -254,6 +255,14 @@ class TestCredVarPatterns:
             'aws_api_key',
             'stripe_api_key',
             'sendgrid_apikey',
+            'TWILIO_AUTH_TOKEN',
+            'twilio_auth_token',
+            'my-auth-token',
+            'SLACK_BOT_TOKEN',
+            'GITHUB_OAUTH_TOKEN',
+            'GOOGLE_REFRESH_TOKEN',
+            'STRIPE_ACCESS_TOKEN',
+            'API_BEARER_TOKEN',
         ],
     )
     def test_matches(self, name):
@@ -285,6 +294,12 @@ class TestCredVarPatterns:
             'max_tokens',
             'token_count',
             'tokenizer',
+            'unauthtoken',
+            'myoauth_token',
+            'robot_token',
+            'reaccess_token',
+            'unrefresh_token',
+            'prebearer_token',
         ],
     )
     def test_no_match(self, name):
@@ -1347,3 +1362,55 @@ class TestVendorEndGuards:
             m = vp.pattern.search(text)
             assert m is not None, f'{case_id}: did not match in {text!r}'
             assert m.group(0) == token, f'{case_id}: absorbed trailing period in {text!r}'
+
+
+class TestTwilioPairAndBoundary:
+    @staticmethod
+    def _build_pairs():
+        rng = random.Random(20261216)
+        ac_sid = 'A' + 'C' + _pick(rng, _HEX_LOWER, 32)
+        sk_sid = 'S' + 'K' + _pick(rng, _HEX_LOWER, 32)
+        hex_secret = _pick(rng, _HEX_LOWER, 32)
+        alnum_31 = _pick(rng, _ALNUM, 31)
+        alnum_32 = _pick(rng, _ALNUM, 32)
+        alnum_33 = _pick(rng, _ALNUM, 33)
+        dashed = _pick(rng, _ALNUM, 16) + '-' + _pick(rng, _ALNUM, 15)
+        return (
+            ac_sid,
+            sk_sid,
+            [
+                ('ac_hex32', f'{ac_sid}:{hex_secret}'),
+                ('sk_alnum31', f'{sk_sid}:{alnum_31}'),
+                ('sk_alnum32', f'{sk_sid}:{alnum_32}'),
+                ('sk_alnum33', f'{sk_sid}:{alnum_33}'),
+                ('sk_dashed', f'{sk_sid}:{dashed}'),
+            ],
+        )
+
+    @pytest.mark.parametrize(
+        'case_idx',
+        [0, 1, 2, 3, 4],
+        ids=['ac_hex32', 'sk_alnum31', 'sk_alnum32', 'sk_alnum33', 'sk_dashed'],
+    )
+    def test_twilio_pairs_match_full_pair(self, case_idx):
+        _, _, pairs = self._build_pairs()
+        case_id, pair = pairs[case_idx]
+        match = _TWILIO_RE.search(pair)
+        assert match is not None, f'{case_id}: did not match _TWILIO_RE'
+        assert match.group(0) == pair, (
+            f'{case_id}: matched {match.group(0)!r} instead of whole pair'
+        )
+        assert _KEYWORD_GATE.search(pair) is not None, f'{case_id}: missed _KEYWORD_GATE'
+        vp = next(r for r in VALUE_PATTERNS if r.label == 'Twilio API key')
+        assert any(kw in pair for kw in vp.keywords), f'{case_id}: missing keyword in {vp.keywords}'
+
+    def test_bare_ac_sid_does_not_match(self):
+        ac_sid, _, _ = self._build_pairs()
+        assert _TWILIO_RE.search(ac_sid) is None
+
+    def test_sk_sid_followed_by_colon_space_matches_only_sid(self):
+        _, sk_sid, _ = self._build_pairs()
+        line = f'{sk_sid}: val'
+        match = _TWILIO_RE.search(line)
+        assert match is not None
+        assert match.group(0) == sk_sid
