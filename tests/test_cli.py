@@ -358,6 +358,30 @@ class TestTtyGates:
         assert not os.path.exists(path + '.bak')
         assert any('requires a TTY' in r.getMessage() for r in credactor_caplog.records)
 
+    def test_interactive_mask_non_tty_reports_terminal_requirement(
+        self, make_file, monkeypatch, credactor_caplog
+    ):
+        token = 'gh' + 'p_' + 'x9Kq2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2Ue4Io'
+        path = make_file('secret.py', f'token = "{token}"\n')
+        monkeypatch.setattr(
+            'builtins.input', lambda *_a: (_ for _ in ()).throw(AssertionError('must not prompt'))
+        )
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: False)
+        with pytest.raises(SystemExit) as exc_info:
+            main(['--replace-with', 'mask', os.path.dirname(path)])
+        assert exc_info.value.code == 1
+        with open(path, encoding='utf-8') as f:
+            assert token in f.read()
+        assert not os.path.exists(path + '.bak')
+        tty_msgs = [
+            r.getMessage()
+            for r in credactor_caplog.records
+            if r.getMessage().startswith('Interactive mode requires a TTY on stdin')
+        ]
+        assert len(tty_msgs) == 1
+        assert '--replace-with mask needs a terminal' in tty_msgs[0]
+        assert 'or --fix-all --yes to redact unattended' not in tty_msgs[0]
+
     def test_fix_all_without_yes_non_tty_aborts(self, make_file, monkeypatch, capsys):
         path = make_file('secret.py', f'aws_key = "{self._KEY}"\n')
         monkeypatch.setattr('builtins.input', lambda *a: 'y')
@@ -2511,6 +2535,77 @@ class TestMaskCliFlagsAndWarnings:
             '--replacement has no effect with --replace-with mask' in r.message
             for r in credactor_caplog.records
         )
+
+    @pytest.mark.parametrize('bad_value', ['', 'bad;rm'], ids=['empty', 'shell_meta'])
+    def test_invalid_replacement_with_mask_mode_exits_2(self, tmp_dir, credactor_caplog, bad_value):
+        src, _ = self._repo(tmp_dir)
+        before = Path(src).read_bytes()
+        with pytest.raises(SystemExit) as exc:
+            main(['--replace-with', 'mask', '--replacement', bad_value, tmp_dir])
+        assert exc.value.code == 2
+        assert any(
+            'Replacement string is empty or contains characters outside the allowed set.'
+            in r.getMessage()
+            for r in credactor_caplog.records
+        )
+        assert Path(src).read_bytes() == before
+
+    def test_toml_invalid_replacement_with_mask_mode_exits_2(self, tmp_dir, credactor_caplog):
+        src, _ = self._repo(tmp_dir)
+        before = Path(src).read_bytes()
+        with open(os.path.join(tmp_dir, '.credactor.toml'), 'w', encoding='utf-8') as f:
+            f.write('replacement = "bad;rm"\n')
+        with pytest.raises(SystemExit) as exc:
+            main(['--replace-with', 'mask', tmp_dir])
+        assert exc.value.code == 2
+        assert any(
+            'Replacement string is empty or contains characters outside the allowed set.'
+            in r.getMessage()
+            for r in credactor_caplog.records
+        )
+        assert Path(src).read_bytes() == before
+
+    @pytest.mark.parametrize('fmt', ['json', 'sarif'])
+    def test_non_text_format_mask_mode_warns_read_only(self, tmp_dir, monkeypatch, capsys, fmt):
+        src, _ = self._repo(tmp_dir)
+        before = Path(src).read_bytes()
+        monkeypatch.setattr(
+            'builtins.input',
+            lambda *_a: (_ for _ in ()).throw(AssertionError('read-only run must not prompt')),
+        )
+        with pytest.raises(SystemExit) as exc:
+            main(['-f', fmt, '--replace-with', 'mask', tmp_dir])
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert '[WARN] --replace-with mask has no effect in a read-only run.' in captured.err
+        data = json.loads(captured.out)
+        if fmt == 'json':
+            assert len(data['findings']) == 1
+        else:
+            assert data['version'] == '2.1.0'
+            assert len(data['runs'][0]['results']) == 1
+        assert Path(src).read_bytes() == before
+
+    def test_json_fix_all_mask_mode_omits_read_only_warning(
+        self, tmp_dir, monkeypatch, capsys, credactor_caplog
+    ):
+        self._repo(tmp_dir)
+        answers = iter(['y', 'y'])
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('credactor.cli._is_terminal', lambda _stream: True)
+        monkeypatch.setattr('builtins.input', lambda *_a: next(answers))
+        with pytest.raises(SystemExit) as exc:
+            main(['-f', 'json', '--fix-all', '--replace-with', 'mask', tmp_dir])
+        assert exc.value.code == 0
+        captured = capsys.readouterr()
+        assert 'Keep these fragments in the files? [y/N]:' in captured.err
+        assert list(answers) == []
+        assert '--replace-with mask has no effect in a read-only run.' not in captured.err
+        assert not any(
+            '--replace-with mask has no effect in a read-only run.' in r.getMessage()
+            for r in credactor_caplog.records
+        )
+        assert len(json.loads(captured.out)['findings']) == 1
 
     @pytest.mark.parametrize(
         'mode_flag',

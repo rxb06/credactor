@@ -503,7 +503,13 @@ def _validate_mask_flags(args: argparse.Namespace, config: Config) -> None:
             '--keep-start 0 with --keep-end 0 keeps nothing. '
             'Drop --replace-with mask to use the sentinel.'
         )
-    if config.ci_mode or config.dry_run or config.staged_only or config.scan_history:
+    if (
+        config.ci_mode
+        or config.dry_run
+        or config.staged_only
+        or config.scan_history
+        or (config.output_format != 'text' and not config.fix_all)
+    ):
         logger.warning('--replace-with mask has no effect in a read-only run.')
 
 
@@ -1067,10 +1073,16 @@ def _main_inner(argv: list[str] | None = None) -> None:
     # per-finding prompts and rewrites files. Exit 1, not 2 — the findings
     # above were reported and remain unresolved, same as the EOF path.
     if sys.stdin is None or not sys.stdin.isatty():
-        logger.error(
-            'Interactive mode requires a TTY on stdin. Use --dry-run/--ci to '
-            'report, or --fix-all --yes to redact unattended.',
-        )
+        if config.replace_mode == 'mask':
+            logger.error(
+                'Interactive mode requires a TTY on stdin. Use --dry-run/--ci to '
+                'report; --replace-with mask needs a terminal and cannot run unattended.',
+            )
+        else:
+            logger.error(
+                'Interactive mode requires a TTY on stdin. Use --dry-run/--ci to '
+                'report, or --fix-all --yes to redact unattended.',
+            )
         sys.exit(1)
     _confirm_mask(config)
     unresolved = interactive_review(findings, target, config, allowlist)

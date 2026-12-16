@@ -1517,7 +1517,7 @@ def _print_summary(
         if config.replace_mode == 'mask':
             print(
                 f'  Mask mode: {config.mask_masked} masked, {config.mask_fallback} replaced with '
-                f'{DEFAULT_REPLACEMENT} (short or not a plain token).',
+                f'{DEFAULT_REPLACEMENT} (not maskable; see --verbose).',
                 file=out,
             )
             print(

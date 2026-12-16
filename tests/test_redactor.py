@@ -3155,7 +3155,7 @@ class TestMaskModeRedactor:
         out = capsys.readouterr()
         assert (
             'Mask mode: 1 masked, 2 replaced with REDACTED_BY_CREDACTOR '
-            '(short or not a plain token).'
+            '(not maskable; see --verbose).'
         ) in out.out
         log_text = '\n'.join(r.getMessage() for r in credactor_caplog.records)
         assert 'mask not applied (not a plain token); sentinel used' in log_text
@@ -3201,6 +3201,25 @@ class TestMaskModeRedactor:
         assert len(actual_text) == len(expected_text)
         assert self._h(actual_text) == self._h(expected_text)
         assert (cfg.mask_masked, cfg.mask_fallback) == (0, 1)
+
+    def test_mask_summary_points_to_verbose_for_fallback_reasons(self, make_file, capsys):
+        val, _, _ = self._gh_token()
+        pw = 'S3cr3t' + 'P4ssW0rd'
+        conn = f'postgres://admin:{pw}@db.internal:5432/prod'
+        path = make_file('summary.py', f'a = "{val}"\ndsn = "{conn}"\n')
+        findings = [
+            _mk_finding(path, val, line=1),
+            _mk_finding(path, conn, 'pattern:connection string', line=2),
+        ]
+        cfg = Config(replace_mode='mask', no_backup=True)
+        unresolved = fix_all(findings, os.path.dirname(path), cfg)
+        assert unresolved == 0
+        out = capsys.readouterr()
+        assert (
+            'Mask mode: 1 masked, 1 replaced with REDACTED_BY_CREDACTOR '
+            '(not maskable; see --verbose).'
+        ) in out.out
+        assert '(short or not a plain token)' not in out.out
 
 
 _VENDOR_ENV_CASES: dict[str, tuple[str, str]] = {

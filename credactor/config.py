@@ -123,11 +123,11 @@ class Config:
         S6: enforced at the data layer (and called from the redactor sink) so a
         library caller that builds a Config directly — bypassing the CLI's
         _validate_replacement front door — cannot get an un-validated string
-        written into files. Only relevant when the mode actually consumes
-        custom_replacement (sentinel/custom); env mode derives names separately.
+        written into files. Enforced unless replace_mode is env, which derives
+        names separately.
         """
-        if self.replace_mode in ('sentinel', 'custom') and not _SAFE_REPLACEMENT_RE.fullmatch(
-            self.custom_replacement
+        if self.replace_mode in ('sentinel', 'custom', 'mask') and not (
+            _SAFE_REPLACEMENT_RE.fullmatch(self.custom_replacement)
         ):
             raise ValueError(
                 'custom_replacement must be non-empty and match [A-Za-z0-9_-]+ '
