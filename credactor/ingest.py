@@ -1632,20 +1632,31 @@ def deduplicate_findings(
             # TruffleHog Verified duplicate may carry 'critical'; merge to the
             # higher severity so the escalation is honoured (count unchanged).
             survivor = result[seen[key]]
-            if (
-                survivor.get('no_sweep')
-                and not f.get('no_sweep')
-                and not f['type'].startswith('external:')
-            ):
-                # The survivor is a part cut out of a URL, and this native
-                # finding reports the same value on its own. Keep this one: its
-                # type names the env var, and its value is swept from the whole
-                # file, while keeping it hidden in reports.
+            if survivor.get('no_sweep') and not f.get('no_sweep'):
+                # The survivor is a part cut out of a URL, and this finding
+                # (native or from an external report) names the same value on
+                # its own. Keep this one, so the value is swept from the whole
+                # file, and mark it hidden so reports still show none of it.
                 merged: Finding = {**f, 'hidden': True}
-                if SEVERITY_RANK.get(survivor.get('severity', 'medium'), 1) > SEVERITY_RANK.get(
-                    f.get('severity', 'medium'), 1
-                ):
-                    merged['severity'] = survivor['severity']
+                kept_sev = survivor.get('severity', 'medium')
+                new_sev = f.get('severity', 'medium')
+                if SEVERITY_RANK.get(kept_sev, 1) > SEVERITY_RANK.get(new_sev, 1):
+                    merged['severity'] = kept_sev
+                elif SEVERITY_RANK.get(new_sev, 1) > SEVERITY_RANK.get(kept_sev, 1):
+                    if known is None:
+                        known = name_secrets(
+                            (x['full_value'] for x in findings),
+                            hidden_values(findings),
+                        )
+                    logger.info(
+                        'Dedup raised severity %s -> %s at %s:%s (kept %s, merged %s).',
+                        kept_sev,
+                        new_sev,
+                        known.redact(survivor.get('file', '')),
+                        survivor.get('line'),
+                        known.redact(f.get('type', '')),
+                        known.redact(survivor.get('type', '')),
+                    )
                 result[seen[key]] = merged
                 continue
             dropped_sev = f.get('severity', 'medium')

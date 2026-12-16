@@ -4263,14 +4263,17 @@ def test_unresolvable_path_is_counted_invalid(tmp_path, error):
 
 
 class TestDedupKeepsFileWideSweep:
-    def test_external_duplicate_keeps_native_no_sweep(self):
+    def test_external_duplicate_replaces_native_part_with_hidden(self):
+        # The external finding names the value on its own, so it is swept from
+        # the whole file; it stays hidden in reports like the part it replaces.
         part = _make_finding(ftype='pattern:connection string', severity='high')
         part['no_sweep'] = True
         external = _make_finding(severity='critical')
         result = deduplicate_findings([part, external])
         assert len(result) == 1
-        assert result[0]['no_sweep'] is True
-        assert result[0]['type'] == part['type']
+        assert 'no_sweep' not in result[0]
+        assert result[0]['hidden'] is True
+        assert result[0]['type'] == external['type']
         assert result[0]['severity'] == 'critical'
 
     def test_native_duplicate_replaces_native_part_with_hidden(self):
@@ -4441,3 +4444,41 @@ class TestHiddenUrlPartIngestRegression:
         for run in self._runs3(pw):
             assert run not in msgs[0]
         assert '[REDACTED]' in msgs[0]
+
+
+class TestExternalDuplicateOfUrlPasswordIsSwept:
+    def test_copy_elsewhere_in_file_is_cleared_and_hidden(self, tmp_path, capsys):
+        from credactor.config import Config
+        from credactor.redactor import fix_all
+        from credactor.scanner import scan_file
+
+        pw = 'X9kL' + 'm2PqR7vTz4Wq'
+        tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        app = repo / 'app.py'
+        app.write_text(
+            f'DB = "postgres://admin:{pw}@db.example.com/app?key={tok}"\nBACKUP = "{pw}"\n',
+            encoding='utf-8',
+        )
+        report = _write_report(
+            tmp_path,
+            [
+                _make_gitleaks_finding(
+                    File='app.py',
+                    StartLine=1,
+                    EndLine=1,
+                    Secret=pw,
+                    Match=pw,
+                    RuleID='generic-api-key',
+                )
+            ],
+        )
+        findings = deduplicate_findings(
+            scan_file(str(app)) + ingest_gitleaks(str(report), str(repo))
+        )
+        unresolved = fix_all(findings, str(repo), Config(no_backup=True))
+        out = capsys.readouterr()
+        assert unresolved == 0
+        assert pw not in app.read_text(encoding='utf-8')
+        assert pw[:4] not in out.out + out.err
