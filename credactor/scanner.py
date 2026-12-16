@@ -1071,29 +1071,38 @@ def _connection_secret_parts(
         password = m.group('password')
         if not _is_password_placeholder(password, accept):
             strong = accept(password, 'password')
+            ps, pe = m.start('password'), m.end('password')
+            userless = m.group('userinfo').startswith(':')
+            delimited = url[ps - 1 : pe + 1]
             alone = strong and (
-                take(password, m.start('password'))
-                or take(m.group('userinfo'), m.start('userinfo'))
+                take(password, ps)
+                or (
+                    take(delimited, ps - 1)
+                    if userless
+                    else take(m.group('userinfo'), m.start('userinfo'))
+                )
             )
             # A short or low-entropy password (or one whose text appears
-            # earlier on the line) is still the URL's credential. It goes with
-            # the scheme and user name. If that text also appears earlier on
-            # the line (the same credentials in two URLs), the URL up to the
-            # first kept finding in it is used, which holds the host and is
-            # unique. If a kept finding starts before the password (a token
-            # used as the user name), the password is taken with the ':' and
-            # '@' around it, or from the ':' to the next kept finding.
-            # Reports mask a part in full, so no character of it is shown.
+            # earlier on the line) is still the URL's credential. For userless
+            # URLs, prefer the ':password@' slice so ':' and '@' stay intact
+            # when replaced. Otherwise it goes with the scheme and user name.
+            # If that text also appears earlier on the line (the same
+            # credentials in two URLs), the URL up to the first kept finding in
+            # it is used, which holds the host and is unique. If a kept finding
+            # starts before the password (a token used as the user name), the
+            # password is taken with the ':' and '@' around it, or from the ':'
+            # to the next kept finding. Reports mask a part in full, so no
+            # character of it is shown.
             if (
                 not alone
                 and (strong or accept(password, 'password', True))
-                and not take(url[: m.end('password')], 0)
+                and not (userless and take(delimited, ps - 1))
+                and not take(url[:pe], 0)
             ):
                 cut = min(
                     (ks - start for ks, _ke in kept_spans if start <= ks < start + len(url)),
                     default=len(url),
                 )
-                ps, pe = m.start('password'), m.end('password')
                 if not (cut >= pe and take(url[:cut], 0)):
                     # The delimited forms first: on its own, a short password
                     # would be swept from every word on the line that equals it.
@@ -1106,7 +1115,7 @@ def _connection_secret_parts(
                         default=len(url),
                     )
                     _ = (
-                        take(url[ps - 1 : pe + 1], ps - 1)
+                        take(delimited, ps - 1)
                         or take(url[ps - 1 : after], ps - 1)
                         or take(password, ps)
                     )

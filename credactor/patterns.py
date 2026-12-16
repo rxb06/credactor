@@ -251,16 +251,24 @@ _PYPI_RE = re.compile(
 
 # #17 – Connection strings with embedded credentials (scheme://user:pass@host)
 _CONN_STRING_RE = re.compile(
-    # S4: bounded runs (no unbounded '+') keep matching linear, not O(n^2), on
-    # adversarial input — the credential parts of a real URL are short.
-    r'[a-zA-Z][a-zA-Z0-9+.-]{0,30}://[^:@\s]{1,256}:[^@\s]{1,256}@[^\s"\']{3,256}'
+    # S4: bounded userinfo runs keep matching linear on adversarial input while
+    # the host/path/query tail stays unbounded so long URLs match whole. The
+    # user name may be empty (redis://:pw@host) and cannot hold '/'. The
+    # password can, since generated passwords often do, and may even start with
+    # digits followed by '/' unless that path runs into a query, fragment, or
+    # '@scope' (host:8080/path?email=a@b and host:443/@scope are not credentials).
+    r'[a-zA-Z][a-zA-Z0-9+.-]{0,30}://[^:@/\s]{0,256}:'
+    r'(?!\d{1,5}/(?:[^@\s]*[?#]|@))[^@\s]{1,256}@[^\s"\']{3,}'
 )
 # The user:password part of a _CONN_STRING_RE match, same character classes.
-_CONN_USERINFO_RE = re.compile(r'://(?P<userinfo>[^:@\s]{1,256}:(?P<password>[^@\s]{1,256}))@')
+_CONN_USERINFO_RE = re.compile(
+    r'://(?P<userinfo>[^:@/\s]{0,256}:'
+    r'(?P<password>(?!\d{1,5}/(?:[^@\s]*[?#]|@))[^@\s]{1,256}))@'
+)
 # A key=value query or fragment parameter of a connection-string URL. The value
 # stops at a backslash or bracket, which a URL would carry percent-encoded.
 _URL_PARAM_RE = re.compile(
-    r'[?&;#](?P<key>[A-Za-z0-9_.-]{1,64})=(?P<value>[^&;#\s"\'`<>()\\\[\]{}]{1,256})'
+    r'[?&;#](?P<key>[A-Za-z0-9_.-]{1,64})=(?P<value>[^&;#\s"\'`<>()\\\[\]{}]+)'
 )
 
 # #18 – PEM private key header. T29d: PKCS#8 ENCRYPTED and PGP armoured keys too.

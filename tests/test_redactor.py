@@ -4649,3 +4649,233 @@ class TestShellAndEnvSingleQuoteEnvMode:
         assert len(findings) == 1
         assert fix_all(findings, str(tmp_path), cfg) == 0
         assert path.read_text(encoding='utf-8') == "token: '${VAULT_TOKEN}'\n"
+
+
+class TestUserlessAndLongUrlRedaction:
+    """Userless connection strings and long URLs with query secrets redact cleanly
+    across all replace modes and re-scan empty."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    @staticmethod
+    def _token() -> str:
+        rng = random.Random(73)
+        return 'gh' + 'p_' + _rand(rng, TestUserlessAndLongUrlRedaction._ALNUM, 36)
+
+    @staticmethod
+    def _password() -> str:
+        return 'xK9mL2' + 'vQ7nR5pT8w'
+
+    @staticmethod
+    def _client_secret() -> str:
+        return 'Zt4Yw7' + 'Vu1Ts8Rq5Po2Nm9Lk6Jh3Gf0'
+
+    @staticmethod
+    def _cfg(mode: str) -> tuple[Config, Config]:
+        kwargs: dict[str, object] = {'no_backup': True, 'replace_mode': mode}
+        if mode == 'custom':
+            kwargs['custom_replacement'] = 'MYREPL'
+        cfg = Config(**kwargs)  # type: ignore[arg-type]
+        rescan_cfg = Config(custom_replacement='MYREPL') if mode == 'custom' else Config()
+        return cfg, rescan_cfg
+
+    @pytest.mark.parametrize(
+        'scheme',
+        ['postgres', 'mysql', 'redis', 'amqp', 'mongodb+srv', 'https'],
+    )
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    def test_userless_url_all_schemes_and_modes_rescan_clean(self, make_file, scheme, mode):
+        tok = self._token()
+        pw = self._password()
+        path = make_file(
+            'a.py',
+            f'U = "{scheme}://:{pw}@host.example.com:6379/app?key={tok}"\n',
+        )
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([pw, tok])
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        assert tok not in after
+        assert pw not in after
+        assert 'host.example.com' in after
+        expected_pw = 'MYREPL' if mode == 'custom' else 'REDACTED_BY_CREDACTOR'
+        assert f'{scheme}://:{expected_pw}@host.example.com:6379/app?key=' in after
+        for i in range(len(pw) - 2):
+            assert pw[i : i + 3] not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    def test_userless_url_password_repeated_earlier_keeps_colon_and_at(self, make_file, mode):
+        tok = self._token()
+        pw = self._password()
+        path = make_file(
+            'a.py',
+            f'note = "{pw}"; U = "redis://:{pw}@cache.example.com:6379/0?key={tok}"\n',
+        )
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([f':{pw}@', tok])
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        expected_pw = ':MYREPL@' if mode == 'custom' else ':REDACTED_BY_CREDACTOR@'
+        assert f'redis://{expected_pw}cache.example.com:6379/0?key=' in after
+        assert tok not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('weak_pw', ['secret', 'xy', 'admin1'])
+    @pytest.mark.parametrize('var_name', ['U', 'REDIS_URL'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    def test_userless_url_weak_password_with_token_rescans_clean(
+        self, make_file, weak_pw, var_name, mode
+    ):
+        tok = self._token()
+        path = make_file(
+            'a.py',
+            f'{var_name} = "redis://:{weak_pw}@cache.example.com:6379/0?key={tok}"\n',
+        )
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([f':{weak_pw}@', tok])
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        expected_pw = ':MYREPL@' if mode == 'custom' else ':REDACTED_BY_CREDACTOR@'
+        assert f'redis://{expected_pw}cache.example.com:6379/0?key=' in after
+        assert f':{weak_pw}@' not in after
+        assert tok not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('position', ['past_256', 'straddles_256'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    def test_long_token_url_client_secret_replaced_across_all_modes(
+        self, make_file, position, mode
+    ):
+        tok = self._token()
+        pw = self._password()
+        cs = self._client_secret()
+        prefix = f'https://svc:{pw}@api.example.com/v1?token={tok}&pad='
+        at_pos = prefix.index('@')
+        used_after_at = len(prefix) - (at_pos + 1)
+        if position == 'past_256':
+            pad_len = max(1, 270 - used_after_at)
+        else:
+            pad_len = max(1, 250 - used_after_at - len('&client_secret='))
+        url = f'{prefix}{"a" * pad_len}&client_secret={cs}'
+        val_offset = url.index(cs) - (at_pos + 1)
+        if position == 'past_256':
+            assert url.index('client_secret=') - (at_pos + 1) > 256
+        else:
+            assert val_offset < 256 < val_offset + len(cs)
+
+        path = make_file('a.py', f'ENDPOINT = "{url}"\n')
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([pw, tok, cs])
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        expected_part = 'MYREPL' if mode == 'custom' else 'REDACTED_BY_CREDACTOR'
+        assert tok not in after
+        assert pw not in after
+        assert cs not in after
+        assert f'&client_secret={expected_part}"' in after
+        for i in range(len(cs) - 2):
+            assert cs[i : i + 3] not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_digits_slash_postgres_password_redacted_all_modes_ci_clean(self, make_file, mode):
+        from credactor.cli import main
+
+        pw = '2024/' + 'aB3cD6eF' + '9gH2jK5m'
+        path = make_file('a.py', f'DB = "postgres://admin:{pw}@db.example.com/app"\n')
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        assert pw in findings[0]['full_value']
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        if mode == 'env':
+            assert after == 'DB = os.environ["CONNECTION_STRING"]\n'
+        elif mode == 'custom':
+            assert after == 'DB = "MYREPL"\n'
+        else:
+            assert after == 'DB = "REDACTED_BY_CREDACTOR"\n'
+        assert pw not in after
+        assert '2024/' not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+        ci_args = ['--ci', '--no-color']
+        if mode == 'custom':
+            ci_args.extend(['--replacement', 'MYREPL'])
+        ci_args.append(os.path.dirname(path))
+        with pytest.raises(SystemExit) as exc:
+            main(ci_args)
+        assert exc.value.code == 0
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_digits_slash_userless_redis_redacted_all_modes_ci_clean(self, make_file, mode):
+        from credactor.cli import main
+
+        pw = '7/' + 'xK9mL2vQ' + '7nR5pT8w'
+        tok = self._token()
+        path = make_file('a.py', f'U = "redis://:{pw}@host:6379/0?key={tok}"\n')
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([pw, tok])
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        expected_pw = 'MYREPL' if mode == 'custom' else 'REDACTED_BY_CREDACTOR'
+        assert f'redis://:{expected_pw}@host:6379/0?key=' in after
+        assert pw not in after
+        assert '7/' not in after
+        assert tok not in after
+        for i in range(len(pw) - 2):
+            assert pw[i : i + 3] not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+        ci_args = ['--ci', '--no-color']
+        if mode == 'custom':
+            ci_args.extend(['--replacement', 'MYREPL'])
+        ci_args.append(os.path.dirname(path))
+        with pytest.raises(SystemExit) as exc:
+            main(ci_args)
+        assert exc.value.code == 0
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_userless_dollar_prefixed_redis_password_redacted_all_modes(self, make_file, mode):
+        from credactor.cli import main
+
+        pw = '$' + 'Xk9mL2vQ' + '7nR5pT8w'
+        path = make_file('a.py', f'U = "redis://:{pw}@host:6379/0"\n')
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        assert pw in findings[0]['full_value']
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        assert pw not in after
+        for i in range(len(pw) - 2):
+            assert pw[i : i + 3] not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+        ci_args = ['--ci', '--no-color']
+        if mode == 'custom':
+            ci_args.extend(['--replacement', 'MYREPL'])
+        ci_args.append(os.path.dirname(path))
+        with pytest.raises(SystemExit) as exc:
+            main(ci_args)
+        assert exc.value.code == 0

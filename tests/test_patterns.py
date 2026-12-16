@@ -11,6 +11,7 @@ from credactor.config import Config
 from credactor.patterns import (
     _AWS_RE,
     _CONN_STRING_RE,
+    _CONN_USERINFO_RE,
     _GCP_RE,
     _GITHUB_RE,
     _GITLAB_RE,
@@ -99,6 +100,62 @@ class TestConnectionStrings:
 
     def test_no_match_without_creds(self):
         assert not _CONN_STRING_RE.search('https://example.com/path')
+
+    @pytest.mark.parametrize(
+        'scheme',
+        ['postgres', 'mysql', 'redis', 'amqp', 'mongodb+srv', 'https'],
+    )
+    def test_userless_url_matches_conn_and_userinfo(self, scheme):
+        pw = 's3cr3t' + 'P4ssw0rd'
+        conn = f'{scheme}://:{pw}@host.example.com:6379/app'
+        m_conn = _CONN_STRING_RE.search(conn)
+        assert m_conn is not None
+        assert m_conn.group(0) == conn
+        m_info = _CONN_USERINFO_RE.search(conn)
+        assert m_info is not None
+        assert m_info.group('userinfo') == f':{pw}'
+        assert m_info.group('password') == pw
+
+    def test_port_and_email_query_param_does_not_match(self):
+        assert not _CONN_STRING_RE.search('https://example.com:8080/path?email=user@example.com')
+        assert not _CONN_USERINFO_RE.search('https://example.com:8080/path?email=user@example.com')
+
+    def test_port_and_scoped_path_does_not_match(self):
+        assert not _CONN_STRING_RE.search('https://registry.npmjs.org:443/@scope/pkg')
+        assert not _CONN_USERINFO_RE.search('https://registry.npmjs.org:443/@scope/pkg')
+
+    def test_password_starting_with_digits_and_slash_matches_conn_and_userinfo(self):
+        pw_pg = '2024/' + 'aB3cD6eF' + '9gH2jK5m'
+        pg_url = f'postgres://admin:{pw_pg}@db.example.com/app'
+        m_conn = _CONN_STRING_RE.search(pg_url)
+        assert m_conn is not None
+        assert m_conn.group(0) == pg_url
+        m_info = _CONN_USERINFO_RE.search(pg_url)
+        assert m_info is not None
+        assert m_info.group('userinfo') == f'admin:{pw_pg}'
+        assert m_info.group('password') == pw_pg
+
+        pw_redis = '7/' + 'xK9mL2vQ' + '7nR5pT8w'
+        tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        redis_url = f'redis://:{pw_redis}@host:6379/0?key={tok}'
+        m_conn = _CONN_STRING_RE.search(redis_url)
+        assert m_conn is not None
+        assert m_conn.group(0) == redis_url
+        m_info = _CONN_USERINFO_RE.search(redis_url)
+        assert m_info is not None
+        assert m_info.group('userinfo') == f':{pw_redis}'
+        assert m_info.group('password') == pw_redis
+
+    def test_long_url_with_query_past_256_chars_matches_whole(self):
+        pw = 'xK9mL2' + 'vQ7nR5pT8w'
+        sec = 'Ab3Cd6' + 'Ef9Gh2Jk5Mn8Pq1Rs4'
+        long_path = 'segment/' * 36
+        conn = f'https://svc:{pw}@api.example.com/{long_path}v1?client_secret={sec}'
+        at_pos = conn.index('@')
+        assert conn.index('client_secret=') - (at_pos + 1) > 256
+        m = _CONN_STRING_RE.search(conn)
+        assert m is not None
+        assert m.group(0) == conn
 
 
 # ---------------------------------------------------------------------------

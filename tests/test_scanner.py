@@ -2194,3 +2194,137 @@ class TestVendorPlaceholderHeuristic:
         cfg = Config(no_color=True)
         findings = scan_line(1, f'k = "{tok}"', 'a.py', config=cfg)
         assert [f['full_value'] for f in findings] == [tok]
+
+
+class TestUserlessAndLongUrlScanning:
+    """Userless connection strings and long URLs with query secrets past 256 chars."""
+
+    @staticmethod
+    def _token() -> str:
+        return 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+
+    @staticmethod
+    def _password() -> str:
+        return 'xK9mL2' + 'vQ7nR5pT8w'
+
+    @staticmethod
+    def _client_secret() -> str:
+        return 'Zt4Yw7' + 'Vu1Ts8Rq5Po2Nm9Lk6Jh3Gf0'
+
+    @pytest.mark.parametrize(
+        'scheme',
+        ['postgres', 'mysql', 'redis', 'amqp', 'mongodb+srv', 'https'],
+    )
+    def test_userless_url_reports_password_and_token(self, tmp_path, scheme):
+        pw = self._password()
+        tok = self._token()
+        path = tmp_path / 'a.py'
+        path.write_text(
+            f'U = "{scheme}://:{pw}@host.example.com:6379/app?key={tok}"\n',
+            encoding='utf-8',
+        )
+        findings = scan_file(str(path), config=Config())
+        assert sorted(f['full_value'] for f in findings) == sorted([pw, tok])
+
+    @pytest.mark.parametrize('user', ['admin', ''])
+    def test_url_password_with_slash_is_still_reported(self, tmp_path, user):
+        # Generated passwords are often base64 and hold '/'. Only the user name
+        # is barred from holding one.
+        pw = 'xK9mL2vQ' + '/' + '7nR5pT8wZt4Y'
+        path = tmp_path / 'a.py'
+        path.write_text(f'DB = "postgres://{user}:{pw}@db.example.com/app"\n', encoding='utf-8')
+        findings = scan_file(str(path), config=Config())
+        assert findings, 'a URL password holding / must be reported'
+        assert any(pw in f['full_value'] for f in findings)
+
+    def test_port_then_path_is_not_a_password(self, tmp_path):
+        path = tmp_path / 'a.py'
+        path.write_text('REG = "https://registry.npmjs.org:443/@scope/pkg"\n', encoding='utf-8')
+        assert scan_file(str(path), config=Config()) == []
+
+    def test_userless_url_repeated_password_on_line_keeps_delimiters(self, tmp_path):
+        pw = self._password()
+        tok = self._token()
+        path = tmp_path / 'a.py'
+        path.write_text(
+            f'note = "{pw}"; U = "redis://:{pw}@cache.example.com:6379/0?key={tok}"\n',
+            encoding='utf-8',
+        )
+        findings = scan_file(str(path), config=Config())
+        assert sorted(f['full_value'] for f in findings) == sorted([f':{pw}@', tok])
+        pw_finding = next(f for f in findings if f['full_value'] == f':{pw}@')
+        assert pw_finding.get('no_sweep') is True
+
+    @pytest.mark.parametrize('weak_pw', ['secret', 'xy', 'admin1'])
+    def test_userless_url_weak_password_with_token_reports_delimited_part(self, tmp_path, weak_pw):
+        tok = self._token()
+        path = tmp_path / 'a.py'
+        path.write_text(
+            f'REDIS_URL = "redis://:{weak_pw}@cache.example.com:6379/0?key={tok}"\n',
+            encoding='utf-8',
+        )
+        findings = scan_file(str(path), config=Config())
+        assert sorted(f['full_value'] for f in findings) == sorted([f':{weak_pw}@', tok])
+
+    @pytest.mark.parametrize('position', ['past_256', 'straddles_256'])
+    def test_long_url_client_secret_past_or_straddling_256_is_reported(self, tmp_path, position):
+        pw = self._password()
+        tok = self._token()
+        cs = self._client_secret()
+        prefix = f'https://svc:{pw}@api.example.com/v1?token={tok}&pad='
+        at_pos = prefix.index('@')
+        used_after_at = len(prefix) - (at_pos + 1)
+        if position == 'past_256':
+            pad_len = max(1, 270 - used_after_at)
+        else:
+            # Place the start of client_secret value just before char 256 after '@'.
+            target_val_start = 250
+            pad_len = max(1, target_val_start - used_after_at - len('&client_secret='))
+        url = f'{prefix}{"a" * pad_len}&client_secret={cs}'
+        val_offset = url.index(cs) - (at_pos + 1)
+        if position == 'past_256':
+            assert url.index('client_secret=') - (at_pos + 1) > 256
+        else:
+            assert val_offset < 256 < val_offset + len(cs)
+
+        path = tmp_path / 'a.py'
+        path.write_text(f'ENDPOINT = "{url}"\n', encoding='utf-8')
+        findings = scan_file(str(path), config=Config())
+        assert sorted(f['full_value'] for f in findings) == sorted([pw, tok, cs])
+
+    def test_port_and_email_query_url_is_not_flagged(self, tmp_path):
+        path = tmp_path / 'a.py'
+        path.write_text(
+            'URL = "https://example.com:8080/path?email=user@example.com"\n',
+            encoding='utf-8',
+        )
+        assert scan_file(str(path), config=Config()) == []
+
+    def test_password_starting_with_digits_and_slash_is_reported(self, tmp_path):
+        pw_pg = '2024/' + 'aB3cD6eF' + '9gH2jK5m'
+        pg_path = tmp_path / 'pg.py'
+        pg_path.write_text(
+            f'DB = "postgres://admin:{pw_pg}@db.example.com/app"\n',
+            encoding='utf-8',
+        )
+        pg_findings = scan_file(str(pg_path), config=Config())
+        assert len(pg_findings) == 1
+        assert pw_pg in pg_findings[0]['full_value']
+
+        pw_redis = '7/' + 'xK9mL2vQ' + '7nR5pT8w'
+        tok = self._token()
+        redis_path = tmp_path / 'redis.py'
+        redis_path.write_text(
+            f'U = "redis://:{pw_redis}@host:6379/0?key={tok}"\n',
+            encoding='utf-8',
+        )
+        redis_findings = scan_file(str(redis_path), config=Config())
+        assert sorted(f['full_value'] for f in redis_findings) == sorted([pw_redis, tok])
+
+    def test_userless_dollar_prefixed_redis_password_is_reported(self, tmp_path):
+        pw = '$' + 'Xk9mL2vQ' + '7nR5pT8w'
+        path = tmp_path / 'redis_dollar.py'
+        path.write_text(f'U = "redis://:{pw}@host:6379/0"\n', encoding='utf-8')
+        findings = scan_file(str(path), config=Config())
+        assert len(findings) == 1
+        assert pw in findings[0]['full_value']
