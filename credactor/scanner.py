@@ -114,6 +114,49 @@ _STRONG_PLACEHOLDER_WORDS = frozenset(
     }
 )
 
+_VENDOR_PLACEHOLDER_MARKERS: frozenset[str] = (
+    frozenset(_PLACEHOLDER_WORDS)
+    | _STRONG_PLACEHOLDER_WORDS
+    | {'dummy', 'fake', 'mock', 'redacted'}
+)
+_VENDOR_PLACEHOLDER_SEGMENTS: frozenset[str] = _VENDOR_PLACEHOLDER_MARKERS | {
+    'api',
+    'key',
+    'token',
+    'secret',
+    'password',
+    'pass',
+    'pwd',
+    'me',
+    'this',
+    'my',
+    'test',
+    'value',
+    'id',
+    'pat',
+    'auth',
+    'client',
+    'app',
+    'org',
+    'bot',
+    'live',
+    'dev',
+    'prod',
+}
+
+_ANTHROPIC_PREFIX_RE = re.compile(r'^sk-ant-(?:api03|admin01)-')
+_VENDOR_COMPOUND_PREFIX_RE = re.compile(
+    r'^(?:'
+    r'dckr_(?:pat|oat)_'
+    r'|xox[bpsaeor]-'
+    r'|pypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)'
+    r'|sntrys_eyJ'
+    r'|[sr]k_live_'
+    r')'
+)
+_VENDOR_INFIX_SEPS = ('.atlasv1.', 'AccountKey=', ':AA')
+_VENDOR_BODY_SPLIT_RE = re.compile(r'[_\-./=]+')
+
 # Hash/encrypted value prefixes — these store derived values, not raw secrets
 _HASH_PREFIX_RE = re.compile(
     r'^\$(?:2[aby]\$|argon2[id]{0,2}\$|scrypt\$|pbkdf2)',
@@ -147,6 +190,54 @@ _MAX_BLOCK_SIZE = 8192
 _ENV_VAR_NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 
 
+def _strip_vendor_prefix(val: str, keywords: tuple[str, ...]) -> str:
+    """Return the body of a vendor token with its fixed prefix removed."""
+    m = _ANTHROPIC_PREFIX_RE.match(val)
+    if m is not None:
+        body = val[m.end() :]
+        return body[:-2] if body.endswith('AA') else body
+    m = _VENDOR_COMPOUND_PREFIX_RE.match(val)
+    if m is not None:
+        return val[m.end() :]
+    for sep in _VENDOR_INFIX_SEPS:
+        if (not keywords or sep in keywords) and sep in val:
+            return val.split(sep, 1)[1]
+    matched = [kw for kw in keywords if kw and val.startswith(kw)]
+    if matched:
+        prefix = max(matched, key=len)
+        return val[len(prefix) :]
+    return val
+
+
+def _is_whole_body_placeholder(val: str, keywords: tuple[str, ...]) -> bool:
+    """Return True if the entire body of a vendor token is a placeholder."""
+    body = _strip_vendor_prefix(val, keywords).lower()
+    if not body:
+        return False
+    stripped = _VENDOR_BODY_SPLIT_RE.sub('', body)
+    if stripped and set(stripped) == {'x'}:
+        return True
+    segs = [seg for seg in _VENDOR_BODY_SPLIT_RE.split(body) if seg]
+    if not segs or not any(seg in _VENDOR_PLACEHOLDER_MARKERS for seg in segs):
+        return False
+    return all(seg in _VENDOR_PLACEHOLDER_SEGMENTS or set(seg) == {'x'} for seg in segs)
+
+
+def _is_placeholder_value(
+    raw: str,
+    cleaned: str,
+    *,
+    is_vendor_pattern: bool,
+    vendor_keywords: tuple[str, ...],
+) -> bool:
+    """Return True if a value matches the placeholder heuristic."""
+    if is_vendor_pattern:
+        return _is_whole_body_placeholder(raw, vendor_keywords)
+    tokens = set(cleaned.replace('_', ' ').replace('-', ' ').split())
+    matches = tokens & _PLACEHOLDER_WORDS
+    return len(matches) >= 2 or bool(matches & _STRONG_PLACEHOLDER_WORDS)
+
+
 def _is_safe_value(
     val: str,
     extra_safe: set[str] | None = None,
@@ -154,6 +245,8 @@ def _is_safe_value(
     skip_dotted_access: bool = False,
     skip_url_and_path: bool = False,
     safe_values: set[str] | None = None,
+    is_vendor_pattern: bool = False,
+    vendor_keywords: tuple[str, ...] = (),
 ) -> bool:
     """Return True if the value is clearly NOT a real hardcoded credential.
 
@@ -171,6 +264,11 @@ def _is_safe_value(
     ``safe_values`` is the pre-merged ``SAFE_VALUES | extra_safe`` set; the hot
     path passes it so the union isn't rebuilt per candidate (#34). When omitted
     the union is computed from ``extra_safe`` (preserves the simple call API).
+
+    ``is_vendor_pattern``: when True, placeholder matching requires the whole
+    token body (after stripping ``vendor_keywords`` or compound vendor prefixes)
+    to be placeholder segments or all ``x``, so random bodies containing a
+    coincidental placeholder word are still reported.
     """
     raw = val.strip()
     cleaned = raw.lower().strip('"\'')
@@ -249,12 +347,12 @@ def _is_safe_value(
 
     # Placeholder heuristic: values containing placeholder words
     # e.g. "change_this_password", "replace_your_key_here"
-    tokens = set(cleaned.replace('_', ' ').replace('-', ' ').split())
-    matches = tokens & _PLACEHOLDER_WORDS
-    if len(matches) >= 2:
-        return True
-    # Strong single-word indicators (never appear in real credentials)
-    if matches & _STRONG_PLACEHOLDER_WORDS:
+    if _is_placeholder_value(
+        raw,
+        cleaned,
+        is_vendor_pattern=is_vendor_pattern,
+        vendor_keywords=vendor_keywords,
+    ):
         return True
 
     # Hashed/encrypted values: bcrypt, argon2, scrypt prefixes
@@ -313,6 +411,8 @@ def _evaluate_candidate(
     skip_url_and_path: bool = False,
     allow_short: bool = False,
     safe_values: set[str] | None = None,
+    is_vendor_pattern: bool = False,
+    vendor_keywords: tuple[str, ...] = (),
 ) -> str | None:
     """Run the shared four-step acceptance gate and return *val* if it should be
     reported, else ``None``.
@@ -329,6 +429,8 @@ def _evaluate_candidate(
         safe_values=safe_values,
         skip_dotted_access=skip_dotted_access,
         skip_url_and_path=skip_url_and_path,
+        is_vendor_pattern=is_vendor_pattern,
+        vendor_keywords=vendor_keywords,
     ):
         logger.debug('%s:%d suppressed by safe value heuristic', filepath, lineno)
         return None
@@ -588,6 +690,8 @@ def scan_line(
                 skip_url_and_path=deterministic,
                 allow_short=deterministic,
                 safe_values=safe_set,
+                is_vendor_pattern=deterministic,
+                vendor_keywords=vp.keywords,
             )
             if accepted is None:
                 continue
@@ -1393,6 +1497,8 @@ def _scan_multiline_strings(
                             skip_url_and_path=deterministic,
                             allow_short=deterministic,
                             safe_values=safe_set,
+                            is_vendor_pattern=deterministic,
+                            vendor_keywords=vp.keywords,
                         )
                         is None
                     ):

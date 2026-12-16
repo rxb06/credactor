@@ -2109,3 +2109,88 @@ class TestUrlPlaceholderPasswordAndQueryParts:
             filepath='a.py',
             lineno=1,
         )
+
+
+class TestVendorPlaceholderHeuristic:
+    """Deterministic vendor tokens with accidental placeholder words in a
+    random body must still be reported, while whole-body placeholders stay
+    unreported."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    @classmethod
+    def _rand(cls, seed: int, length: int) -> str:
+        import random
+
+        rng = random.Random(seed)
+        return ''.join(rng.choice(cls._ALNUM) for _ in range(length))
+
+    @classmethod
+    def _positive_cases(cls) -> list[tuple[str, str, str]]:
+        r = cls._rand
+        openai_tok = 'sk-' + 'proj-' + r(101, 30) + '-todo-' + r(102, 38)
+        docker_set_add = 'dckr_' + 'pat_' + r(103, 5) + '-set-add-' + r(104, 13)
+        docker_change = 'dckr_' + 'pat_' + r(105, 5) + '_change_' + r(106, 14)
+        gitlab_fixme = 'gl' + 'rt-' + r(107, 10) + '-FIXME-' + r(108, 20)
+        vault_your_here = 'hv' + 's.' + r(109, 40) + '_your_' + r(110, 20) + '_here_' + r(111, 30)
+        vercel_example = 'vc' + 'a_' + r(112, 20) + '-Example-sample-' + r(113, 20)
+        return [
+            ('openai_todo', f'key = "{openai_tok}"', openai_tok),
+            ('docker_set_add', f'tok = "{docker_set_add}"', docker_set_add),
+            ('docker_comment_change', f'# {docker_change}', docker_change),
+            ('gitlab_fixme', f'runner = "{gitlab_fixme}"', gitlab_fixme),
+            ('vault_your_here', f'vault = "{vault_your_here}"', vault_your_here),
+            ('vercel_example_sample', f'vc = "{vercel_example}"', vercel_example),
+        ]
+
+    @classmethod
+    def _negative_cases(cls) -> list[tuple[str, str]]:
+        return [
+            ('openai_x_body', 'sk-' + 'proj-' + 'x' * 50),
+            ('github_x_body', 'gh' + 'p_' + 'x' * 36),
+            ('docker_x_body', 'dckr_' + 'pat_' + 'x' * 27),
+            ('aws_upper_x_body', 'AK' + 'IA' + 'X' * 16),
+            ('docker_words', 'dckr_' + 'pat_' + 'your-placeholder-token-here'),
+            ('gitlab_words', 'gl' + 'rt-' + 'replace-your-token-here'),
+            (
+                'openai_words',
+                'sk-' + 'proj-' + 'your-api-key-here-replace-this-placeholder-token',
+            ),
+        ]
+
+    def test_vendor_tokens_with_embedded_placeholder_words_reported_by_scan_line(self):
+        cfg = Config(no_color=True)
+        for case_id, line, tok in self._positive_cases():
+            findings = scan_line(1, line, 'a.py', config=cfg)
+            assert [f['full_value'] for f in findings] == [tok], (case_id, findings)
+
+    def test_vendor_tokens_with_embedded_placeholder_words_reported_in_multiline(self):
+        cfg = Config(no_color=True)
+        pad = ' ' * (_MAX_LINE_LENGTH + 50)
+        for case_id, line, tok in self._positive_cases():
+            lines = ['DOC = """\n', f'{pad}{line}\n', '"""\n']
+            findings = scan_lines('a.py', lines, config=cfg)
+            assert [f['full_value'] for f in findings] == [tok], (case_id, findings)
+
+    def test_whole_body_vendor_placeholders_stay_unreported(self):
+        cfg = Config(no_color=True)
+        pad = ' ' * (_MAX_LINE_LENGTH + 50)
+        for case_id, tok in self._negative_cases():
+            assert scan_line(1, f'val = "{tok}"', 'a.py', config=cfg) == [], case_id
+            lines = ['DOC = """\n', f'{pad}{tok}\n', '"""\n']
+            assert scan_lines('a.py', lines, config=cfg) == [], case_id
+
+    @pytest.mark.parametrize(
+        'tok',
+        [
+            'AK' + 'IA' + 'A' * 16,
+            'gh' + 'p_' + 'a' * 36,
+            'gl' + 'pat-' + 'a' * 20,
+            'xox' + 'b-' + '1' * 20,
+            'sk_' + 'live_' + '0' * 24,
+        ],
+    )
+    def test_low_entropy_non_x_provider_tokens_still_report(self, tok):
+        cfg = Config(no_color=True)
+        findings = scan_line(1, f'k = "{tok}"', 'a.py', config=cfg)
+        assert [f['full_value'] for f in findings] == [tok]
