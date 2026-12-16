@@ -3857,6 +3857,66 @@ class TestTokenAsUrlUserName:
         assert tok not in after and ':a@' not in after
         assert after.endswith('/orders", pool=a, b=a, name="orders")\n')
 
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask', 'custom', 'env'])
+    def test_short_password_preserves_colon_and_at_across_modes(self, make_file, mode):
+        from credactor.report import json_report, print_report, sarif_report
+
+        tok = self._token('github')
+        path = make_file('a.py', f'B = "https://{tok}:xy@github.com/o/r.git"\n')
+        kwargs = {'no_backup': True, 'replace_mode': mode}
+        if mode == 'custom':
+            kwargs['custom_replacement'] = 'MYREPL'
+        cfg = Config(**kwargs)
+
+        findings = scan_file(path, config=cfg)
+        root = os.path.dirname(path)
+        buf = io.StringIO()
+        print_report(findings, root, no_color=True, stream=buf)
+        for out in (json_report(findings, root), sarif_report(findings, root), buf.getvalue()):
+            assert 'xy' not in out
+            assert ':x' not in out
+            assert 'x[REDACTED]' not in out
+            assert 'y[REDACTED]' not in out
+
+        assert fix_all(findings, root, cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        assert tok not in after and 'xy' not in after
+        compile(after, 'a.py', 'exec')
+
+        if mode == 'sentinel':
+            assert (
+                after
+                == 'B = "https://REDACTED_BY_CREDACTOR:REDACTED_BY_CREDACTOR@github.com/o/r.git"\n'
+            )
+        elif mode == 'mask':
+            assert (
+                after
+                == f'B = "https://ghp_....{tok[-4:]}:REDACTED_BY_CREDACTOR@github.com/o/r.git"\n'
+            )
+        elif mode == 'custom':
+            assert after == 'B = "https://MYREPL:MYREPL@github.com/o/r.git"\n'
+        elif mode == 'env':
+            assert ':REDACTED_BY_CREDACTOR@github.com/o/r.git' in after
+
+        rescan_cfg = Config(custom_replacement='MYREPL') if mode == 'custom' else Config()
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask', 'custom'])
+    def test_short_password_sweep_on_same_line_preserves_delimiters(self, make_file, mode):
+        tok = self._token('github')
+        path = make_file('a.py', f'B = "https://{tok}:xy@github.com/o/r.git"  # :xy@\n')
+        kwargs = {'no_backup': True, 'replace_mode': mode}
+        if mode == 'custom':
+            kwargs['custom_replacement'] = 'MYREPL'
+        cfg = Config(**kwargs)
+        findings = scan_file(path, config=cfg)
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        expected_pw = ':MYREPL@' if mode == 'custom' else ':REDACTED_BY_CREDACTOR@'
+        assert after.endswith(f'# {expected_pw}\n')
+        rescan_cfg = Config(custom_replacement='MYREPL') if mode == 'custom' else Config()
+        assert scan_file(path, config=rescan_cfg) == []
+
 
 class TestHiddenSpan:
     """The hidden-value check in report masking."""

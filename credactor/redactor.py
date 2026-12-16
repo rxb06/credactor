@@ -280,6 +280,19 @@ def _is_key_block(text: str) -> bool:
     return begin >= 0 and 'PRIVATE KEY' in upper and upper.find('-----END', begin) > begin
 
 
+def _format_url_part_replacement(finding: Finding, value: str, replacement: str) -> str:
+    """Keep the ':' before and the '@' after a URL password when the
+    finding includes them."""
+    if (
+        finding['type'] == 'pattern:connection string'
+        and finding.get('no_sweep')
+        and value.startswith(':')
+        and '@' in value
+    ):
+        return ':' + replacement + value[value.index('@') :]
+    return replacement
+
+
 def _replace_one(
     lines: list[str],
     finding: Finding,
@@ -336,6 +349,7 @@ def _replace_one(
     if takes_quotes:
         new_line = _replace_quoted(original, value, replacement, at)
     else:
+        replacement = _format_url_part_replacement(finding, value, replacement)
         new_line = original[:at] + replacement + original[at + len(value) :]
     if idx not in marker_lines:
         marker_lines[idx] = _holds_key_marker(original)
@@ -856,9 +870,18 @@ def _sweep_stray_copies(
     # only on its own line, where a second copy of the same URL can sit. A
     # file-wide sweep of it could hit an ordinary word in the code.
     line_values: dict[int, set[str]] = {}
+    url_part_by_line: dict[tuple[int, str], Finding] = {}
     for f in file_findings:
-        if f['full_value'] and f.get('no_sweep'):
-            line_values.setdefault(f['line'], set()).add(f['full_value'])
+        val = f['full_value']
+        if val and f.get('no_sweep'):
+            line_values.setdefault(f['line'], set()).add(val)
+            if (
+                val not in values
+                and f['type'] == 'pattern:connection string'
+                and val.startswith(':')
+                and '@' in val
+            ):
+                url_part_by_line.setdefault((f['line'], val), f)
     if not values and not line_values:
         return _SweepCounts()
 
@@ -944,10 +967,12 @@ def _sweep_stray_copies(
                 # as the scanner keeps it.
                 hashed.append(idx + 1)
                 continue
-            parts += (
-                line[pos : match.start()],
-                stray_for[match.group(0)] if stray_for is not None else stray,
-            )
+            m_val = match.group(0)
+            repl = stray_for[m_val] if stray_for is not None else stray
+            url_part = url_part_by_line.get((idx + 1, m_val))
+            if url_part is not None:
+                repl = _format_url_part_replacement(url_part, m_val, repl)
+            parts += (line[pos : match.start()], repl)
             pos = match.end()
             n += 1
         if not n:
