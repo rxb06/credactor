@@ -1351,10 +1351,15 @@ def _interactive_review_inner(
             f'and {config.mask_keep_end} trailing characters kept)'
         )
 
-    print(f'{"=" * 70}')
-    print(f'  INTERACTIVE REDACTION  --  {total} credential(s) found')
-    print(f"  Answer y to replace each value with '{replacement_desc}', n (or Enter) to skip.")
-    print(f'{"=" * 70}\n')
+    out = sys.stdout if (sys.stdout is not None and sys.stdout.isatty()) else sys.stderr
+
+    print(f'{"=" * 70}', file=out)
+    print(f'  INTERACTIVE REDACTION  --  {total} credential(s) found', file=out)
+    print(
+        f"  Answer y to replace each value with '{replacement_desc}', n (or Enter) to skip.",
+        file=out,
+    )
+    print(f'{"=" * 70}\n', file=out)
 
     # PA-04, SR-07: the type (an ingested one holds a report's label) and the
     # path can hold a secret.
@@ -1371,34 +1376,39 @@ def _interactive_review_inner(
         safe_type = masker.show_name(finding['type'])
         safe_masked = sanitize_for_display(masked)
 
-        print(f'  [{i}/{total}]  {safe_rel}  --  line {finding["line"]}')
-        print(f'  Type     : {safe_type}')
-        print(f'  Severity : {finding.get("severity", "medium")}')
-        print(f'  Value    : {safe_masked}')
-        print()
+        print(f'  [{i}/{total}]  {safe_rel}  --  line {finding["line"]}', file=out)
+        print(f'  Type     : {safe_type}', file=out)
+        print(f'  Severity : {finding.get("severity", "medium")}', file=out)
+        print(f'  Value    : {safe_masked}', file=out)
+        print(file=out)
 
         # SR-16: nothing to ask about a finding that must not be rewritten.
         if finding.get('refuse_reason'):
-            print(f'  -- Not rewritten: {sanitize_for_display(finding["refuse_reason"])}.\n')
+            print(
+                f'  -- Not rewritten: {sanitize_for_display(finding["refuse_reason"])}.\n',
+                file=out,
+            )
             skipped += 1
             continue
 
         while True:
             try:
-                answer = input('  Replace? [y/N]: ').strip().lower()
+                print('  Replace? [y/N]: ', end='', file=out, flush=True)
+                answer = input().strip().lower()
             except (KeyboardInterrupt, EOFError):
                 # Completes the already-approved adjudications only: pending
                 # and skipped findings' lines are preserved by construction.
                 unwritten = _run_final_sweeps()
                 print(
                     f'\n\n  Interrupted — {replaced} replacement(s) already '
-                    f'applied. No further changes will be made.'
+                    f'applied. No further changes will be made.',
+                    file=out,
                 )
                 if replaced and not config.no_backup and not config.secure_delete:
                     # Same invariant as the summary footer: under
                     # --secure-delete each .bak was wiped after its
                     # replacement, so there is nothing to point at.
-                    print('  .bak backups exist for modified files.')
+                    print('  .bak backups exist for modified files.', file=out)
                 _print_summary(replaced, skipped, total, config)
                 return total - replaced + unwritten
 
@@ -1416,19 +1426,19 @@ def _interactive_review_inner(
                 )
                 if ok:
                     backed_up_files.add(fpath)
-                    print('  -> Replaced.\n')
+                    print('  -> Replaced.\n', file=out)
                     replaced += 1
                     approved_by_file.setdefault(fpath, []).append(finding)
                 else:
-                    print('  -> Replacement failed -- skipping.\n')
+                    print('  -> Replacement failed -- skipping.\n', file=out)
                     skipped += 1
                 break
             elif answer in ('n', 'no', ''):
-                print('  -- Skipped.\n')
+                print('  -- Skipped.\n', file=out)
                 skipped += 1
                 break
             else:
-                print("  Please enter 'y' or 'n'.")
+                print("  Please enter 'y' or 'n'.", file=out)
 
     unwritten = _run_final_sweeps()
     _print_summary(replaced, skipped, total, config)

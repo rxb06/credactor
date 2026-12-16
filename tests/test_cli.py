@@ -1,12 +1,16 @@
 """Tests for CLI argument parsing and main entry point."""
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
+import select
+import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -361,7 +365,7 @@ class TestTtyGates:
         assert exc_info.value.code == 1
         with open(path) as f:
             assert self._KEY in f.read()
-        assert 'pass --yes' in capsys.readouterr().out
+        assert 'pass --yes' in capsys.readouterr().err
 
     def test_interactive_with_tty_redacts(self, make_file, monkeypatch):
         # Control: a real TTY (pty wrappers included) keeps working.
@@ -419,8 +423,8 @@ class TestNonTextFixAllStreamPurity:
         with pytest.raises(SystemExit) as exc_info:
             main(['--fix-all', '--yes', os.path.dirname(path)])
         assert exc_info.value.code == 0
-        out, _ = capsys.readouterr()
-        assert '--fix-all will modify' in out
+        out, err = capsys.readouterr()
+        assert '--fix-all will modify' in err
         assert 'Summary' in out
 
 
@@ -1696,6 +1700,7 @@ class TestExitCodeEdgeBranches:
         # it the TTY gate aborts first and 'n' is never read.
         path, key = self._make_secret(tmp_dir)
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
         with pytest.raises(SystemExit) as exc:
             main(['--fix-all', tmp_dir])
@@ -1733,6 +1738,7 @@ class TestScanJsonEndToEnd:
         # file-picker prompt is gone — the only prompt is Replace?.
         self._make_json_secret(tmp_dir)
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
         with pytest.raises(SystemExit) as exc:
             main(['--scan-json', tmp_dir])
@@ -2610,6 +2616,7 @@ class TestMaskConfirmationPrompt:
             return 'y'
 
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', _answer)
         with pytest.raises(SystemExit) as exc:
             main(['--replace-with', 'mask', '--fix-all', '--yes', tmp_dir])
@@ -2641,6 +2648,7 @@ class TestMaskConfirmationPrompt:
         src, token, _ = self._repo(tmp_dir)
         answers = iter(['y', 'y'])
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', lambda *_a: next(answers))
         with pytest.raises(SystemExit) as exc:
             main(['--replace-with', 'mask', '--fix-all', tmp_dir])
@@ -2658,6 +2666,7 @@ class TestMaskConfirmationPrompt:
         src, token, _ = self._repo(tmp_dir)
         before = Path(src).read_bytes()
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', lambda *_a: reply)
         with pytest.raises(SystemExit) as exc:
             main(['--replace-with', 'mask', '--fix-all', '--yes', tmp_dir])
@@ -2679,6 +2688,7 @@ class TestMaskConfirmationPrompt:
         src, _, _ = self._repo(tmp_dir)
         before = Path(src).read_bytes()
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
 
         def _raise(*_a):
             raise exc_cls()
@@ -2719,11 +2729,11 @@ class TestMaskConfirmationPrompt:
             with pytest.raises(SystemExit) as exc:
                 main(argv)
             assert exc.value.code == 1
-            out = capsys.readouterr().out
+            err = capsys.readouterr().err
             assert (
                 'Aborted: --replace-with mask asks for confirmation on every run and needs a '
                 'terminal. --yes does not answer it.'
-            ) in out
+            ) in err
             assert hashlib.sha256(Path(src).read_bytes()).hexdigest() == (
                 hashlib.sha256(before).hexdigest()
             )
@@ -2741,6 +2751,7 @@ class TestMaskConfirmationPrompt:
             return 'n'
 
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', _decline_mask)
         with pytest.raises(SystemExit) as exc:
             main(['--replace-with', 'mask', tmp_dir])
@@ -2800,6 +2811,7 @@ class TestMaskConfirmationPrompt:
     def test_warning_text_matches_tiers_and_keep_flags_c11(self, tmp_dir, monkeypatch, capsys):
         self._repo(tmp_dir)
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', lambda *_a: 'n')
         with pytest.raises(SystemExit) as exc:
             main(
@@ -3046,3 +3058,217 @@ class TestHiddenUrlPartCliRegression:
         assert '[REDACTED]' in err
         for run in self._runs3(pw):
             assert run not in err
+
+
+class TestMaskPromptStreamAndFlush:
+    """Prompts go to stderr when stdout is redirected, and type-ahead is flushed."""
+
+    def _repo(self, tmp_path: Path) -> tuple[Path, str]:
+        target_dir = tmp_path / 'repo'
+        target_dir.mkdir()
+        token = 'gh' + 'p_' + 'x9Kq2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2Ue4Io'
+        src = target_dir / 'app.py'
+        src.write_text(f'token = "{token}"\n', encoding='utf-8')
+        return src, token
+
+    @staticmethod
+    def _read_until(fd: int, marker: bytes, timeout: float = 10.0) -> tuple[bytes, bool]:
+        buf = bytearray()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                break
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if marker in buf:
+                return bytes(buf), True
+        return bytes(buf), marker in buf
+
+    @staticmethod
+    def _read_to_eof(fd: int, timeout: float = 10.0) -> bytes:
+        buf = bytearray()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                break
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    @staticmethod
+    def _drain_briefly(fd: int, delay: float = 0.15) -> bytes:
+        buf = bytearray()
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                break
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    @staticmethod
+    def _spawn_redirected_mask_pty(
+        target_dir: Path, out_file: Path, prefill: bytes
+    ) -> tuple[int, int]:
+        import pty
+
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        cmd = (
+            f'{shlex.quote(sys.executable)} -m credactor --fix-all '
+            f'--replace-with mask --no-backup {shlex.quote(str(target_dir))} '
+            f'> {shlex.quote(str(out_file))}'
+        )
+        pid, master_fd = pty.fork()
+        if pid == 0:
+            try:
+                os.environ['PYTHONPATH'] = repo_root
+                os.execvp('sh', ['sh', '-c', cmd])
+            except BaseException:
+                os._exit(127)
+        os.write(master_fd, prefill)
+        return pid, master_fd
+
+    @staticmethod
+    def _cleanup_pty(pid: int, master_fd: int) -> None:
+        with contextlib.suppress(OSError):
+            os.close(master_fd)
+        with contextlib.suppress(ChildProcessError):
+            waited, _ = os.waitpid(pid, os.WNOHANG)
+            if waited == 0:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, 9)
+                os.waitpid(pid, 0)
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX pty test')
+    def test_pty_redirected_stdout_discards_typeahead_and_aborts_on_n(self, tmp_path):
+        src, _ = self._repo(tmp_path)
+        before = src.read_bytes()
+        out_file = tmp_path / 'report.txt'
+        pid, master_fd = self._spawn_redirected_mask_pty(src.parent, out_file, b'y\ny\n')
+        try:
+            pty_out, found = self._read_until(
+                master_fd, b'Keep these fragments in the files? [y/N]: '
+            )
+            assert found, f'Mask prompt missing from pty stderr: {pty_out!r}'
+            pty_extra = self._drain_briefly(master_fd)
+            combined_so_far = pty_out + pty_extra
+            assert b'Proceed?' not in combined_so_far
+            assert b'Aborted' not in combined_so_far
+            assert os.waitpid(pid, os.WNOHANG) == (0, 0)
+
+            os.write(master_fd, b'n\n')
+            pty_rest = self._read_to_eof(master_fd)
+            _, status = os.waitpid(pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 1
+
+            full_pty = (combined_so_far + pty_rest).decode('utf-8', errors='replace')
+            assert 'WARNING: mask mode does not fully redact.' in full_pty
+            assert 'Keep these fragments in the files? [y/N]:' in full_pty
+            assert 'Aborted. No files were changed.' in full_pty
+
+            report_text = out_file.read_text(encoding='utf-8')
+            assert 'WARNING: mask mode does not fully redact.' not in report_text
+            assert 'Keep these fragments in the files? [y/N]:' not in report_text
+            assert src.read_bytes() == before
+        finally:
+            self._cleanup_pty(pid, master_fd)
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX pty test')
+    def test_pty_redirected_stdout_discards_typeahead_and_succeeds_on_yy(self, tmp_path):
+        src, token = self._repo(tmp_path)
+        out_file = tmp_path / 'report.txt'
+        pid, master_fd = self._spawn_redirected_mask_pty(src.parent, out_file, b'y\ny\n')
+        try:
+            pty_out, found_mask = self._read_until(
+                master_fd, b'Keep these fragments in the files? [y/N]: '
+            )
+            assert found_mask, f'Mask prompt missing from pty stderr: {pty_out!r}'
+            pty_extra = self._drain_briefly(master_fd)
+            assert b'Proceed?' not in (pty_out + pty_extra)
+            assert os.waitpid(pid, os.WNOHANG) == (0, 0)
+
+            os.write(master_fd, b'y\n')
+            pty_mid, found_proceed = self._read_until(master_fd, b'Proceed? [y/N]: ')
+            assert found_proceed, f'Proceed prompt missing from pty stderr: {pty_mid!r}'
+
+            os.write(master_fd, b'y\n')
+            pty_rest = self._read_to_eof(master_fd)
+            _, status = os.waitpid(pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0
+
+            full_pty = (pty_out + pty_extra + pty_mid + pty_rest).decode('utf-8', errors='replace')
+            assert 'WARNING: mask mode does not fully redact.' in full_pty
+            assert 'Keep these fragments in the files? [y/N]:' in full_pty
+            assert 'Proceed? [y/N]:' in full_pty
+
+            report_text = out_file.read_text(encoding='utf-8')
+            assert 'Summary:' in report_text
+            assert 'WARNING: mask mode does not fully redact.' not in report_text
+            assert 'Keep these fragments in the files? [y/N]:' not in report_text
+            assert 'Proceed? [y/N]:' not in report_text
+            assert token not in src.read_text(encoding='utf-8')
+        finally:
+            self._cleanup_pty(pid, master_fd)
+
+    def test_interactive_redirected_stdout_sends_prompts_to_stderr(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        src, token = self._repo(tmp_path)
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: False)
+        monkeypatch.setattr('builtins.input', lambda *_a: 'y')
+        with pytest.raises(SystemExit) as exc:
+            main(['--no-backup', str(src.parent)])
+        assert exc.value.code == 0
+        captured = capsys.readouterr()
+        assert 'INTERACTIVE REDACTION' in captured.err
+        assert 'Replace? [y/N]: ' in captured.err
+        assert '-> Replaced.' in captured.err
+        assert 'INTERACTIVE REDACTION' not in captured.out
+        assert 'Replace? [y/N]:' not in captured.out
+        assert 'Summary:' in captured.out
+        assert token not in src.read_text(encoding='utf-8')
+
+    @pytest.mark.parametrize('fmt', ['json', 'sarif'])
+    def test_non_text_fix_all_mask_stdout_is_valid_json(self, tmp_path, monkeypatch, capsys, fmt):
+        src, token = self._repo(tmp_path)
+        answers = iter(['y', 'y'])
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda *_a: next(answers))
+        with pytest.raises(SystemExit) as exc:
+            main(['-f', fmt, '--fix-all', '--replace-with', 'mask', '--no-backup', str(src.parent)])
+        assert exc.value.code == 0
+        captured = capsys.readouterr()
+        parsed = json.loads(captured.out)
+        assert isinstance(parsed, dict)
+        assert 'WARNING: mask mode does not fully redact.' in captured.err
+        assert 'Keep these fragments in the files? [y/N]:' in captured.err
+        assert 'Proceed? [y/N]:' in captured.err
+        assert token not in src.read_text(encoding='utf-8')

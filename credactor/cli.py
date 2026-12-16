@@ -5,12 +5,13 @@ CLI entry point using argparse.
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import sys
 import traceback
 from collections.abc import Callable
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, TextIO
 
 from . import __version__
 from ._log import configure as _configure_log
@@ -506,11 +507,39 @@ def _validate_mask_flags(args: argparse.Namespace, config: Config) -> None:
         logger.warning('--replace-with mask has no effect in a read-only run.')
 
 
+def _prompt_stream(config: Config) -> TextIO:
+    """Return stdout for interactive text runs on a TTY, stderr otherwise."""
+    if config.output_format == 'text' and sys.stdout is not None and sys.stdout.isatty():
+        return sys.stdout
+    return sys.stderr
+
+
+def _flush_stdin() -> None:
+    """Discard buffered type-ahead from stdin before a safety prompt."""
+    if sys.stdin is None:
+        return
+    if sys.platform == 'win32':
+        try:
+            import msvcrt
+
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+        except (ImportError, OSError):
+            pass
+        return
+    try:
+        import termios
+
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except (ImportError, OSError, AttributeError, io.UnsupportedOperation):
+        pass
+
+
 def _confirm_mask(config: Config) -> None:
     """Show the mask-mode warning and require terminal confirmation (D13)."""
     if config.replace_mode != 'mask':
         return
-    out = sys.stdout if config.output_format == 'text' else sys.stderr
+    out = _prompt_stream(config)
     rows = [
         (
             f'{lo} characters or more'
@@ -549,6 +578,8 @@ def _confirm_mask(config: Config) -> None:
         )
         sys.exit(1)
     try:
+        out.flush()
+        _flush_stdin()
         print('  Keep these fragments in the files? [y/N]: ', end='', file=out, flush=True)
         answer = input().strip().lower()
     except (KeyboardInterrupt, EOFError):
@@ -639,9 +670,9 @@ def _handle_fix_all(
     findings: list[Finding], target: str, config: Config, allowlist: AllowList
 ) -> int:
     """Confirm with the user and run ``fix_all``. Returns unresolved count."""
-    # With -f json/sarif the report on stdout must stay a single parseable
-    # document, so every human-facing line here goes to stderr instead.
-    out = sys.stdout if config.output_format == 'text' else sys.stderr
+    # With -f json/sarif or redirected stdout the report on stdout must stay
+    # clean, so interactive prompts go to stderr instead.
+    out = _prompt_stream(config)
     by_file = group_by_file(findings)
     print(
         f'\n  --fix-all will modify {len(by_file)} file(s) with {len(findings)} replacement(s).',

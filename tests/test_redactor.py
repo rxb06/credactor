@@ -1003,9 +1003,9 @@ class TestSummaryBackupFooter:
             os.path.dirname(p1),
             Config(no_backup=False, secure_delete=True),
         )
-        out = capsys.readouterr().out
-        assert 'Interrupted' in out
-        assert '.bak backups exist' not in out
+        captured = capsys.readouterr()
+        assert 'Interrupted' in captured.err
+        assert '.bak backups exist' not in captured.out + captured.err
         assert not os.path.exists(p1 + '.bak')
 
 
@@ -1082,9 +1082,9 @@ class TestInteractiveReview:
             assert _AWS_KEY not in f.read()  # 'y': applied before ^C
         with open(p3) as f:
             assert _AWS_KEY in f.read()  # interrupted finding untouched
-        out = capsys.readouterr().out
-        assert 'Interrupted' in out
-        assert 'replacement(s) already applied' in out
+        err = capsys.readouterr().err
+        assert 'Interrupted' in err
+        assert 'replacement(s) already applied' in err
 
     def test_invalid_answer_reprompts(self, make_file, monkeypatch, capsys):
         path = make_file('app.py', f'api_key = "{_AWS_KEY}"\n')
@@ -1094,7 +1094,7 @@ class TestInteractiveReview:
             [_mk_finding(path, _AWS_KEY)], os.path.dirname(path), self._cfg()
         )
         assert unresolved == 0
-        assert "Please enter 'y' or 'n'." in capsys.readouterr().out
+        assert "Please enter 'y' or 'n'." in capsys.readouterr().err
 
     def test_failed_replacement_counts_as_unresolved(self, make_file, monkeypatch, capsys):
         # full_value not on the line -> replace_single fails -> stays unresolved.
@@ -1103,7 +1103,7 @@ class TestInteractiveReview:
         monkeypatch.setattr('builtins.input', lambda *a: 'y')
         unresolved = interactive_review([stale], os.path.dirname(path), self._cfg())
         assert unresolved == 1
-        assert 'Replacement failed' in capsys.readouterr().out
+        assert 'Replacement failed' in capsys.readouterr().err
 
 
 class TestWritePathSafety:
@@ -2752,7 +2752,12 @@ class TestGuardPins:
         with open(path, 'rb') as fh:
             assert fh.read() == original
 
-    def test_interactive_prompt_masks_every_value(self, make_file, monkeypatch, capsys):
+    @pytest.mark.parametrize(
+        'stdout_is_tty', [True, False], ids=['stdout_tty', 'stdout_redirected']
+    )
+    def test_interactive_prompt_masks_every_value(
+        self, make_file, monkeypatch, capsys, stdout_is_tty
+    ):
         # PA-02: every prompt shows only the masked value, never the secret, on
         # either stream. The findings carry realistic raw and value_preview
         # fields (both hold the plaintext), and the fake input echoes its prompt
@@ -2773,13 +2778,23 @@ class TestGuardPins:
             return 'n'
 
         monkeypatch.setattr('builtins.input', fake_input)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: stdout_is_tty)
         interactive_review(findings, os.path.dirname(path), Config(no_backup=True))
         captured = capsys.readouterr()
+        both = captured.out + captured.err
+        prompt_stream = captured.out if stdout_is_tty else captured.err
+        assert '\x1b' not in both
+        assert not [ln for ln in both.split('\n') if ln.lstrip().startswith('::') or '##[' in ln]
         for value in (_AWS_KEY, _PASSWORD):
-            assert value not in captured.out + captured.err
-            assert f'  Value    : {value[:4]}[REDACTED]\n' in captured.out
+            assert value not in both
+            assert f'  Value    : {value[:4]}[REDACTED]\n' in prompt_stream
 
-    def test_interactive_prompt_masks_a_secret_in_the_type(self, make_file, monkeypatch, capsys):
+    @pytest.mark.parametrize(
+        'stdout_is_tty', [True, False], ids=['stdout_tty', 'stdout_redirected']
+    )
+    def test_interactive_prompt_masks_a_secret_in_the_type(
+        self, make_file, monkeypatch, capsys, stdout_is_tty
+    ):
         # PA-04: an ingested type carries a report-controlled label, which can
         # hold a secret, this finding's or another one's.
         path = make_file('labels.py', f'api_key = "{_AWS_KEY}"\npassword = "{_PASSWORD}"\n')
@@ -2788,28 +2803,46 @@ class TestGuardPins:
             _mk_finding(path, _PASSWORD, f'external:gitleaks:rule-{_AWS_KEY}', line=2),
         ]
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: stdout_is_tty)
         interactive_review(findings, os.path.dirname(path), Config(no_backup=True))
-        out = capsys.readouterr().out
+        captured = capsys.readouterr()
+        both = captured.out + captured.err
+        prompt_stream = captured.out if stdout_is_tty else captured.err
+        assert '\x1b' not in both
+        assert not [ln for ln in both.split('\n') if ln.lstrip().startswith('::') or '##[' in ln]
         for value in (_AWS_KEY, _PASSWORD):
-            assert value not in out
-        assert f'  Type     : external:gitleaks:{_PASSWORD[:4]}[REDACTED]\n' in out
-        assert f'  Type     : external:gitleaks:rule-{_AWS_KEY[:4]}[REDACTED]\n' in out
+            assert value not in both
+        assert f'  Type     : external:gitleaks:{_PASSWORD[:4]}[REDACTED]\n' in prompt_stream
+        assert f'  Type     : external:gitleaks:rule-{_AWS_KEY[:4]}[REDACTED]\n' in prompt_stream
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='Windows file names cannot hold these')
-    def test_interactive_prompt_sanitizes_paths(self, tmp_path, monkeypatch, capsys):
+    @pytest.mark.parametrize(
+        'stdout_is_tty', [True, False], ids=['stdout_tty', 'stdout_redirected']
+    )
+    def test_interactive_prompt_sanitizes_paths(self, tmp_path, monkeypatch, capsys, stdout_is_tty):
         # SR-06: the prompt prints the path; a name can carry a line break and
         # a CI workflow command.
         path = tmp_path / 'x\n::error::y ##[warning]z.py'
         path.write_text(f'api_key = "{_AWS_KEY}"\n', encoding='utf-8')
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: stdout_is_tty)
         interactive_review(
             [_mk_finding(str(path), _AWS_KEY)], str(tmp_path), Config(no_backup=True)
         )
-        out = capsys.readouterr().out
-        assert '  [1/1]  x?::error::y #?[warning]z.py  --  line 1\n' in out
-        assert not [ln for ln in out.split('\n') if ln.lstrip().startswith('::') or '##[' in ln]
+        captured = capsys.readouterr()
+        both = captured.out + captured.err
+        prompt_stream = captured.out if stdout_is_tty else captured.err
+        assert _AWS_KEY not in both
+        assert '\x1b' not in both
+        assert not [ln for ln in both.split('\n') if ln.lstrip().startswith('::') or '##[' in ln]
+        assert '  [1/1]  x?::error::y #?[warning]z.py  --  line 1\n' in prompt_stream
 
-    def test_interactive_prompt_masks_a_secret_in_the_path(self, tmp_path, monkeypatch, capsys):
+    @pytest.mark.parametrize(
+        'stdout_is_tty', [True, False], ids=['stdout_tty', 'stdout_redirected']
+    )
+    def test_interactive_prompt_masks_a_secret_in_the_path(
+        self, tmp_path, monkeypatch, capsys, stdout_is_tty
+    ):
         # SR-07: a secret in a file or directory name is masked in the prompt.
         path = tmp_path / _AWS_KEY / 'app.py'
         path.parent.mkdir()
@@ -2819,14 +2852,23 @@ class TestGuardPins:
             _mk_finding(str(tmp_path / 'other.py'), _AWS_KEY),
         ]
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: stdout_is_tty)
         interactive_review(findings, str(tmp_path), Config(no_backup=True))
-        out = capsys.readouterr().out
-        assert _AWS_KEY not in out
-        assert f'  [1/2]  {os.path.join("AKIA[REDACTED]", "app.py")}  --  line 1\n' in out
+        captured = capsys.readouterr()
+        both = captured.out + captured.err
+        prompt_stream = captured.out if stdout_is_tty else captured.err
+        assert _AWS_KEY not in both
+        assert _PASSWORD not in both
+        assert '\x1b' not in both
+        assert not [ln for ln in both.split('\n') if ln.lstrip().startswith('::') or '##[' in ln]
+        assert f'  [1/2]  {os.path.join("AKIA[REDACTED]", "app.py")}  --  line 1\n' in prompt_stream
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='Windows file names cannot hold ESC')
+    @pytest.mark.parametrize(
+        'stdout_is_tty', [True, False], ids=['stdout_tty', 'stdout_redirected']
+    )
     def test_interactive_prompt_masks_a_value_split_by_an_escape(
-        self, tmp_path, monkeypatch, capsys
+        self, tmp_path, monkeypatch, capsys, stdout_is_tty
     ):
         # The escape is removed for display, which joins the two halves.
         path = tmp_path / (_AWS_KEY[:8] + '\x1b[0m' + _AWS_KEY[8:] + '.py')
@@ -2836,8 +2878,16 @@ class TestGuardPins:
             _mk_finding(str(tmp_path / 'other.py'), _AWS_KEY),
         ]
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: stdout_is_tty)
         interactive_review(findings, str(tmp_path), Config(no_backup=True))
-        assert _AWS_KEY not in capsys.readouterr().out
+        captured = capsys.readouterr()
+        both = captured.out + captured.err
+        prompt_stream = captured.out if stdout_is_tty else captured.err
+        assert _AWS_KEY not in both
+        assert _PASSWORD not in both
+        assert '\x1b' not in both
+        assert not [ln for ln in both.split('\n') if ln.lstrip().startswith('::') or '##[' in ln]
+        assert '  [1/2]  AKIA[REDACTED].py  --  line 1\n' in prompt_stream
 
     def test_nothing_under_git_is_rewritten_even_unmarked(self, tmp_path):
         # SR-16, for library callers that pass a finding in without the ingest
@@ -2866,6 +2916,7 @@ class TestGuardPins:
         finding = _mk_finding(path, _AWS_KEY)
         finding['refuse_reason'] = 'the path is inside .git'
         monkeypatch.setattr('builtins.input', lambda *a: pytest.fail('prompted'))
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         assert interactive_review([finding], os.path.dirname(path), Config(no_backup=True)) == 1
         out = capsys.readouterr().out
         assert '-- Not rewritten: the path is inside .git.' in out
@@ -2882,6 +2933,7 @@ class TestGuardPins:
         path = make_file('esc.xml', f'<add key="Password" value="{value}" />\n')
         finding = _mk_finding(path, value, 'xml-attr:\x1b[31mPassword')
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         interactive_review([finding], os.path.dirname(path), Config(no_backup=True))
         assert '\x1b' not in capsys.readouterr().out
 
@@ -3031,6 +3083,7 @@ class TestMaskModeRedactor:
         cfg = Config(replace_mode='mask', mask_keep_start=2, mask_keep_end=3, no_backup=True)
         answers = iter(['y', 'n'])
         monkeypatch.setattr('builtins.input', lambda *_a: next(answers))
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         unresolved = interactive_review(findings, os.path.dirname(path), cfg)
         assert unresolved == 1
         out = capsys.readouterr()
@@ -4315,10 +4368,12 @@ class TestHiddenUrlPartRedactorRegression:
         ]
         monkeypatch.setattr('builtins.input', lambda *_a: 'n')
         interactive_review(findings, str(tmp_path), Config(no_backup=True))
-        out = capsys.readouterr().out
+        captured = capsys.readouterr()
+        assert '[REDACTED]' in captured.err
+        combined = captured.out + captured.err
         for run in self._runs3(pw):
-            assert run not in out
-        assert f'zz{pw[:2]}' not in out
+            assert run not in combined
+        assert f'zz{pw[:2]}' not in combined
 
     def test_interactive_review_dedup_preserves_hidden(self, tmp_path, monkeypatch, capsys):
         pw = self._pw()
@@ -4328,9 +4383,11 @@ class TestHiddenUrlPartRedactorRegression:
         dup = _mk_finding(app, pw, ftype='variable:DB_PASS', line=1)
         monkeypatch.setattr('builtins.input', lambda *_a: 'n')
         interactive_review([part, dup], str(tmp_path), Config(no_backup=True))
-        out = capsys.readouterr().out
+        captured = capsys.readouterr()
+        assert '[REDACTED]' in captured.err
+        combined = captured.out + captured.err
         for run in self._runs3(pw):
-            assert run not in out
+            assert run not in combined
 
     def test_fix_all_stderr_warnings_mask_hidden_dir(self, tmp_path, capsys):
         from credactor._log import configure as _configure_log
