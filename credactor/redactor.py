@@ -237,6 +237,68 @@ def _inside_literal(line: str, pos: int) -> bool:
     return bool(open_quote)
 
 
+def _is_shell_or_env_file(filepath: str) -> bool:
+    """Whether *filepath* is a shell script or dotenv file."""
+    path = Path(filepath)
+    if path.suffix.lower() in ('.sh', '.bash', '.env'):
+        return True
+    name = path.name.lower()
+    return name in ('.env', 'env') or name.startswith(('.env.', '.env-'))
+
+
+def _single_quote_span(line: str, pos: int) -> tuple[int, int] | None:
+    """Return the enclosing ``(start, end)`` indices of a closed single-quoted
+    region containing *pos* on *line*, or None.
+
+    Scans left-to-right using POSIX shell quoting rules: backslashes escape the
+    next character outside single quotes and inside double quotes, while inside
+    single quotes every character until the closing ``'`` is literal.
+    """
+    state = ''
+    sq_start = -1
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if state == "'":
+            if ch == "'":
+                if sq_start < pos < i:
+                    return (sq_start, i)
+                state = ''
+            i += 1
+            continue
+        if ch == '\\':
+            i += 2
+            continue
+        if state == '"':
+            if ch == '"':
+                state = ''
+        elif ch == "'":
+            state = "'"
+            sq_start = i
+        elif ch == '"':
+            state = '"'
+        i += 1
+    return None
+
+
+def _replace_env_in_shell(original: str, value: str, replacement: str, at: int) -> str:
+    """Insert an env placeholder into a shell or dotenv line.
+
+    POSIX single quotes suppress ``${VAR}`` expansion, so a standalone
+    single-quoted secret is rewritten with double quotes around the placeholder.
+    A secret embedded inside a larger single-quoted string uses the sentinel so
+    surrounding literal text keeps its single-quoted semantics.
+    """
+    span = _single_quote_span(original, at)
+    if span is None:
+        return original[:at] + replacement + original[at + len(value) :]
+    qs, qe = span
+    if qs == at - 1 and qe == at + len(value):
+        return original[:qs] + '"' + replacement + '"' + original[qe + 1 :]
+    return original[:at] + DEFAULT_REPLACEMENT + original[at + len(value) :]
+
+
 def _value_position(line: str, finding: Finding) -> int | None:
     """Where on *line* the finding's value is replaced, or None.
 
@@ -349,6 +411,12 @@ def _replace_one(
         replacement, takes_quotes = DEFAULT_REPLACEMENT, False
     if takes_quotes:
         new_line = _replace_quoted(original, value, replacement, at)
+    elif (
+        config.replace_mode == 'env'
+        and replacement.startswith('${')
+        and _is_shell_or_env_file(filepath)
+    ):
+        new_line = _replace_env_in_shell(original, value, replacement, at)
     else:
         replacement = _format_url_part_replacement(finding, value, replacement)
         new_line = original[:at] + replacement + original[at + len(value) :]

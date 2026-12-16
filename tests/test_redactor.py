@@ -8,6 +8,7 @@ import random
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -4496,3 +4497,155 @@ class TestHiddenUrlPartRedactorRegression:
         assert '[REDACTED]' in err4
         for run in self._runs3(pw):
             assert run not in err4
+
+
+class TestShellAndEnvSingleQuoteEnvMode:
+    """Env-mode replacements inside single quotes in shell and dotenv files."""
+
+    @staticmethod
+    def _build_tokens() -> dict[str, str]:
+        rng = random.Random(202604)
+        alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+        hexchars = '0123456789abcdef'
+        return {
+            'vault': 'hv' + 's.' + ''.join(rng.choices(alnum, k=96)),
+            'groq_sq': 'gs' + 'k_' + ''.join(rng.choices(alnum, k=52)),
+            'groq_dq': 'gs' + 'k_' + ''.join(rng.choices(alnum, k=52)),
+            'databricks': 'da' + 'pi' + ''.join(rng.choices(hexchars, k=32)),
+            'vercel': 'vc' + 'p_' + ''.join(rng.choices(alnum, k=56)),
+            'github': 'gh' + 'p_' + ''.join(rng.choices(alnum, k=36)),
+        }
+
+    @staticmethod
+    def _fixture_text(tokens: dict[str, str]) -> str:
+        return (
+            f"export SETTING='{tokens['vault']}'\n"
+            f"TOKEN='{tokens['groq_sq']}'\n"
+            f'SETTING2="{tokens["groq_dq"]}"\n'
+            f'SETTING3={tokens["databricks"]}\n'
+            f"SETTING4='{tokens['vercel']}'\n"
+            f"HEADER='Bearer {tokens['github']}'\n"
+        )
+
+    @staticmethod
+    def _expected_text() -> str:
+        return (
+            'export SETTING="${VAULT_TOKEN}"\n'
+            'TOKEN="${GROQ_API_KEY}"\n'
+            'SETTING2="${GROQ_API_KEY}"\n'
+            'SETTING3=${DATABRICKS_TOKEN}\n'
+            'SETTING4="${VERCEL_TOKEN}"\n'
+            "HEADER='Bearer REDACTED_BY_CREDACTOR'\n"
+        )
+
+    @pytest.mark.parametrize('filename', ['deploy.sh', 'setup.bash', '.env', '.env.local'])
+    def test_single_quoted_env_replacements_and_rescan(self, tmp_path, filename):
+        tokens = self._build_tokens()
+        path = tmp_path / filename
+        path.write_text(self._fixture_text(tokens), encoding='utf-8')
+
+        cfg = Config(no_backup=True, replace_mode='env')
+        findings = scan_file(str(path), config=cfg)
+        assert len(findings) == 6
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+
+        after = path.read_text(encoding='utf-8')
+        assert after == self._expected_text()
+        assert "'${" not in after
+        for secret in tokens.values():
+            assert secret not in after
+            for i in range(0, len(secret) - 7, 4):
+                assert secret[i : i + 8] not in after
+        assert scan_file(str(path), config=Config()) == []
+
+    @pytest.mark.skipif(shutil.which('bash') is None, reason='bash not available')
+    def test_rewritten_shell_and_env_parse_and_expand_in_bash(self, tmp_path):
+        tokens = self._build_tokens()
+        sh_path = tmp_path / 'deploy.sh'
+        env_path = tmp_path / '.env'
+        sh_path.write_text(self._fixture_text(tokens), encoding='utf-8')
+        env_path.write_text(self._fixture_text(tokens), encoding='utf-8')
+
+        cfg = Config(no_backup=True, replace_mode='env')
+        for path in (sh_path, env_path):
+            findings = scan_file(str(path), config=cfg)
+            assert len(findings) == 6
+            assert fix_all(findings, str(tmp_path), cfg) == 0
+
+        for path in (sh_path, env_path):
+            syntax = subprocess.run(
+                ['bash', '-n', str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert syntax.returncode == 0, syntax.stderr
+
+        expanded = subprocess.run(
+            [
+                'bash',
+                '-c',
+                'VAULT_TOKEN=expanded_ok; source "$1"; printf "%s" "$SETTING"',
+                '_',
+                str(sh_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert expanded.returncode == 0, expanded.stderr
+        assert expanded.stdout == 'expanded_ok'
+
+    def test_quote_edge_cases_in_shell_env_mode(self, tmp_path):
+        tokens = self._build_tokens()
+        path = tmp_path / 'edge.sh'
+        path.write_text(
+            f"echo \\' ; SETTING='{tokens['vault']}'\n"
+            f"MSG=\"don't\" ; SETTING4='{tokens['vercel']}'\n"
+            f"NOTE='literal\\' ; TOKEN='{tokens['groq_sq']}'\n"
+            f'HDR="Bearer \'{tokens["github"]}\'"\n',
+            encoding='utf-8',
+        )
+
+        cfg = Config(no_backup=True, replace_mode='env')
+        findings = scan_file(str(path), config=cfg)
+        assert len(findings) == 4
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+
+        after = path.read_text(encoding='utf-8')
+        assert after == (
+            'echo \\\' ; SETTING="${VAULT_TOKEN}"\n'
+            'MSG="don\'t" ; SETTING4="${VERCEL_TOKEN}"\n'
+            'NOTE=\'literal\\\' ; TOKEN="${GROQ_API_KEY}"\n'
+            'HDR="Bearer \'${GITHUB_TOKEN}\'"\n'
+        )
+        assert scan_file(str(path), config=Config()) == []
+
+    def test_shell_and_env_file_matcher(self):
+        from credactor.redactor import _is_shell_or_env_file
+
+        for matched in (
+            'deploy.sh',
+            'DEPLOY.SH',
+            'init.bash',
+            'app.env',
+            '.env',
+            'env',
+            '.env.local',
+            '.env-production',
+            'config/.ENV.staging',
+        ):
+            assert _is_shell_or_env_file(matched)
+        for unmatched in ('config.yaml', 'app.py', 'settings.ini', 'dotenv.txt'):
+            assert not _is_shell_or_env_file(unmatched)
+
+    def test_non_shell_file_keeps_single_quoted_placeholder(self, tmp_path):
+        tokens = self._build_tokens()
+        path = tmp_path / 'config.yaml'
+        path.write_text(f"token: '{tokens['vault']}'\n", encoding='utf-8')
+
+        cfg = Config(no_backup=True, replace_mode='env')
+        findings = scan_file(str(path), config=cfg)
+        assert len(findings) == 1
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        assert path.read_text(encoding='utf-8') == "token: '${VAULT_TOKEN}'\n"
