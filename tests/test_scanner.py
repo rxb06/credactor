@@ -1869,3 +1869,201 @@ class TestMultilineOpeningLineAndInnerSecret:
         text = path.read_text(encoding='utf-8')
         assert ghp not in text and hex40 not in text
         assert scan_file(str(path), config=cfg) == []
+
+
+class TestUrlPlaceholderPasswordAndQueryParts:
+    """URLs whose password is a placeholder, a redaction marker or allowlisted stay clean unless
+    an unredacted secret query parameter remains."""
+
+    @pytest.mark.parametrize(
+        'placeholder',
+        ['REDACTED_BY_CREDACTOR', '${DB_PASS}', 'XXXX....XXXX'],
+    )
+    @pytest.mark.parametrize(
+        'template',
+        [
+            'U = "https://user:{pw}@example.com/api"\n',
+            'DATABASE_URL = "postgres://user:{pw}@example.com/db"\n',
+            '<add database_url="postgres://user:{pw}@example.com/db" />\n',
+            'DOC = """\npostgres://user:{pw}@example.com/db\n"""\n',
+        ],
+    )
+    def test_placeholder_password_url_is_not_reported(self, tmp_path, placeholder, template):
+        path = tmp_path / 'a.py'
+        path.write_text(template.format(pw=placeholder), encoding='utf-8')
+        assert scan_file(str(path), config=Config()) == []
+
+    @pytest.mark.parametrize(
+        'placeholder',
+        ['REDACTED_BY_CREDACTOR', '${DB_PASS}', 'XXXX....XXXX'],
+    )
+    @pytest.mark.parametrize(
+        'template',
+        [
+            'U = "https://user:{pw}@example.com/api?client_secret={sec}"\n',
+            'DATABASE_URL = "https://user:{pw}@example.com/api?client_secret={sec}"\n',
+            'DOC = """\nhttps://user:{pw}@example.com/api?client_secret={sec}\n"""\n',
+        ],
+    )
+    def test_placeholder_password_still_reports_unredacted_client_secret(
+        self, tmp_path, placeholder, template
+    ):
+        sec = 'xK9mL2vQ7nR5pT8w'
+        path = tmp_path / 'a.py'
+        path.write_text(template.format(pw=placeholder, sec=sec), encoding='utf-8')
+        findings = scan_file(str(path), config=Config())
+        assert len(findings) == 1
+        assert findings[0]['full_value'] == sec
+
+    def test_custom_replacement_password_is_placeholder(self, tmp_path):
+        sec = 'xK9mL2vQ7nR5pT8w'
+        cfg = Config(custom_replacement='MYREPL')
+        clean_path = tmp_path / 'clean.py'
+        clean_path.write_text(
+            'DATABASE_URL = "postgres://user:MYREPL@example.com/db?token=MYREPL"\n',
+            encoding='utf-8',
+        )
+        assert scan_file(str(clean_path), config=cfg) == []
+
+        dirty_path = tmp_path / 'dirty.py'
+        dirty_path.write_text(
+            f'U = "https://user:MYREPL@example.com/api?client_secret={sec}"\n',
+            encoding='utf-8',
+        )
+        findings = scan_file(str(dirty_path), config=cfg)
+        assert [f['full_value'] for f in findings] == [sec]
+
+    def test_allowlisted_url_password_with_redacted_token_is_clean(
+        self, tmp_path, credactor_caplog
+    ):
+        from credactor.suppressions import AllowList
+
+        pw = 'allowlistedPw99'
+        (tmp_path / '.credactorignore').write_text(f'value:{pw}\n', encoding='utf-8')
+        allow = AllowList(str(tmp_path))
+        path = tmp_path / 'a.py'
+        path.write_text(
+            f'U = "postgres://app:{pw}@db.example.com/app?token=REDACTED_BY_CREDACTOR"\n'
+            f'DATABASE_URL = "postgres://app:{pw}@db.example.com/app?token=REDACTED_BY_CREDACTOR"\n'
+            f'DOC = """\npostgres://app:{pw}@db.example.com/app?token=REDACTED_BY_CREDACTOR\n"""\n',
+            encoding='utf-8',
+        )
+        assert scan_file(str(path), config=Config(), allowlist=allow) == []
+        assert 'suppressed by allowlist' in credactor_caplog.text
+
+    @pytest.mark.parametrize(
+        ('template', 'expected_in_value'),
+        [
+            ('U = "https://user:{pw}@example.com/api"\n', True),
+            ('DATABASE_URL = "postgres://admin:{pw}@db.example.com/app"\n', True),
+            (
+                'U = "https://user:REDACTED_BY_CREDACTOR@example.com/api?client_secret={pw}"\n',
+                True,
+            ),
+        ],
+        ids=['bare_url', 'database_url', 'query_behind_placeholder'],
+    )
+    def test_dollar_prefixed_high_entropy_password_is_reported(
+        self, tmp_path, template, expected_in_value
+    ):
+        pw = '$' + 'Xk9mL2vQ' + '7nR5pT8w'
+        path = tmp_path / 'a.py'
+        path.write_text(template.format(pw=pw), encoding='utf-8')
+        findings = scan_file(str(path), config=Config())
+        assert len(findings) == 1
+        assert (pw in findings[0]['full_value']) is expected_in_value
+
+    @pytest.mark.parametrize(
+        'wrap',
+        [
+            lambda s: '{{' + s + '}}',
+            lambda s: '${{' + s + '}}',
+        ],
+        ids=['double_brace', 'dollar_double_brace'],
+    )
+    def test_template_wrapped_high_entropy_url_password_is_reported(self, tmp_path, wrap):
+        inner = 'Xk9mL2vQ' + '7nR5pT8w'
+        pw = wrap(inner)
+        path = tmp_path / 'a.py'
+        path.write_text(f'U = "https://user:{pw}@example.com/api"\n', encoding='utf-8')
+        findings = scan_file(str(path), config=Config())
+        assert len(findings) == 1
+        assert pw in findings[0]['full_value']
+
+    @pytest.mark.parametrize(
+        'raw_pw',
+        [
+            '{{ ' + 'Xk9mL2vQ' + '7nR5pT8w' + ' }}',
+            '${{ ' + 'Xk9mL2vQ' + '7nR5pT8w' + ' }}',
+        ],
+        ids=['spaced_double_brace', 'spaced_dollar_double_brace'],
+    )
+    def test_spaced_template_high_entropy_value_is_not_placeholder(self, raw_pw):
+        from credactor.scanner import _is_url_password_placeholder, _make_accept_part
+
+        accept = _make_accept_part(
+            ent_threshold=3.5,
+            min_len=8,
+            filepath='a.py',
+            lineno=1,
+            allowlist=None,
+            safe_set=set(),
+        )
+        assert not _is_url_password_placeholder(
+            raw_pw,
+            config=Config(),
+            accept=accept,
+            allowlist=None,
+            filepath='a.py',
+            lineno=1,
+        )
+
+    @pytest.mark.parametrize(
+        'placeholder',
+        [
+            '${DB_PASSWORD}',
+            '${' + 'Xk9mL2vQ' + '7nR5pT8w' + '}',
+            '$PASS',
+            '{{secrets.DB_PASS}}',
+            '${{secrets.DB_PASS}}',
+        ],
+        ids=[
+            'brace_env_name',
+            'brace_env_high_entropy',
+            'dollar_short_pass',
+            'template_secret_ref',
+            'dollar_template_secret_ref',
+        ],
+    )
+    def test_genuine_env_and_template_url_placeholders_stay_clean(self, tmp_path, placeholder):
+        path = tmp_path / 'a.py'
+        path.write_text(f'U = "https://user:{placeholder}@example.com/api"\n', encoding='utf-8')
+        assert scan_file(str(path), config=Config()) == []
+
+    @pytest.mark.parametrize(
+        'placeholder',
+        [
+            '{{ secrets.DB_PASS }}',
+            '${{ secrets.DB_PASS }}',
+        ],
+        ids=['spaced_template_secret_ref', 'spaced_dollar_template_secret_ref'],
+    )
+    def test_spaced_template_placeholders_remain_placeholders(self, placeholder):
+        from credactor.scanner import _is_url_password_placeholder, _make_accept_part
+
+        accept = _make_accept_part(
+            ent_threshold=3.5,
+            min_len=8,
+            filepath='a.py',
+            lineno=1,
+            allowlist=None,
+            safe_set=set(),
+        )
+        assert _is_url_password_placeholder(
+            placeholder,
+            config=Config(),
+            accept=accept,
+            allowlist=None,
+            filepath='a.py',
+            lineno=1,
+        )

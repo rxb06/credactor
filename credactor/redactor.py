@@ -73,6 +73,8 @@ def _make_replacement(
         # (os.environ[...], process.env[...], ...) replace the quoted literal.
         return ref, not ref.startswith('${')
     if config.replace_mode == 'mask':
+        if finding.get('no_sweep'):
+            return DEFAULT_REPLACEMENT, False
         mask, _ = partial_mask(
             finding['full_value'],
             config.mask_keep_start,
@@ -350,12 +352,16 @@ def _replace_one(
         return 'refused'
     lines[idx] = new_line
     if config.replace_mode == 'mask':
-        mask, reason = partial_mask(value, config.mask_keep_start, config.mask_keep_end)
-        if mask is not None:
-            config.mask_masked += 1
-        else:
+        if finding.get('no_sweep'):
             config.mask_fallback += 1
-            logger.debug('%s:%d mask not applied (%s); sentinel used', filepath, lineno, reason)
+            logger.debug('%s:%d mask not applied (URL part); sentinel used', filepath, lineno)
+        else:
+            mask, reason = partial_mask(value, config.mask_keep_start, config.mask_keep_end)
+            if mask is not None:
+                config.mask_masked += 1
+            else:
+                config.mask_fallback += 1
+                logger.debug('%s:%d mask not applied (%s); sentinel used', filepath, lineno, reason)
     return 'replaced'
 
 
@@ -879,10 +885,15 @@ def _sweep_stray_copies(
     # SR-21: only a value the shape heuristics alone recognise can be a hash
     # output; a known-format token is a credential under any key.
     exemptable = {v: not _known_format(v) for v in every}
+    no_sweep_only = {v for vs in line_values.values() for v in vs} - values
     stray_for: dict[str, str] | None = (
         {
-            v: partial_mask(v, config.mask_keep_start, config.mask_keep_end)[0]
-            or DEFAULT_REPLACEMENT
+            v: (
+                DEFAULT_REPLACEMENT
+                if v in no_sweep_only
+                else partial_mask(v, config.mask_keep_start, config.mask_keep_end)[0]
+                or DEFAULT_REPLACEMENT
+            )
             for v in every
         }
         if config.replace_mode == 'mask'

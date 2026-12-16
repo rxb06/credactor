@@ -4118,3 +4118,92 @@ class TestTwilioPairsAndAuthTokenRedaction:
         assert auth_token not in text
         assert text == expected_env_line
         assert scan_file(path, config=cfg) == []
+
+
+class TestUrlPasswordRescanClean:
+    """A URL holding a password and a token re-scans clean after a fix, in every scheme and mode."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    @staticmethod
+    def _token() -> str:
+        rng = random.Random(42)
+        return 'gh' + 'p_' + _rand(rng, TestUrlPasswordRescanClean._ALNUM, 36)
+
+    @pytest.mark.parametrize(
+        'scheme',
+        ['postgres', 'mysql', 'redis', 'amqp', 'mongodb+srv', 'https'],
+    )
+    @pytest.mark.parametrize('var_name', ['U', 'DATABASE_URL', 'REDIS_URL'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    def test_all_schemes_vars_and_modes_rescan_clean(self, make_file, scheme, var_name, mode):
+        tok = self._token()
+        pw = 'xK9mL2vQ7nR5pT8w'
+        url = f'{scheme}://app:{pw}@db.example.com/app?token={tok}'
+        path = make_file('a.py', f'{var_name} = "{url}"\n')
+
+        kwargs = {'no_backup': True, 'replace_mode': mode}
+        if mode == 'custom':
+            kwargs['custom_replacement'] = 'MYREPL'
+        cfg = Config(**kwargs)
+
+        findings = scan_file(path, config=cfg)
+        assert findings
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        assert tok not in after
+        assert pw not in after
+        assert 'db.example.com' in after
+        if mode == 'mask':
+            assert pw[:4] not in after
+            assert pw[-4:] not in after
+            assert cfg.mask_fallback >= 1
+
+        rescan_cfg = Config(custom_replacement='MYREPL') if mode == 'custom' else Config()
+        assert scan_file(path, config=rescan_cfg) == []
+
+        # Second fix pass must be a byte-for-byte no-op.
+        findings2 = scan_file(path, config=cfg)
+        assert findings2 == []
+        assert fix_all(findings2, os.path.dirname(path), cfg) == 0
+        assert Path(path).read_text(encoding='utf-8') == after
+
+    def test_mask_mode_sweeps_stray_copy_on_same_line_with_sentinel(self, make_file):
+        tok = self._token()
+        pw = 'xK9mL2vQ7nR5pT8w'
+        line = f'DB = "postgres://app:{pw}@db1.example.com/app?token={tok}"  # {pw}\n'
+        path = make_file('a.py', line)
+        cfg = Config(no_backup=True, replace_mode='mask')
+        findings = scan_file(path, config=cfg)
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        assert pw not in after
+        assert pw[:4] not in after
+        assert pw[-4:] not in after
+        assert 'db1.example.com' in after
+        assert after.endswith('# REDACTED_BY_CREDACTOR\n')
+        assert scan_file(path, config=Config()) == []
+
+    @pytest.mark.parametrize('var_name', ['U', 'DATABASE_URL'])
+    def test_allowlisted_url_password_next_to_token_rescans_clean(self, tmp_path, var_name):
+        from credactor.suppressions import AllowList
+
+        tok = self._token()
+        pw = 'allowlistedPw99'
+        (tmp_path / '.credactorignore').write_text(f'value:{pw}\n', encoding='utf-8')
+        path = tmp_path / 'a.py'
+        path.write_text(
+            f'{var_name} = "postgres://app:{pw}@db.example.com/app?token={tok}"\n',
+            encoding='utf-8',
+        )
+        allow = AllowList(str(tmp_path))
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg, allowlist=allow)
+        assert len(findings) == 1
+        assert findings[0]['full_value'] == tok
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        after = path.read_text(encoding='utf-8')
+        assert tok not in after
+        assert pw in after
+        assert scan_file(str(path), config=Config(), allowlist=allow) == []
