@@ -1245,6 +1245,34 @@ def batch_replace_in_file(
     return counts
 
 
+def _covered_by_replaced_span(
+    lines: list[str],
+    orig_lines: dict[int, str],
+    replaced_spans: dict[int, list[tuple[int, int]]],
+    finding: Finding,
+    idx: int,
+) -> bool:
+    """Return True when *finding* is gone from *lines[idx]* because its
+    original span lay inside a wider finding already replaced on that line."""
+    if idx < 0 or idx >= len(lines):
+        return False
+    spans = replaced_spans.get(idx)
+    if not spans:
+        return False
+    if finding['full_value'] in lines[idx]:
+        return False
+    orig_line = orig_lines.get(idx)
+    if orig_line is None:
+        return False
+    orig_at = _value_position(orig_line, finding)
+    if orig_at is None:
+        return False
+    orig_end = orig_at + len(finding['full_value'])
+    return any(
+        ns <= orig_at and orig_end <= ne and (ns < orig_at or orig_end < ne) for ns, ne in spans
+    )
+
+
 def _apply_findings(
     lines: list[str],
     file_findings: list[Finding],
@@ -1263,13 +1291,34 @@ def _apply_findings(
     replaced_values: set[str] = set()
     refused_values: set[str] = set()
     marker_lines: dict[int, bool] = {}
+    orig_lines: dict[int, str] = {}
+    replaced_spans: dict[int, list[tuple[int, int]]] = {}
 
-    for finding in sorted(file_findings, key=lambda f: f['line'], reverse=True):
+    ordered = sorted(
+        file_findings,
+        key=lambda f: (f['line'], len(f['full_value']), not f['type'].startswith('external:')),
+        reverse=True,
+    )
+    for finding in ordered:
+        idx = finding['line'] - 1
+        if 0 <= idx < len(lines) and idx not in orig_lines:
+            orig_lines[idx] = lines[idx]
+        if _covered_by_replaced_span(lines, orig_lines, replaced_spans, finding, idx):
+            replaced += 1
+            replaced_values.add(finding['full_value'])
+            replaced_lines.add(finding['line'])
+            continue
         outcome = _replace_one(lines, finding, config, filepath, marker_lines)
         if outcome == 'replaced':
             replaced += 1
             replaced_values.add(finding['full_value'])
             replaced_lines.add(finding['line'])
+            if idx in orig_lines:
+                orig_s = _value_position(orig_lines[idx], finding)
+                if orig_s is not None:
+                    replaced_spans.setdefault(idx, []).append(
+                        (orig_s, orig_s + len(finding['full_value']))
+                    )
             continue
         failed += 1
         failed_lines.add(finding['line'])

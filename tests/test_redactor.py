@@ -3,6 +3,7 @@
 import errno
 import hashlib
 import io
+import json
 import os
 import random
 import re
@@ -5084,3 +5085,342 @@ class TestLineCapStraddlingRedaction:
         with pytest.raises(SystemExit) as exc:
             main(ci_args)
         assert exc.value.code == 0
+
+
+class TestIngestedSubspanResolution:
+    """Ingested findings whose span sits inside a replaced native match on the
+    same line resolve without false stale-report warnings or leftover secrets."""
+
+    _HEX = '0123456789abcdef'
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    @classmethod
+    def _twilio_pair(cls, seed: int = 101) -> tuple[str, str, str]:
+        rng = random.Random(seed)
+        sid = 'S' + 'K' + _rand(rng, cls._HEX, 32)
+        secret = _rand(rng, cls._ALNUM, 32)
+        return sid, secret, f'{sid}:{secret}'
+
+    @staticmethod
+    def _not_found_warnings(caplog) -> list[str]:
+        return [
+            r.getMessage() for r in caplog.records if 'Reported value not found' in r.getMessage()
+        ]
+
+    @pytest.mark.parametrize('order', ['native_first', 'external_first'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_native_pair_and_ingested_sid_same_line(self, make_file, credactor_caplog, order, mode):
+        sid, secret, pair = self._twilio_pair(101)
+        path = make_file('twilio.py', f'TWILIO_CRED = "{pair}"\n')
+        native = _mk_finding(path, pair, ftype='pattern:Twilio API key', line=1)
+        external = _mk_finding(path, sid, ftype='external:gitleaks:twilio-api-key', line=1)
+        findings = [native, external] if order == 'native_first' else [external, native]
+
+        cfg = Config(no_backup=True, replace_mode=mode)
+        unresolved = fix_all(findings, os.path.dirname(path), cfg)
+
+        assert unresolved == 0
+        assert self._not_found_warnings(credactor_caplog) == []
+        after = Path(path).read_text(encoding='utf-8')
+        assert sid not in after
+        assert secret not in after
+        for i in range(len(secret) - 2):
+            assert secret[i : i + 3] not in after
+        assert after == 'TWILIO_CRED = "REDACTED_BY_CREDACTOR"\n'
+        if mode == 'mask':
+            assert cfg.mask_masked == 0
+            assert cfg.mask_fallback == 1
+        assert scan_file(path, config=Config()) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_cli_gitleaks_twilio_subspan_exits_zero(
+        self, tmp_path, monkeypatch, credactor_caplog, capsys, mode
+    ):
+        from credactor.cli import main
+
+        sid, secret, pair = self._twilio_pair(102)
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        src = repo / 'app.py'
+        src.write_text(f'TWILIO_CRED = "{pair}"\n', encoding='utf-8')
+
+        report = tmp_path / 'gitleaks.json'
+        report.write_text(
+            json.dumps(
+                [
+                    {
+                        'RuleID': 'twilio-api-key',
+                        'File': 'app.py',
+                        'StartLine': 1,
+                        'Secret': sid,
+                        'Match': sid,
+                    }
+                ]
+            ),
+            encoding='utf-8',
+        )
+
+        argv = ['--fix-all', '--yes', '--no-backup', '--from-gitleaks', str(report)]
+        if mode == 'mask':
+            argv += ['--replace-with', 'mask']
+            monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+            monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
+            monkeypatch.setattr('builtins.input', lambda *_a: 'y')
+        argv.append(str(repo))
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(argv)
+
+        assert exc_info.value.code == 0
+        err = capsys.readouterr().err
+        assert 'Reported value not found' not in err
+        assert self._not_found_warnings(credactor_caplog) == []
+        after = src.read_text(encoding='utf-8')
+        assert sid not in after
+        assert secret not in after
+        for i in range(len(secret) - 2):
+            assert secret[i : i + 3] not in after
+        assert scan_file(str(src), config=Config()) == []
+
+    @pytest.mark.parametrize('layout', ['pair_first', 'sid_first'])
+    @pytest.mark.parametrize('order', ['native_first', 'external_first'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_same_line_with_pair_and_standalone_sid_removes_both(
+        self, make_file, credactor_caplog, layout, order, mode
+    ):
+        sid, secret, pair = self._twilio_pair(103)
+        if layout == 'pair_first':
+            line = f'pair = "{pair}"; backup = "{sid}"\n'
+        else:
+            line = f'backup = "{sid}"; pair = "{pair}"\n'
+        path = make_file('both.py', line)
+        native = _mk_finding(path, pair, ftype='pattern:Twilio API key', line=1)
+        external = _mk_finding(path, sid, ftype='external:gitleaks:twilio-api-key', line=1)
+        findings = [native, external] if order == 'native_first' else [external, native]
+
+        cfg = Config(no_backup=True, replace_mode=mode)
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+
+        assert replaced == 2
+        assert failed == 0
+        assert self._not_found_warnings(credactor_caplog) == []
+        after = Path(path).read_text(encoding='utf-8')
+        assert sid not in after
+        assert secret not in after
+        for i in range(len(secret) - 2):
+            assert secret[i : i + 3] not in after
+        if mode == 'sentinel':
+            for i in range(len(sid) - 2):
+                assert sid[i : i + 3] not in after
+        assert scan_file(path, config=Config()) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_stray_copy_of_ingested_subspan_on_other_line_is_swept(
+        self, make_file, credactor_caplog, mode
+    ):
+        sid, secret, pair = self._twilio_pair(104)
+        path = make_file(
+            'stray.py',
+            f'TWILIO_CRED = "{pair}"\nBACKUP_SID = "{sid}"\n',
+        )
+        findings = [
+            _mk_finding(path, pair, ftype='pattern:Twilio API key', line=1),
+            _mk_finding(path, sid, ftype='external:gitleaks:twilio-api-key', line=1),
+        ]
+
+        cfg = Config(no_backup=True, replace_mode=mode)
+        unresolved = fix_all(findings, os.path.dirname(path), cfg)
+
+        assert unresolved == 0
+        assert self._not_found_warnings(credactor_caplog) == []
+        after = Path(path).read_text(encoding='utf-8')
+        assert sid not in after
+        assert secret not in after
+        assert scan_file(path, config=Config()) == []
+
+    def test_stale_ingested_finding_not_in_line_still_warns_and_fails(
+        self, make_file, credactor_caplog
+    ):
+        _, _, pair = self._twilio_pair(105)
+        stale_sid, _, _ = self._twilio_pair(205)
+        path = make_file('stale.py', f'TWILIO_CRED = "{pair}"\n')
+        findings = [
+            _mk_finding(path, pair, ftype='pattern:Twilio API key', line=1),
+            _mk_finding(path, stale_sid, ftype='external:gitleaks:twilio-api-key', line=1),
+        ]
+
+        cfg = Config(no_backup=True)
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+
+        assert replaced == 1
+        assert failed == 1
+        assert len(self._not_found_warnings(credactor_caplog)) == 1
+
+    def test_stale_ingested_finding_outside_replaced_native_span_still_warns_and_fails(
+        self, make_file, credactor_caplog
+    ):
+        _, _, pair = self._twilio_pair(106)
+        other_sid, _, _ = self._twilio_pair(206)
+        path = make_file('outside.py', f'TWILIO_CRED = "{pair}"; OTHER = "{other_sid}"\n')
+        findings = [
+            _mk_finding(path, pair, ftype='pattern:Twilio API key', line=1),
+            _mk_finding(path, other_sid, ftype='external:gitleaks:twilio-api-key', line=1),
+            _mk_finding(path, other_sid, ftype='external:gitleaks:twilio-api-key', line=1),
+        ]
+
+        cfg = Config(no_backup=True)
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+
+        assert replaced == 2
+        assert failed == 1
+        assert len(self._not_found_warnings(credactor_caplog)) == 1
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_word_embedded_copy_after_native_replacement_is_refused(
+        self, make_file, credactor_caplog, mode
+    ):
+        sid, secret, pair = self._twilio_pair(107)
+        path = make_file('embedded.py', f'TW = "{pair}"  # see x{sid}\n')
+        findings = [
+            _mk_finding(path, pair, ftype='pattern:Twilio API key', line=1),
+            _mk_finding(path, sid, ftype='external:gitleaks:twilio-api-key', line=1),
+        ]
+
+        cfg = Config(no_backup=True, replace_mode=mode)
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+
+        assert (replaced, failed) == (1, 1)
+        warnings = [r.getMessage() for r in credactor_caplog.records]
+        assert any('appears only inside a longer word' in msg for msg in warnings)
+        after = Path(path).read_text(encoding='utf-8')
+        assert secret not in after
+        assert f'# see x{sid}\n' in after
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_cli_word_embedded_copy_after_native_replacement_exits_one(
+        self, tmp_path, monkeypatch, credactor_caplog, capsys, mode
+    ):
+        from credactor.cli import main
+
+        sid, secret, pair = self._twilio_pair(108)
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        src = repo / 'app.py'
+        src.write_text(f'TW = "{pair}"  # see x{sid}\n', encoding='utf-8')
+
+        report = tmp_path / 'gitleaks.json'
+        report.write_text(
+            json.dumps(
+                [
+                    {
+                        'RuleID': 'twilio-api-key',
+                        'File': 'app.py',
+                        'StartLine': 1,
+                        'Secret': sid,
+                        'Match': sid,
+                    }
+                ]
+            ),
+            encoding='utf-8',
+        )
+
+        argv = ['--fix-all', '--yes', '--no-backup', '--from-gitleaks', str(report)]
+        if mode == 'mask':
+            argv += ['--replace-with', 'mask']
+            monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+            monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
+            monkeypatch.setattr(sys.stderr, 'isatty', lambda: True)
+            monkeypatch.setattr('builtins.input', lambda *_a: 'y')
+        argv.append(str(repo))
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(argv)
+
+        assert exc_info.value.code == 1
+        err = capsys.readouterr().err
+        warnings = [r.getMessage() for r in credactor_caplog.records]
+        assert 'appears only inside a longer word' in err or any(
+            'appears only inside a longer word' in msg for msg in warnings
+        )
+        after = src.read_text(encoding='utf-8')
+        assert secret not in after
+        assert f'# see x{sid}\n' in after
+
+    @pytest.mark.parametrize('order', ['native_first', 'external_first'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_wider_external_covering_narrower_native_resolves_cleanly(
+        self, make_file, credactor_caplog, order, mode
+    ):
+        rng = random.Random(109)
+        gh_tok = 'gh' + 'p_' + _rand(rng, self._ALNUM, 36)
+        wider = f'prefix_{gh_tok}_suffix'
+        path = make_file('wider.py', f'TOKEN = "{wider}"\n')
+        native = _mk_finding(path, gh_tok, ftype='pattern:GitHub token', line=1)
+        external = _mk_finding(path, wider, ftype='external:gitleaks:generic-api-key', line=1)
+        findings = [native, external] if order == 'native_first' else [external, native]
+
+        cfg = Config(no_backup=True, replace_mode=mode)
+        unresolved = fix_all(findings, os.path.dirname(path), cfg)
+
+        assert unresolved == 0
+        warnings = [r.getMessage() for r in credactor_caplog.records]
+        assert not any('Value no longer found' in msg for msg in warnings)
+        assert self._not_found_warnings(credactor_caplog) == []
+        after = Path(path).read_text(encoding='utf-8')
+        assert gh_tok not in after
+        assert wider not in after
+        assert scan_file(path, config=Config()) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_cli_wider_external_covering_narrower_native_exits_zero(
+        self, tmp_path, monkeypatch, credactor_caplog, capsys, mode
+    ):
+        from credactor.cli import main
+
+        rng = random.Random(110)
+        gh_tok = 'gh' + 'p_' + _rand(rng, self._ALNUM, 36)
+        wider = f'prefix:{gh_tok}:suffix'
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        src = repo / 'app.py'
+        src.write_text(f'TOKEN = "{wider}"\n', encoding='utf-8')
+
+        report = tmp_path / 'gitleaks.json'
+        report.write_text(
+            json.dumps(
+                [
+                    {
+                        'RuleID': 'generic-api-key',
+                        'File': 'app.py',
+                        'StartLine': 1,
+                        'Secret': wider,
+                        'Match': wider,
+                    }
+                ]
+            ),
+            encoding='utf-8',
+        )
+
+        argv = ['--fix-all', '--yes', '--no-backup', '--from-gitleaks', str(report)]
+        if mode == 'mask':
+            argv += ['--replace-with', 'mask']
+            monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+            monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
+            monkeypatch.setattr(sys.stderr, 'isatty', lambda: True)
+            monkeypatch.setattr('builtins.input', lambda *_a: 'y')
+        argv.append(str(repo))
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(argv)
+
+        assert exc_info.value.code == 0
+        err = capsys.readouterr().err
+        warnings = [r.getMessage() for r in credactor_caplog.records]
+        assert 'Value no longer found' not in err
+        assert 'Reported value not found' not in err
+        assert not any('Value no longer found' in msg for msg in warnings)
+        assert self._not_found_warnings(credactor_caplog) == []
+        after = src.read_text(encoding='utf-8')
+        assert gh_tok not in after
+        assert wider not in after
+        assert scan_file(str(src), config=Config()) == []
