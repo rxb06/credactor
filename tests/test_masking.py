@@ -315,3 +315,115 @@ def test_mask_spans_finds_whole_masks_only() -> None:
     spans = mask_spans(line)
     assert [line[s:e] for s, e in spans] == [_m('Zq8W', '4HjK'), _m('', 'e4Io')]
     assert mask_spans('nothing here') == []
+
+
+_SCHEMELESS_WEBHOOK_CASES: list[tuple[str, str]] = [
+    (
+        'slack_services',
+        'hooks.slack.com/services/' + 'T0A1B2C3D/B4E5F6G7H/' + 'kL8mN9pQ0rS1tU2vW3xY4zZ9',
+    ),
+    (
+        'slack_workflows',
+        'hooks.slack.com/workflows/'
+        + 'T0A1B2C3D/A9B8C7D6E/'
+        + '123456789012345678/'
+        + 'mN2pQ4rS6tU8vW0xY2zA7kJ3',
+    ),
+    (
+        'slack_triggers',
+        'hooks.slack.com/triggers/' + 'T0A1B2C3D/9876543210/' + 'qR3sT5uV7wX9yZ1aB3cD8mP6',
+    ),
+    (
+        'discord_default',
+        'discord.com/api/webhooks/' + '123456789012345678/' + 'aB1cD2eF3gH4iJ5kL6mN' * 3 + '7qW9',
+    ),
+    (
+        'discord_v10',
+        'discord.com/api/v10/webhooks/'
+        + '123456789012345678/'
+        + 'cD2eF3gH4iJ5kL6mN7pQ' * 3
+        + '8xR2',
+    ),
+    (
+        'discordapp',
+        'discordapp.com/api/webhooks/'
+        + '123456789012345678/'
+        + 'eF3gH4iJ5kL6mN7pQ8rS' * 3
+        + '9vK4',
+    ),
+    (
+        'discord_ptb',
+        'ptb.discord.com/api/webhooks/'
+        + '123456789012345678/'
+        + 'gH4iJ5kL6mN7pQ8rS9tU' * 3
+        + '5nM6',
+    ),
+    (
+        'discord_canary',
+        'canary.discord.com/api/webhooks/'
+        + '123456789012345678/'
+        + 'iJ5kL6mN7pQ8rS9tU0vW' * 3
+        + '3bH8',
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    'case_id,url',
+    _SCHEMELESS_WEBHOOK_CASES,
+    ids=[row[0] for row in _SCHEMELESS_WEBHOOK_CASES],
+)
+def test_partial_mask_rejects_schemeless_webhook_urls(case_id: str, url: str) -> None:
+    mask, reason = partial_mask(url, 4, 4)
+    assert (mask, reason) == (None, NOT_A_TOKEN), f'{case_id}: webhook URL was partially masked'
+
+
+_MASKABLE_CONTROL_CASES: list[tuple[str, str, str]] = [
+    (
+        'base64_slash_plus_eq',
+        'Qm9z' + '+7Kp/2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2U' + 'Iw8aBbC==',
+        _m('Qm9z', 'aBbC'),
+    ),
+    (
+        'azure_storage_key',
+        'Ab12'
+        + '+Cd3/Ef45Gh67+Ij89/Kl01Mn23+Op45/Qr67St89'
+        + '+Uv01/Wx23Yz45+Ab67/Cd89Ef01+Gh23/Ij4'
+        + 'Lm8N'
+        + '==',
+        _m('Ab12', 'Lm8N'),
+    ),
+    (
+        'sendgrid',
+        'SG.' + 'aB1cD2eF3gH4iJ5kL6mN7o' + '.' + 'pQ8rS9tU0vW1xY2zA3bC4dE5fG6hI7jK8lM9nO0qR1s',
+        _m('SG', 'qR1s'),
+    ),
+    (
+        'vault',
+        'hvs.' + 'aB1cD2eF3gH4iJ5kL6' * 5,
+        _m('hvs', '5kL6'),
+    ),
+    (
+        'terraform_cloud',
+        'AbCd1234EfGh56' + '.atlasv1.' + 'aB1cD2eF3g' * 6,
+        _m('AbCd', 'eF3g'),
+    ),
+    (
+        'stripe_webhook_secret',
+        'whsec_' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV',
+        _m('whse', 'T0uV'),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    'case_id,token,expected',
+    _MASKABLE_CONTROL_CASES,
+    ids=[row[0] for row in _MASKABLE_CONTROL_CASES],
+)
+def test_partial_mask_keeps_maskable_tokens(case_id: str, token: str, expected: str) -> None:
+    mask, reason = partial_mask(token, 4, 4)
+    assert reason == '', f'{case_id}: unexpected fallback reason {reason!r}'
+    assert mask is not None, f'{case_id}: expected non-None mask'
+    assert len(mask) == len(expected), f'{case_id}: mask length mismatch'
+    assert _h(mask) == _h(expected), f'{case_id}: mask digest mismatch'

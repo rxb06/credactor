@@ -311,6 +311,16 @@ _DISCORD_WEBHOOK_RE = re.compile(
     r'(?:\bhttps?://)?(?:\b(?:canary|ptb)\.)?\bdiscord(?:app)?\.com/api/(?:v\d{1,2}/)?'
     rf'webhooks/\d{{17,20}}/[A-Za-z0-9_-]{{60,100}}{_END}'
 )
+
+
+def is_webhook_url(value: str) -> bool:
+    """Return True when *value* is a Slack or Discord webhook URL."""
+    return (
+        _SLACK_WEBHOOK_RE.fullmatch(value) is not None
+        or _DISCORD_WEBHOOK_RE.fullmatch(value) is not None
+    )
+
+
 # The token also appears in Bot API URLs, glued to the path: .../bot<id>:AA...
 # Require a non-letter or start-of-string before "bot" so words ending in
 # "bot" (like "robot" or "chatbot") do not trigger the prefix lookbehind.

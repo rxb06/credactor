@@ -3233,6 +3233,164 @@ class TestMaskModeRedactor:
         ) in out.out
         assert '(short or not a plain token)' not in out.out
 
+    @pytest.mark.parametrize(
+        'case_id,url',
+        [
+            (
+                'slack_services',
+                'hooks.slack.com/services/' + 'T0A1B2C3D/B4E5F6G7H/' + 'kL8mN9pQ0rS1tU2vW3xY4zZ9',
+            ),
+            (
+                'slack_workflows',
+                'hooks.slack.com/workflows/'
+                + 'T0A1B2C3D/A9B8C7D6E/'
+                + '123456789012345678/'
+                + 'mN2pQ4rS6tU8vW0xY2zA7kJ3',
+            ),
+            (
+                'slack_triggers',
+                'hooks.slack.com/triggers/' + 'T0A1B2C3D/9876543210/' + 'qR3sT5uV7wX9yZ1aB3cD8mP6',
+            ),
+            (
+                'discord_default',
+                'discord.com/api/webhooks/'
+                + '123456789012345678/'
+                + 'aB1cD2eF3gH4iJ5kL6mN' * 3
+                + '7qW9',
+            ),
+            (
+                'discord_v10',
+                'discord.com/api/v10/webhooks/'
+                + '123456789012345678/'
+                + 'cD2eF3gH4iJ5kL6mN7pQ' * 3
+                + '8xR2',
+            ),
+            (
+                'discordapp',
+                'discordapp.com/api/webhooks/'
+                + '123456789012345678/'
+                + 'eF3gH4iJ5kL6mN7pQ8rS' * 3
+                + '9vK4',
+            ),
+            (
+                'discord_ptb',
+                'ptb.discord.com/api/webhooks/'
+                + '123456789012345678/'
+                + 'gH4iJ5kL6mN7pQ8rS9tU' * 3
+                + '5nM6',
+            ),
+            (
+                'discord_canary',
+                'canary.discord.com/api/webhooks/'
+                + '123456789012345678/'
+                + 'iJ5kL6mN7pQ8rS9tU0vW' * 3
+                + '3bH8',
+            ),
+        ],
+        ids=[
+            'slack_services',
+            'slack_workflows',
+            'slack_triggers',
+            'discord_default',
+            'discord_v10',
+            'discordapp',
+            'discord_ptb',
+            'discord_canary',
+        ],
+    )
+    def test_schemeless_webhook_urls_use_sentinel_and_sweep_clean(self, make_file, case_id, url):
+        tail = url[-4:]
+        path = make_file('hooks.py', f'hook = "{url}"\n# copy: {url}\n')
+        cfg = Config(replace_mode='mask', no_backup=True)
+        findings = scan_file(path, config=cfg)
+        line_one = [f for f in findings if f['line'] == 1]
+        assert len(line_one) == 1, f'{case_id}: expected 1 finding on line 1'
+        assert line_one[0]['full_value'] == url
+        # Passing only line 1 exercises both primary replacement and stray-copy sweep.
+        replaced, failed = batch_replace_in_file(path, line_one, cfg)
+        assert (replaced, failed) == (1, 0)
+        assert (cfg.mask_masked, cfg.mask_fallback) == (0, 1)
+        out = Path(path).read_text(encoding='utf-8')
+        assert out == 'hook = "REDACTED_BY_CREDACTOR"\n# copy: REDACTED_BY_CREDACTOR\n'
+        assert tail not in out, f'{case_id}: webhook tail leaked'
+        assert MASK_FILL not in out, f'{case_id}: partial mask written for webhook'
+        assert scan_file(path, config=cfg) == [], f'{case_id}: redacted file did not re-scan clean'
+
+    @pytest.mark.parametrize(
+        'case_id,filename,line_fmt,token',
+        [
+            (
+                'base64_slash_plus_eq',
+                'b64.py',
+                'secret_token = "{v}"\n',
+                'Qm9z' + '+7Kp/2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2U' + 'Iw8aBbC==',
+            ),
+            (
+                'azure_storage_key',
+                'azure.env',
+                'AZURE_CONN=DefaultEndpointsProtocol=https;AccountKey={v}\n',
+                'Ab12'
+                + '+Cd3/Ef45Gh67+Ij89/Kl01Mn23+Op45/Qr67St89'
+                + '+Uv01/Wx23Yz45+Ab67/Cd89Ef01+Gh23/Ij4'
+                + 'Lm8N'
+                + '==',
+            ),
+            (
+                'sendgrid',
+                'sg.py',
+                'key = "{v}"\n',
+                'SG.'
+                + 'aB1cD2eF3gH4iJ5kL6mN7o'
+                + '.'
+                + 'pQ8rS9tU0vW1xY2zA3bC4dE5fG6hI7jK8lM9nO0qR1s',
+            ),
+            (
+                'vault',
+                'vault.py',
+                'token = "{v}"\n',
+                'hvs.' + 'aB1cD2eF3gH4iJ5kL6' * 5,
+            ),
+            (
+                'terraform_cloud',
+                'tf.py',
+                'token = "{v}"\n',
+                'AbCd1234EfGh56' + '.atlasv1.' + 'aB1cD2eF3g' * 6,
+            ),
+            (
+                'stripe_webhook_secret',
+                'stripe.py',
+                'secret = "{v}"\n',
+                'whsec_' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV',
+            ),
+        ],
+        ids=[
+            'base64_slash_plus_eq',
+            'azure_storage_key',
+            'sendgrid',
+            'vault',
+            'terraform_cloud',
+            'stripe_webhook_secret',
+        ],
+    )
+    def test_maskable_tokens_still_mask_normally(
+        self, make_file, case_id, filename, line_fmt, token
+    ):
+        expected_mask, reason = partial_mask(token, 4, 4)
+        assert reason == '' and expected_mask is not None
+        path = make_file(filename, line_fmt.format(v=token))
+        cfg = Config(replace_mode='mask', no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1, f'{case_id}: expected 1 finding'
+        assert findings[0]['full_value'] == token
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+        assert (cfg.mask_masked, cfg.mask_fallback) == (1, 0)
+        out = Path(path).read_text(encoding='utf-8')
+        expected_out = line_fmt.format(v=expected_mask)
+        assert self._h(out) == self._h(expected_out), f'{case_id}: unexpected masked output'
+        assert 'REDACTED_BY_CREDACTOR' not in out
+        assert scan_file(path, config=cfg) == [], f'{case_id}: masked file did not re-scan clean'
+
 
 _VENDOR_ENV_CASES: dict[str, tuple[str, str]] = {
     'openai': ('OPENAI_API_KEY', 'sk-proj-' + 'aB1cD2eF3gH4iJ5kL6mN_' * 2 + 'xy'),
