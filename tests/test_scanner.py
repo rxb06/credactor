@@ -21,6 +21,15 @@ from credactor.scanner import (
     should_scan_file,
 )
 from credactor.suppressions import AllowList
+from tests._straddle_samples import (
+    CAP_ALNUM,
+    CAP_ALNUM_DASH,
+    CAP_B64,
+    DETERMINISTIC_STRADDLE_SAMPLES,
+    SPECIFIC_STRADDLE_CASES,
+    cap_rand,
+    place_at_column,
+)
 
 
 class TestMinValueLengthCriticalExemption:
@@ -2328,3 +2337,184 @@ class TestUserlessAndLongUrlScanning:
         findings = scan_file(str(path), config=Config())
         assert len(findings) == 1
         assert pw in findings[0]['full_value']
+
+
+class TestLineCapStraddlingTokens:
+    """Tokens starting before _MAX_LINE_LENGTH and crossing it match whole."""
+
+    def test_sample_table_covers_every_deterministic_vendor_rule(self):
+        from credactor.patterns import VALUE_PATTERNS
+
+        expected = {
+            vp.label
+            for vp in VALUE_PATTERNS
+            if vp.min_entropy == 0.0 and vp.label != 'private key header'
+        }
+        covered = {label for label, _prefix, _tok in DETERMINISTIC_STRADDLE_SAMPLES}
+        assert covered == expected
+
+    @pytest.mark.parametrize(
+        ('label', 'inline_prefix', 'token'),
+        DETERMINISTIC_STRADDLE_SAMPLES,
+        ids=[row[0] for row in DETERMINISTIC_STRADDLE_SAMPLES],
+    )
+    def test_every_deterministic_vendor_rule_straddling_cap_detected_whole(
+        self, label, inline_prefix, token
+    ):
+        start_col = _MAX_LINE_LENGTH - max(1, len(token) // 2)
+        assert start_col < _MAX_LINE_LENGTH < start_col + len(token)
+        line = place_at_column(start_col, inline_prefix, token)
+
+        findings = scan_line(1, line, 'straddle.py', config=Config(no_color=True))
+        assert len(findings) == 1, (label, findings)
+        assert findings[0]['type'] == f'pattern:{label}'
+        assert findings[0]['full_value'] == token
+        assert token in findings[0]['raw']
+
+    @pytest.mark.parametrize(
+        ('case_id', 'token', 'chars_before_cap'),
+        SPECIFIC_STRADDLE_CASES,
+        ids=[row[0] for row in SPECIFIC_STRADDLE_CASES],
+    )
+    def test_specific_long_shapes_straddling_cap_match_whole(
+        self, case_id, token, chars_before_cap
+    ):
+        start_col = _MAX_LINE_LENGTH - chars_before_cap
+        assert start_col < _MAX_LINE_LENGTH < start_col + len(token)
+        line = place_at_column(start_col, '', token)
+
+        findings = scan_line(1, line, 'straddle.py', config=Config(no_color=True))
+        assert len(findings) == 1, (case_id, findings)
+        assert findings[0]['full_value'] == token
+        assert token in findings[0]['raw']
+
+    def test_straddling_openai_token_in_triple_quoted_string_single_finding(self):
+        rng = random.Random(2026121703)
+        token = 'sk-' + 'proj-' + cap_rand(rng, CAP_ALNUM, 100)
+        start_col = _MAX_LINE_LENGTH - 60
+        body_line = ' ' * start_col + token + '\n'
+        assert body_line.index(token) == start_col
+
+        lines = ['DOC = """\n', body_line, '"""\n']
+        findings = scan_lines('doc.py', lines, config=Config(no_color=True))
+        assert len(findings) == 1
+        assert findings[0]['full_value'] == token
+        assert findings[0]['line'] == 2
+
+    def test_token_crossing_overlap_window_extended_whole(self):
+        rng = random.Random(2026121704)
+        token = 'gh' + 'r_' + cap_rand(rng, CAP_ALNUM, 1200)
+        start_col = _MAX_LINE_LENGTH - 20
+        line = place_at_column(start_col, '', token)
+
+        findings = scan_line(1, line, 'long_tok.py', config=Config(no_color=True))
+        assert len(findings) == 1
+        assert findings[0]['full_value'] == token
+        assert token in findings[0]['raw']
+
+    def test_overlap_cut_false_match_is_skipped(self):
+        token = 'xo' + 'xb-' + 'a' * 1030 + '_tail'
+        start_col = _MAX_LINE_LENGTH - 6
+        line = place_at_column(start_col, '', token)
+
+        findings = scan_line(1, line, 'cut.py', config=Config(no_color=True))
+        assert findings == []
+
+    def test_straddling_assignments_and_xml_attr_detected_whole(self):
+        rng = random.Random(2026121705)
+        val = cap_rand(rng, CAP_ALNUM, 40)
+        # Quoted variable assignment straddling column 4096
+        lead = 'p = "'
+        mid = '"; api_key = "'
+        start_col = _MAX_LINE_LENGTH - 15
+        pad = 'c' * (start_col - len(lead) - len(mid))
+        quoted_line = f'{lead}{pad}{mid}{val}"\n'
+        assert quoted_line.index(val) == start_col
+        findings = scan_line(1, quoted_line, 'cfg.py', config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [val]
+
+        # Unquoted variable assignment crossing both 4096 and 4096 + 1024
+        long_val = cap_rand(rng, CAP_ALNUM, 1200)
+        mid_u = '"; api_key='
+        pad_u = 'c' * (start_col - len(lead) - len(mid_u))
+        unquoted_line = f'{lead}{pad_u}{mid_u}{long_val} # note\n'
+        assert unquoted_line.index(long_val) == start_col
+        u_findings = scan_line(1, unquoted_line, 'cfg.env', config=Config(no_color=True))
+        assert [f['full_value'] for f in u_findings] == [long_val]
+
+        # XML attribute value straddling column 4096
+        xml_mid = '<!-- '
+        xml_attr = ' --><add key="api_key" value="'
+        xml_pad = 'c' * (start_col - len(xml_mid) - len(xml_attr))
+        xml_line = f'{xml_mid}{xml_pad}{xml_attr}{val}" />\n'
+        assert xml_line.index(val) == start_col
+        xml_findings = scan_line(1, xml_line, 'app.xml', config=Config(no_color=True))
+        assert [f['full_value'] for f in xml_findings] == [val]
+
+    def test_token_starting_at_or_past_cap_not_matched_by_scan_line(self):
+        rng = random.Random(2026121706)
+        tok = 'sk-' + 'proj-' + cap_rand(rng, CAP_ALNUM, 60)
+        secret_val = cap_rand(rng, CAP_ALNUM, 32)
+        for col in (_MAX_LINE_LENGTH, _MAX_LINE_LENGTH + 4, _MAX_LINE_LENGTH + 500):
+            line = place_at_column(col, '', tok)
+            assert scan_line(1, line, 'bound.py', config=Config(no_color=True)) == []
+
+            lead = 'p = "'
+            mid = '"; api_key = "'
+            pad = 'c' * (col - len(lead) - len(mid))
+            assign_line = f'{lead}{pad}{mid}{secret_val}"\n'
+            assert assign_line.index(secret_val) == col
+            assert scan_line(1, assign_line, 'bound.py', config=Config(no_color=True)) == []
+
+            xml_prefix = '<!-- '
+            xml_mid = ' --><add key="api_key" value="'
+            xml_pad = 'c' * (col - len(xml_prefix) - len(xml_mid))
+            xml_line = f'{xml_prefix}{xml_pad}{xml_mid}{secret_val}" />\n'
+            assert xml_line.index(secret_val) == col
+            assert scan_line(1, xml_line, 'bound.xml', config=Config(no_color=True)) == []
+
+    def test_short_line_and_early_finding_raw_cap(self):
+        rng = random.Random(2026121707)
+        tok = 'sk-' + 'proj-' + cap_rand(rng, CAP_ALNUM, 60)
+        short_findings = scan_line(1, f'k = "{tok}"\n', 'short.py', config=Config(no_color=True))
+        assert [f['full_value'] for f in short_findings] == [tok]
+
+        early_line = f'early = "{tok}"; pad = "' + 'c' * 4500 + '"\n'
+        early_findings = scan_line(1, early_line, 'early.py', config=Config(no_color=True))
+        assert [f['full_value'] for f in early_findings] == [tok]
+        assert len(early_findings[0]['raw']) == _MAX_LINE_LENGTH
+
+    def test_long_quoted_json_assignment_crossing_overlap_detected_whole(self):
+        rng = random.Random(2026121720)
+        secret = cap_rand(rng, CAP_B64, 1200)
+        line = '{"pad":"' + 'x' * 3990 + '","client_secret":"' + secret + '"}\n'
+        start_col = line.index(secret)
+        assert start_col < _MAX_LINE_LENGTH
+        assert start_col + len(secret) > _MAX_LINE_LENGTH + 1024
+
+        findings = scan_line(1, line, 'payload.json', config=Config(no_color=True))
+        assert len(findings) == 1
+        assert findings[0]['type'] == 'variable:client_secret'
+        assert findings[0]['full_value'] == secret
+        assert secret in findings[0]['raw']
+
+    def test_long_jwt_with_second_dot_past_overlap_detected_whole(self):
+        rng = random.Random(2026121721)
+        jwt = (
+            'eyJ'
+            + cap_rand(rng, CAP_ALNUM_DASH, 50)
+            + '.'
+            + cap_rand(rng, CAP_ALNUM_DASH, 1150)
+            + '.'
+            + cap_rand(rng, CAP_ALNUM_DASH, 400)
+        )
+        start_col = 4000
+        line = place_at_column(start_col, '', jwt)
+        second_dot = line.index('.', line.index('.', start_col) + 1)
+        assert second_dot > _MAX_LINE_LENGTH + 1024
+
+        findings = scan_line(1, line, 'auth.py', config=Config(no_color=True))
+        assert len(findings) == 1
+        assert findings[0]['type'] == 'pattern:JWT token'
+        assert findings[0]['full_value'] == jwt
+        assert jwt in findings[0]['raw']

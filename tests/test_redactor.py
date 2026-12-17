@@ -28,6 +28,15 @@ from credactor.redactor import (
 )
 from credactor.scanner import scan_file
 from credactor.utils import preview
+from tests._straddle_samples import (
+    CAP_ALNUM,
+    CAP_ALNUM_DASH,
+    CAP_B64,
+    DETERMINISTIC_STRADDLE_SAMPLES,
+    SPECIFIC_STRADDLE_CASES,
+    cap_rand,
+    place_at_column,
+)
 
 # Construct test credentials via concatenation so the tool doesn't self-redact
 _AWS_KEY = 'AKIA' + 'IOSFODNN7EXAMPLE'
@@ -4870,6 +4879,202 @@ class TestUserlessAndLongUrlRedaction:
         assert pw not in after
         for i in range(len(pw) - 2):
             assert pw[i : i + 3] not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+        ci_args = ['--ci', '--no-color']
+        if mode == 'custom':
+            ci_args.extend(['--replacement', 'MYREPL'])
+        ci_args.append(os.path.dirname(path))
+        with pytest.raises(SystemExit) as exc:
+            main(ci_args)
+        assert exc.value.code == 0
+
+
+def _assert_no_secret_tail(after: str, token: str, start_col: int, mode: str) -> None:
+    """Verify the token and its straddling tail were completely removed."""
+    from credactor.scanner import _MAX_LINE_LENGTH
+
+    assert token not in after
+    tail = token[_MAX_LINE_LENGTH - start_col :]
+    if mode == 'mask':
+        core = token.rstrip('=')
+        mid = core[4:-4]
+        assert mid not in after
+        assert mid[len(mid) // 2 :] not in after
+        if len(tail) > 8:
+            assert tail[:-4] not in after
+    else:
+        assert tail not in after
+        assert token[len(token) // 2 :] not in after
+
+
+class TestLineCapStraddlingRedaction:
+    """Tokens straddling column 4096 replace cleanly across all replace modes."""
+
+    @staticmethod
+    def _cfg(mode: str) -> tuple[Config, Config]:
+        kwargs: dict[str, object] = {'no_backup': True, 'replace_mode': mode}
+        if mode == 'custom':
+            kwargs['custom_replacement'] = 'MYREPL'
+        cfg = Config(**kwargs)  # type: ignore[arg-type]
+        rescan_cfg = Config(custom_replacement='MYREPL') if mode == 'custom' else Config()
+        return cfg, rescan_cfg
+
+    @pytest.mark.parametrize(
+        ('label', 'inline_prefix', 'token'),
+        DETERMINISTIC_STRADDLE_SAMPLES,
+        ids=[row[0] for row in DETERMINISTIC_STRADDLE_SAMPLES],
+    )
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_every_deterministic_vendor_rule_straddling_cap_redacts_all_modes(
+        self, make_file, label, inline_prefix, token, mode
+    ):
+        from credactor.scanner import _MAX_LINE_LENGTH
+
+        start_col = _MAX_LINE_LENGTH - max(1, len(token) // 2)
+        assert start_col < _MAX_LINE_LENGTH < start_col + len(token)
+        path = make_file('straddle.py', place_at_column(start_col, inline_prefix, token))
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1, (label, mode, findings)
+        assert findings[0]['full_value'] == token
+
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+
+        after = Path(path).read_text(encoding='utf-8')
+        _assert_no_secret_tail(after, token, start_col, mode)
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize(
+        ('case_id', 'token', 'chars_before_cap'),
+        SPECIFIC_STRADDLE_CASES,
+        ids=[row[0] for row in SPECIFIC_STRADDLE_CASES],
+    )
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_specific_long_shapes_straddling_cap_redact_all_modes(
+        self, make_file, case_id, token, chars_before_cap, mode
+    ):
+        from credactor.scanner import _MAX_LINE_LENGTH
+
+        start_col = _MAX_LINE_LENGTH - chars_before_cap
+        assert start_col < _MAX_LINE_LENGTH < start_col + len(token)
+        path = make_file('long_shape.py', place_at_column(start_col, '', token))
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1, (case_id, mode, findings)
+        assert findings[0]['full_value'] == token
+
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+
+        after = Path(path).read_text(encoding='utf-8')
+        _assert_no_secret_tail(after, token, start_col, mode)
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_straddling_openai_in_triple_quoted_string_redacts_clean(self, make_file, mode):
+        from credactor.scanner import _MAX_LINE_LENGTH
+
+        rng = random.Random(2026121713)
+        token = 'sk-' + 'proj-' + cap_rand(rng, CAP_ALNUM, 100)
+        start_col = _MAX_LINE_LENGTH - 60
+        body_line = ' ' * start_col + token + '\n'
+        path = make_file('doc.py', f'DOC = """\n{body_line}"""\n')
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        assert findings[0]['full_value'] == token
+
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+
+        after = Path(path).read_text(encoding='utf-8')
+        _assert_no_secret_tail(after, token, start_col, mode)
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_long_quoted_json_assignment_crossing_overlap_redacts_all_modes(self, make_file, mode):
+        from credactor.cli import main
+
+        rng = random.Random(2026121720)
+        secret = cap_rand(rng, CAP_B64, 1200)
+        line = '{"pad":"' + 'x' * 3990 + '","client_secret":"' + secret + '"}\n'
+        path = make_file('payload.json', line)
+        cfg, rescan_cfg = self._cfg(mode)
+        cfg.scan_json = True
+        rescan_cfg.scan_json = True
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        assert findings[0]['type'] == 'variable:client_secret'
+        assert findings[0]['full_value'] == secret
+
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        for i in range(0, len(secret) - 11, 12):
+            assert secret[i : i + 12] not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+        ci_args = ['--ci', '--no-color', '--scan-json']
+        if mode == 'custom':
+            ci_args.extend(['--replacement', 'MYREPL'])
+        ci_args.append(os.path.dirname(path))
+        with pytest.raises(SystemExit) as exc:
+            main(ci_args)
+        assert exc.value.code == 0
+
+    def test_long_quoted_json_assignment_cli_fix_all_and_ci(self, make_file):
+        from credactor.cli import main
+
+        rng = random.Random(2026121722)
+        secret = cap_rand(rng, CAP_B64, 1200)
+        line = '{"pad":"' + 'x' * 3990 + '","client_secret":"' + secret + '"}\n'
+        path = make_file('payload.json', line)
+        root = os.path.dirname(path)
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--fix-all', '--yes', '--no-backup', '--no-color', '--scan-json', root])
+        assert exc.value.code == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        for i in range(0, len(secret) - 11, 12):
+            assert secret[i : i + 12] not in after
+
+        with pytest.raises(SystemExit) as ci_exc:
+            main(['--ci', '--no-color', '--scan-json', root])
+        assert ci_exc.value.code == 0
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_long_jwt_with_second_dot_past_overlap_redacts_all_modes(self, make_file, mode):
+        from credactor.cli import main
+
+        rng = random.Random(2026121721)
+        jwt = (
+            'eyJ'
+            + cap_rand(rng, CAP_ALNUM_DASH, 50)
+            + '.'
+            + cap_rand(rng, CAP_ALNUM_DASH, 1150)
+            + '.'
+            + cap_rand(rng, CAP_ALNUM_DASH, 400)
+        )
+        start_col = 4000
+        path = make_file('auth.py', place_at_column(start_col, '', jwt))
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        assert findings[0]['type'] == 'pattern:JWT token'
+        assert findings[0]['full_value'] == jwt
+
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        _assert_no_secret_tail(after, jwt, start_col, mode)
+        for i in range(0, len(jwt) - 11, 12):
+            assert jwt[i : i + 12] not in after
         assert scan_file(path, config=rescan_cfg) == []
 
         ci_args = ['--ci', '--no-color']

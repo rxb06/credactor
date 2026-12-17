@@ -31,6 +31,7 @@ from .patterns import (
     SAFE_VALUES,
     SCAN_EXTENSIONS,
     VALUE_PATTERNS,
+    ValuePattern,
     _hash_keyed,
     _is_hash_context_at,
     _known_format,
@@ -177,6 +178,14 @@ _HASH_VAR_SUFFIXES = (
 # Cap line length to prevent regex backtracking on adversarial input
 # (e.g. minified JS, base64 blobs).  Real credentials never span 4 KiB.
 _MAX_LINE_LENGTH = 4096
+# Extra overlap read past _MAX_LINE_LENGTH so a token that starts before the
+# cap finishes intact instead of matching a truncated prefix.
+_MAX_LINE_OVERLAP = 1024
+_MAX_STRADDLE_QUOTED_LEN = 65536
+_KEYWORD_RETRY_WINDOW = 300
+_KEYWORD_RETRY_ENDPOS = 16384
+_UNQUOTED_VAL_TAIL_RE = re.compile(r'[^\s#;,\]}"\']+')
+_ASSIGN_LHS_RE = re.compile(r'["\']?(?P<var>[\w.\-]{1,128})["\']?\s*(?::=|[:=])\s*\Z')
 
 # Cap multiline block size to prevent ReDoS on huge triple-quoted strings.
 _MAX_BLOCK_SIZE = 8192
@@ -445,9 +454,203 @@ def _evaluate_candidate(
     return val
 
 
-def _scan_xml_attrs(
-    line: str,
+def _finding_raw(full_line: str, end: int, *, capped: bool) -> str:
+    """Return the stored raw line text for a finding ending at *end*."""
+    if not capped:
+        return full_line.rstrip()
+    limit = _MAX_LINE_LENGTH if end <= _MAX_LINE_LENGTH else end
+    return full_line[:limit].rstrip()
+
+
+def _evaluate_value_pattern_match(
+    vp: ValuePattern,
+    val: str,
+    m_start: int,
+    m_end: int,
     *,
+    scan_text: str,
+    full_line: str,
+    capped: bool,
+    deterministic: bool,
+    filepath: str,
+    lineno: int,
+    min_len: int,
+    config: Config | None,
+    allowlist: AllowList | None,
+    safe_set: set[str],
+    accept_part: Callable[..., bool],
+) -> list[tuple[int, int, Finding]]:
+    """Validate one VALUE_PATTERNS match and return zero or more candidate spans."""
+    # High-entropy / hex credential value detectors: apply path/slash
+    # and quote-prefix guards, then suppress when keyed as a hash.
+    if vp.label in _HEURISTIC_VALUE_LABELS:
+        if val.count('/') > 2:
+            return []
+        if m_start == 0 or scan_text[m_start - 1] not in ('"', "'"):
+            return []
+        if _is_hash_context_at(scan_text, m_start - 1):
+            logger.debug('%s:%d suppressed by hash context', filepath, lineno)
+            return []
+
+    raw = _finding_raw(full_line, m_end, capped=capped)
+
+    if vp.label == 'connection string':
+        is_ph, qparts = _placeholder_conn_query_parts(
+            val,
+            m_start,
+            raw,
+            vp_label=vp.label,
+            vp_severity=vp.severity,
+            filepath=filepath,
+            lineno=lineno,
+            config=config,
+            allowlist=allowlist,
+            accept=accept_part,
+        )
+        if is_ph:
+            return qparts
+
+    accepted = _evaluate_candidate(
+        val,
+        min_len=min_len,
+        floor=vp.min_entropy,
+        filepath=filepath,
+        lineno=lineno,
+        allowlist=allowlist,
+        skip_dotted_access=(deterministic or vp.label == 'JWT token'),
+        skip_url_and_path=deterministic,
+        allow_short=deterministic,
+        safe_values=safe_set,
+        is_vendor_pattern=deterministic,
+        vendor_keywords=vp.keywords,
+    )
+    if accepted is None:
+        return []
+
+    return [
+        (
+            m_start,
+            m_end,
+            _make_finding(
+                filepath,
+                lineno,
+                type=f'pattern:{vp.label}',
+                severity=vp.severity,
+                value=val,
+                raw=raw,
+            ),
+        )
+    ]
+
+
+def _scan_value_patterns(
+    scan_text: str,
+    *,
+    full_line: str,
+    capped: bool,
+    is_comment: bool,
+    filepath: str,
+    lineno: int,
+    min_len: int,
+    config: Config | None,
+    allowlist: AllowList | None,
+    safe_set: set[str],
+    accept_part: Callable[..., bool],
+) -> list[tuple[int, int, Finding]]:
+    """Run pass 1 (VALUE_PATTERNS) on *scan_text* and return candidate spans."""
+    candidates: list[tuple[int, int, Finding]] = []
+    gate_hit = _KEYWORD_GATE.search(scan_text) is not None
+    rows = VALUE_PATTERNS if gate_hit else _UNGATED_PATTERNS
+    scan_len = len(scan_text)
+    full_len = len(full_line)
+    retry_start = max(0, _MAX_LINE_LENGTH - _KEYWORD_RETRY_WINDOW)
+    for vp in rows:
+        # On comment lines, scan only deterministic rules (min_entropy == 0.0)
+        # so a commented-out live key or webhook URL is still caught while
+        # prose or example comments do not false-flag.
+        deterministic = vp.min_entropy == 0.0
+        if is_comment and not deterministic:
+            continue
+        if vp.keywords and not any(kw in scan_text for kw in vp.keywords):
+            continue
+        if vp.context and not any(c in scan_text for c in vp.context):
+            continue
+        matched_starts: set[int] = set()
+        for match in vp.pattern.finditer(scan_text):
+            m_start = match.start()
+            if m_start >= _MAX_LINE_LENGTH:
+                continue
+            val = match.group(0)
+            m_end = match.end()
+            if capped and m_end == scan_len < full_len:
+                ext_m = vp.pattern.match(full_line, m_start)
+                if ext_m is None:
+                    continue
+                val = ext_m.group(0)
+                m_end = ext_m.end()
+            matched_starts.add(m_start)
+            candidates.extend(
+                _evaluate_value_pattern_match(
+                    vp,
+                    val,
+                    m_start,
+                    m_end,
+                    scan_text=scan_text,
+                    full_line=full_line,
+                    capped=capped,
+                    deterministic=deterministic,
+                    filepath=filepath,
+                    lineno=lineno,
+                    min_len=min_len,
+                    config=config,
+                    allowlist=allowlist,
+                    safe_set=safe_set,
+                    accept_part=accept_part,
+                )
+            )
+        if capped and full_len > scan_len and vp.keywords:
+            for kw in vp.keywords:
+                search_pos = retry_start
+                while True:
+                    pos = scan_text.find(kw, search_pos, _MAX_LINE_LENGTH)
+                    if pos == -1:
+                        break
+                    search_pos = pos + 1
+                    if pos in matched_starts:
+                        continue
+                    ext_m = vp.pattern.match(
+                        full_line, pos, min(full_len, pos + _KEYWORD_RETRY_ENDPOS)
+                    )
+                    if ext_m is None:
+                        continue
+                    matched_starts.add(pos)
+                    candidates.extend(
+                        _evaluate_value_pattern_match(
+                            vp,
+                            ext_m.group(0),
+                            pos,
+                            ext_m.end(),
+                            scan_text=scan_text,
+                            full_line=full_line,
+                            capped=capped,
+                            deterministic=deterministic,
+                            filepath=filepath,
+                            lineno=lineno,
+                            min_len=min_len,
+                            config=config,
+                            allowlist=allowlist,
+                            safe_set=safe_set,
+                            accept_part=accept_part,
+                        )
+                    )
+    return candidates
+
+
+def _scan_xml_attrs(
+    scan_text: str,
+    *,
+    full_line: str,
+    capped: bool,
     filepath: str,
     lineno: int,
     min_len: int,
@@ -457,9 +660,12 @@ def _scan_xml_attrs(
     safe_set: set[str],
     accept_part: Callable[..., bool],
 ) -> list[tuple[int, int, Finding]]:
-    """Run pass 2 (XML attributes) on *line* and return candidate spans."""
+    """Run pass 2 (XML attributes) on *scan_text* and return candidate spans."""
     candidates: list[tuple[int, int, Finding]] = []
-    for xml_key, xml_val, xml_span in xml_attr_finditer(line):
+    for xml_key, xml_val, xml_span in xml_attr_finditer(scan_text):
+        val_start, val_end = xml_span
+        if val_start >= _MAX_LINE_LENGTH:
+            continue
         if not CRED_VAR_PATTERNS.search(xml_key):
             continue
         # Gate on the stripped value (matches the prior length/entropy checks);
@@ -478,11 +684,12 @@ def _scan_xml_attrs(
             is None
         ):
             continue
-        xml_start = xml_span[0] + (len(xml_val) - len(xml_val.lstrip()))
+        xml_start = val_start + (len(xml_val) - len(xml_val.lstrip()))
+        raw = _finding_raw(full_line, val_end, capped=capped)
         if _is_redacted_conn_url(
             xml_stripped,
             xml_start,
-            line.rstrip(),
+            raw,
             filepath=filepath,
             lineno=lineno,
             config=config,
@@ -492,24 +699,97 @@ def _scan_xml_attrs(
             continue
         candidates.append(
             (
-                xml_span[0],
-                xml_span[1],
+                val_start,
+                val_end,
                 _make_finding(
                     filepath,
                     lineno,
                     type=f'xml-attr:{xml_key}',
                     severity=_severity_for_variable(xml_key),
                     value=xml_val,
-                    raw=line.rstrip(),
+                    raw=raw,
                 ),
             )
         )
     return candidates
 
 
-def _scan_assignments(
-    line: str,
+def _evaluate_assignment_candidate(
+    var: str,
+    val: str,
+    val_start: int,
+    val_end: int,
     *,
+    full_line: str,
+    capped: bool,
+    filepath: str,
+    lineno: int,
+    min_len: int,
+    ent_threshold: float,
+    config: Config | None,
+    allowlist: AllowList | None,
+    safe_set: set[str],
+    accept_part: Callable[..., bool],
+) -> tuple[int, int, Finding] | None:
+    """Validate one assignment candidate and return its finding span or None."""
+    if not CRED_VAR_PATTERNS.search(var):
+        return None
+    # Skip hash/digest/checksum storage: these are derived values
+    low_var = var.lower()
+    if any(low_var.endswith(s) for s in _HASH_VAR_SUFFIXES):
+        return None
+    val_stripped = val.strip()
+    # H7: a password-family variable gets a lower entropy floor so memorable
+    # weak passwords (e.g. "Summer2024!") are not silently dropped.
+    floor = (
+        min(ent_threshold, PASSWORD_ENTROPY_FLOOR) if _is_password_family(var) else ent_threshold
+    )
+    if (
+        _evaluate_candidate(
+            val_stripped,
+            min_len=min_len,
+            floor=floor,
+            filepath=filepath,
+            lineno=lineno,
+            allowlist=allowlist,
+            safe_values=safe_set,
+        )
+        is None
+    ):
+        return None
+    val_stripped_start = val_start + (len(val) - len(val.lstrip()))
+    raw = _finding_raw(full_line, val_end, capped=capped)
+    if _is_redacted_conn_url(
+        val_stripped,
+        val_stripped_start,
+        raw,
+        filepath=filepath,
+        lineno=lineno,
+        config=config,
+        allowlist=allowlist,
+        accept=accept_part,
+    ):
+        return None
+
+    return (
+        val_start,
+        val_end,
+        _make_finding(
+            filepath,
+            lineno,
+            type=f'variable:{var}',
+            severity=_severity_for_variable(var),
+            value=val_stripped,
+            raw=raw,
+        ),
+    )
+
+
+def _scan_assignments(
+    scan_text: str,
+    *,
+    full_line: str,
+    capped: bool,
     filepath: str,
     lineno: int,
     min_len: int,
@@ -519,68 +799,81 @@ def _scan_assignments(
     safe_set: set[str],
     accept_part: Callable[..., bool],
 ) -> list[tuple[int, int, Finding]]:
-    """Run pass 3 (variable assignments) on *line* and return candidate spans."""
+    """Run pass 3 (variable assignments) on *scan_text* and return candidate spans."""
     candidates: list[tuple[int, int, Finding]] = []
-    for match in ASSIGNMENT_RE.finditer(line):
+    emitted_spans: set[tuple[int, int]] = set()
+    scan_len = len(scan_text)
+    full_len = len(full_line)
+    for match in ASSIGNMENT_RE.finditer(scan_text):
         var = match.group('var')
         # #13 fix: use the correct capture group (quoted vs unquoted)
         grp = 'val_q' if match.group('val_q') else 'val_u'
+        val_start = match.start(grp)
+        if val_start >= _MAX_LINE_LENGTH:
+            continue
         val = match.group(grp) or ''
+        val_end = match.end(grp)
+        if grp == 'val_u' and capped and val_end == scan_len < full_len and not val.endswith('}'):
+            ext_m = _UNQUOTED_VAL_TAIL_RE.match(full_line, val_end)
+            if ext_m is not None:
+                val_end = ext_m.end()
+                val = full_line[val_start:val_end]
 
-        if not CRED_VAR_PATTERNS.search(var):
-            continue
-        # Skip hash/digest/checksum storage: these are derived values
-        low_var = var.lower()
-        if any(low_var.endswith(s) for s in _HASH_VAR_SUFFIXES):
-            continue
-        val_stripped = val.strip()
-        # H7: a password-family variable gets a lower entropy floor so memorable
-        # weak passwords (e.g. "Summer2024!") are not silently dropped.
-        floor = (
-            min(ent_threshold, PASSWORD_ENTROPY_FLOOR)
-            if _is_password_family(var)
-            else ent_threshold
-        )
-        if (
-            _evaluate_candidate(
-                val_stripped,
-                min_len=min_len,
-                floor=floor,
-                filepath=filepath,
-                lineno=lineno,
-                allowlist=allowlist,
-                safe_values=safe_set,
-            )
-            is None
-        ):
-            continue
-        val_start = match.start(grp) + (len(val) - len(val.lstrip()))
-        if _is_redacted_conn_url(
-            val_stripped,
+        cand = _evaluate_assignment_candidate(
+            var,
+            val,
             val_start,
-            line.rstrip(),
+            val_end,
+            full_line=full_line,
+            capped=capped,
             filepath=filepath,
             lineno=lineno,
+            min_len=min_len,
+            ent_threshold=ent_threshold,
             config=config,
             allowlist=allowlist,
-            accept=accept_part,
-        ):
-            continue
-
-        candidates.append(
-            (
-                match.start(grp),
-                match.end(grp),
-                _make_finding(
-                    filepath,
-                    lineno,
-                    type=f'variable:{var}',
-                    severity=_severity_for_variable(var),
-                    value=val_stripped,
-                    raw=line.rstrip(),
-                ),
-            )
+            safe_set=safe_set,
+            accept_part=accept_part,
         )
+        if cand is not None:
+            emitted_spans.add((val_start, val_end))
+            candidates.append(cand)
+
+    if capped and full_len > scan_len:
+        for q in ('"', "'"):
+            q_pos = scan_text.rfind(q)
+            if not (0 <= q_pos < _MAX_LINE_LENGTH) or q_pos + 1 >= _MAX_LINE_LENGTH:
+                continue
+            lhs_m = _ASSIGN_LHS_RE.search(scan_text[max(0, q_pos - 200) : q_pos])
+            if lhs_m is None:
+                continue
+            close_pos = full_line.find(
+                q, q_pos + 1, min(full_len, q_pos + 1 + _MAX_STRADDLE_QUOTED_LEN)
+            )
+            if close_pos <= q_pos + 1:
+                continue
+            span = (q_pos + 1, close_pos)
+            if span in emitted_spans:
+                continue
+            cand = _evaluate_assignment_candidate(
+                lhs_m.group('var'),
+                full_line[q_pos + 1 : close_pos],
+                q_pos + 1,
+                close_pos,
+                full_line=full_line,
+                capped=capped,
+                filepath=filepath,
+                lineno=lineno,
+                min_len=min_len,
+                ent_threshold=ent_threshold,
+                config=config,
+                allowlist=allowlist,
+                safe_set=safe_set,
+                accept_part=accept_part,
+            )
+            if cand is not None:
+                emitted_spans.add(span)
+                candidates.append(cand)
     return candidates
 
 
@@ -604,9 +897,15 @@ def scan_line(
         logger.debug('%s:%d suppressed by inline credactor:ignore', filepath, lineno)
         return findings
 
-    if len(line) > _MAX_LINE_LENGTH:
-        line = line[:_MAX_LINE_LENGTH]
-        stripped = line.strip()
+    full_line = line
+    capped = len(full_line) > _MAX_LINE_LENGTH
+    if capped:
+        base_line = full_line[:_MAX_LINE_LENGTH]
+        stripped = base_line.strip()
+        scan_text = full_line[: _MAX_LINE_LENGTH + _MAX_LINE_OVERLAP]
+    else:
+        base_line = full_line
+        scan_text = full_line
 
     ent_threshold = config.entropy_threshold if config else ENTROPY_DEFAULT
     min_len = config.min_value_length if config else MIN_LEN_DEFAULT
@@ -627,95 +926,27 @@ def scan_line(
     # Candidates carry a transient (start, end) char span alongside each Finding
     # for cross-pass span dedup (L2). The span lives in a parallel tuple so the
     # Finding TypedDict stays clean.
-    candidates: list[tuple[int, int, Finding]] = []
-
-    # --- 1. High-value VALUE_PATTERNS scan ---
-    gate_hit = _KEYWORD_GATE.search(line) is not None
-    rows = VALUE_PATTERNS if gate_hit else _UNGATED_PATTERNS
-    for vp in rows:
-        # M3: on comment lines, scan only deterministic rules
-        # (min_entropy == 0.0) so a commented-out live key or webhook URL is
-        # still caught while prose/example comments do not false-flag.
-        deterministic = vp.min_entropy == 0.0
-        if is_comment and not deterministic:
-            continue
-        if vp.keywords and not any(kw in line for kw in vp.keywords):
-            continue
-        if vp.context and not any(c in line for c in vp.context):
-            continue
-        for match in vp.pattern.finditer(line):
-            val = match.group(0)
-
-            # high-entropy / hex credential value detectors: a path/slash +
-            # quote-prefix guard, then suppression when the line keys a hash.
-            if vp.label in _HEURISTIC_VALUE_LABELS:
-                if val.count('/') > 2:
-                    continue
-                start = match.start()
-                if start == 0 or line[start - 1] not in ('"', "'"):
-                    continue
-                # SCAN-1: suppress only when THIS value's own key is a hash key
-                # (and not a credential key) — scoped, not line-global.
-                if _is_hash_context_at(line, start - 1):
-                    logger.debug('%s:%d suppressed by hash context', filepath, lineno)
-                    continue
-
-            if vp.label == 'connection string':
-                is_ph, qparts = _placeholder_conn_query_parts(
-                    val,
-                    match.start(),
-                    line.rstrip(),
-                    vp_label=vp.label,
-                    vp_severity=vp.severity,
-                    filepath=filepath,
-                    lineno=lineno,
-                    config=config,
-                    allowlist=allowlist,
-                    accept=accept_part,
-                )
-                if is_ph:
-                    candidates.extend(qparts)
-                    continue
-
-            # L1: deterministic rules and compact JWTs bypass the
-            # dotted-access heuristic inside _is_safe_value.
-            accepted = _evaluate_candidate(
-                val,
-                min_len=min_len,
-                floor=vp.min_entropy,
-                filepath=filepath,
-                lineno=lineno,
-                allowlist=allowlist,
-                skip_dotted_access=(deterministic or vp.label == 'JWT token'),
-                skip_url_and_path=deterministic,
-                allow_short=deterministic,
-                safe_values=safe_set,
-                is_vendor_pattern=deterministic,
-                vendor_keywords=vp.keywords,
-            )
-            if accepted is None:
-                continue
-
-            candidates.append(
-                (
-                    match.start(),
-                    match.end(),
-                    _make_finding(
-                        filepath,
-                        lineno,
-                        type=f'pattern:{vp.label}',
-                        severity=vp.severity,
-                        value=val,
-                        raw=line.rstrip(),
-                    ),
-                )
-            )
+    candidates = _scan_value_patterns(
+        scan_text,
+        full_line=full_line,
+        capped=capped,
+        is_comment=is_comment,
+        filepath=filepath,
+        lineno=lineno,
+        min_len=min_len,
+        config=config,
+        allowlist=allowlist,
+        safe_set=safe_set,
+        accept_part=accept_part,
+    )
 
     # --- 2. XML attribute check (#21) ---
     if not is_comment:
         candidates.extend(
             _scan_xml_attrs(
-                line,
+                scan_text,
+                full_line=full_line,
+                capped=capped,
                 filepath=filepath,
                 lineno=lineno,
                 min_len=min_len,
@@ -730,9 +961,9 @@ def scan_line(
     # --- 3. Assignment check ---
     # L2: pass 3 is skipped (not early-returned) under these conditions so passes
     # 1/2 candidates still reach the dedup.
-    dynamic_lookup = DYNAMIC_LOOKUP_RE.search(line)
+    dynamic_lookup = DYNAMIC_LOOKUP_RE.search(base_line)
     run_assignment = not (
-        (is_comment and '=' not in line and ':' not in line)
+        (is_comment and '=' not in base_line and ':' not in base_line)
         or (is_comment and any(kw in stripped for kw in ('def ', 'async def ', 'class ')))
         or stripped.startswith(('def ', 'async def ', 'class '))
         or dynamic_lookup
@@ -746,7 +977,9 @@ def scan_line(
     if run_assignment:
         candidates.extend(
             _scan_assignments(
-                line,
+                scan_text,
+                full_line=full_line,
+                capped=capped,
                 filepath=filepath,
                 lineno=lineno,
                 min_len=min_len,
