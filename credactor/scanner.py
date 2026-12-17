@@ -1557,8 +1557,27 @@ def _sweep_leaves_a_copy(value: str, block: str, opening_line: str) -> bool:
     return False
 
 
+def _subtract_spans(start: int, end: int, spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return uncovered sub-intervals of ``[start, end)`` after removing *spans*."""
+    overlapping = sorted((vs, ve) for vs, ve in spans if vs < end and start < ve)
+    residuals: list[tuple[int, int]] = []
+    cur = start
+    for vs, ve in overlapping:
+        if vs > cur:
+            residuals.append((cur, vs))
+        if ve > cur:
+            cur = ve
+    if cur < end:
+        residuals.append((cur, end))
+    return residuals
+
+
 def _block_value_copies(
-    block: str, block_lineno: int, prefix: str, val: str
+    block: str,
+    block_lineno: int,
+    prefix: str,
+    val: str,
+    skip_spans: list[tuple[int, int]] | None = None,
 ) -> list[tuple[int, bool, str]]:
     """``(line, hash_keyed, line_text)`` for each copy of *val* in *block*, in
     order. *prefix* is the opening line's text before the block. The line text
@@ -1569,6 +1588,9 @@ def _block_value_copies(
     copies: list[tuple[int, bool, str]] = []
     pos = block.find(val)
     while pos >= 0:
+        if skip_spans and any(vs < pos + len(val) and pos < ve for vs, ve in skip_spans):
+            pos = block.find(val, pos + 1)
+            continue
         nl = block.rfind('\n', 0, pos)
         end = block.find('\n', pos)
         text = block[nl + 1 : len(block) if end < 0 else end]
@@ -1589,11 +1611,16 @@ def _overlaps_line_finding(
 ) -> bool:
     """Return True if *val* overlaps an already-reported finding on the same
     untruncated line (e.g. a hex/base64 fragment inside a vendor token, or a
-    connection string already decomposed by the per-line pass)."""
+    connection string already decomposed by the per-line pass). A separate copy
+    of *val* on the line, outside those findings, is not an overlap."""
     if len(line_text) > _MAX_LINE_LENGTH or not existing_vals:
         return False
     if any(val in ev for ev in existing_vals):
-        return True
+        rest = line_text
+        for ev in sorted(existing_vals, key=len, reverse=True):
+            if val in ev:
+                rest = rest.replace(ev, ' ')
+        return val not in rest
     return label == 'connection string' and any(ev in val for ev in existing_vals)
 
 
@@ -1649,6 +1676,160 @@ def _multiline_placeholder_conn_parts(
         copies = _block_value_copies(block, block_lineno, prefix, qval)
         found.append((block, block_lineno, shown, vp_label, vp_severity, qval, copies))
     return True
+
+
+def _emit_residual_heuristic_matches(
+    vp: ValuePattern,
+    block: str,
+    m_start: int,
+    m_end: int,
+    vendor_spans: list[tuple[int, int]],
+    *,
+    block_lineno: int,
+    prefix: str,
+    shown: str,
+    filepath: str,
+    allowlist: AllowList | None,
+    min_len: int,
+    safe_set: set[str],
+    done: set[str],
+    found: list[tuple[str, int, str, str, str, str, list[tuple[int, bool, str]]]],
+) -> None:
+    """Re-scan uncovered sub-intervals of a heuristic match overlapping vendor spans."""
+    for rs, re_end in _subtract_spans(m_start, m_end, vendor_spans):
+        for sub in vp.pattern.finditer(block[rs:re_end]):
+            sub_val = sub.group(0)
+            if sub_val in done:
+                continue
+            if (
+                _evaluate_candidate(
+                    sub_val,
+                    min_len=min_len,
+                    floor=vp.min_entropy,
+                    filepath=filepath,
+                    lineno=block_lineno,
+                    allowlist=allowlist,
+                    skip_dotted_access=False,
+                    skip_url_and_path=False,
+                    allow_short=False,
+                    safe_values=safe_set,
+                    is_vendor_pattern=False,
+                    vendor_keywords=vp.keywords,
+                )
+                is None
+            ):
+                continue
+            done.add(sub_val)
+            copies = _block_value_copies(
+                block, block_lineno, prefix, sub_val, skip_spans=vendor_spans
+            )
+            found.append((block, block_lineno, shown, vp.label, vp.severity, sub_val, copies))
+
+
+def _scan_block_patterns(
+    block: str,
+    *,
+    block_lineno: int,
+    prefix: str,
+    shown: str,
+    filepath: str,
+    config: Config | None,
+    allowlist: AllowList | None,
+    ent_threshold: float,
+    min_len: int,
+    safe_set: set[str],
+    found: list[tuple[str, int, str, str, str, str, list[tuple[int, bool, str]]]],
+) -> None:
+    """Run VALUE_PATTERNS on one multiline block and append matches to *found*."""
+    # Each distinct value is handled once per block, whichever rule matches it
+    # first. Accepted deterministic vendor spans are recorded so later heuristic
+    # rules do not emit a duplicate finding for a fragment overlapping the token.
+    done: set[str] = set()
+    det_accepted: set[str] = set()
+    vendor_spans: list[tuple[int, int]] = []
+    gate_hit = _KEYWORD_GATE.search(block) is not None
+    rows = VALUE_PATTERNS if gate_hit else _UNGATED_PATTERNS
+    for vp in rows:
+        if vp.keywords and not any(kw in block for kw in vp.keywords):
+            continue
+        if vp.context and not any(c in block for c in vp.context):
+            continue
+        deterministic = vp.min_entropy == 0.0
+        heuristic = vp.label in _HEURISTIC_VALUE_LABELS
+        for match in vp.pattern.finditer(block):
+            val = match.group(0)
+            m_start, m_end = match.start(), match.end()
+            if deterministic and val in det_accepted:
+                vendor_spans.append((m_start, m_end))
+            if val in done:
+                continue
+            if heuristic and any(m_start < ve and vs < m_end for vs, ve in vendor_spans):
+                _emit_residual_heuristic_matches(
+                    vp,
+                    block,
+                    m_start,
+                    m_end,
+                    vendor_spans,
+                    block_lineno=block_lineno,
+                    prefix=prefix,
+                    shown=shown,
+                    filepath=filepath,
+                    allowlist=allowlist,
+                    min_len=min_len,
+                    safe_set=safe_set,
+                    done=done,
+                    found=found,
+                )
+                continue
+            if vp.label == 'connection string' and _multiline_placeholder_conn_parts(
+                val,
+                m_start,
+                block=block,
+                block_lineno=block_lineno,
+                prefix=prefix,
+                shown=shown,
+                vp_label=vp.label,
+                vp_severity=vp.severity,
+                filepath=filepath,
+                config=config,
+                allowlist=allowlist,
+                ent_threshold=ent_threshold,
+                min_len=min_len,
+                safe_set=safe_set,
+                done=done,
+                found=found,
+            ):
+                continue
+            if (
+                _evaluate_candidate(
+                    val,
+                    min_len=min_len,
+                    floor=vp.min_entropy,
+                    filepath=filepath,
+                    lineno=block_lineno,
+                    allowlist=allowlist,
+                    skip_dotted_access=(deterministic or vp.label == 'JWT token'),
+                    skip_url_and_path=deterministic,
+                    allow_short=deterministic,
+                    safe_values=safe_set,
+                    is_vendor_pattern=deterministic,
+                    vendor_keywords=vp.keywords,
+                )
+                is None
+            ):
+                continue
+            done.add(val)
+            if deterministic:
+                det_accepted.add(val)
+                vendor_spans.append((m_start, m_end))
+            copies = _block_value_copies(
+                block,
+                block_lineno,
+                prefix,
+                val,
+                skip_spans=vendor_spans if heuristic else None,
+            )
+            found.append((block, block_lineno, shown, vp.label, vp.severity, val, copies))
 
 
 def _scan_multiline_strings(
@@ -1717,66 +1898,24 @@ def _scan_multiline_strings(
                 )
                 block = block[:_MAX_BLOCK_SIZE]
 
-            # Run value patterns on the block. Each distinct value is handled
-            # once per block, whichever rule matches it first.
-            done: set[str] = set()
             body_start = idx + len(open_delim)
             prefix = full_text[full_text.rfind('\n', 0, body_start) + 1 : body_start]
             # The whole block (already capped at _MAX_BLOCK_SIZE): the report
             # cuts it for display only after masking (SR-05).
             shown = block.replace('\n', '\\n')
-            gate_hit = _KEYWORD_GATE.search(block) is not None
-            rows = VALUE_PATTERNS if gate_hit else _UNGATED_PATTERNS
-            for vp in rows:
-                if vp.keywords and not any(kw in block for kw in vp.keywords):
-                    continue
-                if vp.context and not any(c in block for c in vp.context):
-                    continue
-                deterministic = vp.min_entropy == 0.0
-                for match in vp.pattern.finditer(block):
-                    val = match.group(0)
-                    if val in done:
-                        continue
-                    if vp.label == 'connection string' and _multiline_placeholder_conn_parts(
-                        val,
-                        match.start(),
-                        block=block,
-                        block_lineno=block_lineno,
-                        prefix=prefix,
-                        shown=shown,
-                        vp_label=vp.label,
-                        vp_severity=vp.severity,
-                        filepath=filepath,
-                        config=config,
-                        allowlist=allowlist,
-                        ent_threshold=ent_threshold,
-                        min_len=min_len,
-                        safe_set=safe_set,
-                        done=done,
-                        found=found,
-                    ):
-                        continue
-                    if (
-                        _evaluate_candidate(
-                            val,
-                            min_len=min_len,
-                            floor=vp.min_entropy,
-                            filepath=filepath,
-                            lineno=block_lineno,
-                            allowlist=allowlist,
-                            skip_dotted_access=(deterministic or vp.label == 'JWT token'),
-                            skip_url_and_path=deterministic,
-                            allow_short=deterministic,
-                            safe_values=safe_set,
-                            is_vendor_pattern=deterministic,
-                            vendor_keywords=vp.keywords,
-                        )
-                        is None
-                    ):
-                        continue
-                    done.add(val)
-                    copies = _block_value_copies(block, block_lineno, prefix, val)
-                    found.append((block, block_lineno, shown, vp.label, vp.severity, val, copies))
+            _scan_block_patterns(
+                block,
+                block_lineno=block_lineno,
+                prefix=prefix,
+                shown=shown,
+                filepath=filepath,
+                config=config,
+                allowlist=allowlist,
+                ent_threshold=ent_threshold,
+                min_len=min_len,
+                safe_set=safe_set,
+                found=found,
+            )
 
             start = end_idx + len(close_delim)
 

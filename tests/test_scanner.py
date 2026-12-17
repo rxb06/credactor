@@ -26,6 +26,9 @@ from tests._straddle_samples import (
     CAP_ALNUM,
     CAP_ALNUM_DASH,
     CAP_B64,
+    CAP_DIGITS,
+    CAP_HEX_LOWER,
+    CAP_UPPER_DIGITS,
     DETERMINISTIC_STRADDLE_SAMPLES,
     SPECIFIC_STRADDLE_CASES,
     cap_rand,
@@ -2632,3 +2635,219 @@ class TestBacktickQuotedAssignments:
         findings = scan_file(path, config=Config(no_color=True))
         assert [f['full_value'] for f in findings] == [ghp]
         assert findings[0]['type'] == 'pattern:GitHub token'
+
+
+def _multiline_vendor_samples() -> list[tuple[str, str, str]]:
+    """Build synthetic (case_id, expected_label, token) for block vendor dedup tests."""
+    rng = random.Random(2026121901)
+    return [
+        ('vault_hvs', 'Vault token', 'hv' + 's.' + cap_rand(rng, CAP_ALNUM_DASH, 100)),
+        ('vault_hvb', 'Vault token', 'hv' + 'b.' + cap_rand(rng, CAP_ALNUM_DASH, 100)),
+        (
+            'terraform_cloud',
+            'Terraform Cloud token',
+            cap_rand(rng, CAP_ALNUM, 14) + '.atlas' + 'v1.' + cap_rand(rng, CAP_ALNUM_DASH, 72),
+        ),
+        (
+            'slack_workflow_webhook',
+            'Slack webhook URL',
+            'https://'
+            + 'hooks.slack.com/workflows/'
+            + 'T'
+            + cap_rand(rng, CAP_UPPER_DIGITS, 8)
+            + '/A'
+            + cap_rand(rng, CAP_UPPER_DIGITS, 8)
+            + '/'
+            + cap_rand(rng, CAP_DIGITS, 10)
+            + '/'
+            + cap_rand(rng, CAP_ALNUM, 36),
+        ),
+        (
+            'discord_webhook',
+            'Discord webhook URL',
+            'https://'
+            + 'discord.com/api/webhooks/'
+            + cap_rand(rng, CAP_DIGITS, 18)
+            + '/'
+            + cap_rand(rng, CAP_ALNUM_DASH, 68),
+        ),
+        (
+            'postman_pmak',
+            'Postman API key',
+            'PM'
+            + 'AK-'
+            + cap_rand(rng, CAP_HEX_LOWER, 24)
+            + '-'
+            + cap_rand(rng, CAP_HEX_LOWER, 34),
+        ),
+    ]
+
+
+_MULTILINE_VENDOR_SAMPLES = _multiline_vendor_samples()
+
+
+def _wrap_block(style: str, body_lines: list[str]) -> tuple[str, list[str]]:
+    if style == 'py_triple':
+        return 'doc.py', ['DOC = """\n', *body_lines, '"""\n']
+    return 'doc.js', ['const DOC = `\n', *body_lines, '`;\n']
+
+
+class TestMultilineVendorSpanDedup:
+    """Block-pass deterministic vendor matches suppress inner heuristic duplicates."""
+
+    @pytest.mark.parametrize('order', ['{body} {token}', '{token} {body}'])
+    def test_body_copy_beside_the_token_on_one_line_reported(self, order):
+        body = cap_rand(random.Random(2026122103), CAP_ALNUM, 95)
+        token = 'hv' + 's.' + body
+        lines = ['x = """\n', order.format(body=body, token=token) + '\n', '"""\n']
+        findings = scan_lines('app.py', lines, config=Config(no_color=True))
+        assert {(f['line'], f['full_value']) for f in findings} == {(2, body), (2, token)}
+        assert len(findings) == 2
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    @pytest.mark.parametrize(
+        ('case_id', 'expected_label', 'token'),
+        _MULTILINE_VENDOR_SAMPLES,
+        ids=[row[0] for row in _MULTILINE_VENDOR_SAMPLES],
+    )
+    def test_long_line_vendor_token_emits_single_finding(
+        self, style, case_id, expected_label, token
+    ):
+        pad = ' ' * (_MAX_LINE_LENGTH + 50)
+        filename, lines = _wrap_block(style, [f'{pad}{token}\n'])
+        findings = scan_lines(filename, lines, config=Config(no_color=True))
+
+        assert len(findings) == 1, (case_id, style, findings)
+        assert findings[0]['type'] == f'multiline:{expected_label}'
+        assert findings[0]['full_value'] == token
+        assert findings[0]['line'] == 2
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    def test_duplicate_vendor_token_in_block_suppresses_second_span_heuristic(self, style):
+        rng = random.Random(2026121902)
+        token = 'hv' + 's.' + cap_rand(rng, CAP_ALNUM_DASH, 100)
+        pad = ' ' * (_MAX_LINE_LENGTH + 50)
+        filename, lines = _wrap_block(style, [f'{pad}{token} {token}\n'])
+        findings = scan_lines(filename, lines, config=Config(no_color=True))
+
+        assert len(findings) == 1, (style, findings)
+        assert findings[0]['type'] == 'multiline:Vault token'
+        assert findings[0]['full_value'] == token
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    @pytest.mark.parametrize(
+        ('case_id', 'expected_label', 'token'),
+        _MULTILINE_VENDOR_SAMPLES,
+        ids=[row[0] for row in _MULTILINE_VENDOR_SAMPLES],
+    )
+    def test_short_line_vendor_token_emits_single_finding(
+        self, style, case_id, expected_label, token
+    ):
+        filename, lines = _wrap_block(style, [f'  {token}\n'])
+        findings = scan_lines(filename, lines, config=Config(no_color=True))
+
+        assert len(findings) == 1, (case_id, style, findings)
+        assert findings[0]['full_value'] == token
+        assert findings[0]['type'].endswith(f':{expected_label}')
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    @pytest.mark.parametrize('layout', ['other_line', 'same_long_line'])
+    @pytest.mark.parametrize('heuristic_kind', ['hex40', 'b64_64'])
+    def test_separate_heuristic_secret_in_same_block_still_reported(
+        self, style, layout, heuristic_kind
+    ):
+        rng = random.Random(2026121903)
+        vault_tok = 'hv' + 's.' + cap_rand(rng, CAP_ALNUM_DASH, 100)
+        extra = (
+            cap_rand(rng, CAP_HEX_LOWER, 40)
+            if heuristic_kind == 'hex40'
+            else cap_rand(rng, CAP_ALNUM, 64)
+        )
+        pad = ' ' * (_MAX_LINE_LENGTH + 50)
+        if layout == 'other_line':
+            body = [f'{pad}{vault_tok}\n', f'{extra}\n']
+        else:
+            body = [f'{pad}{vault_tok} {extra}\n']
+        filename, lines = _wrap_block(style, body)
+        findings = scan_lines(filename, lines, config=Config(no_color=True))
+
+        assert sorted(f['full_value'] for f in findings) == sorted([vault_tok, extra])
+        assert len(findings) == 2
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    @pytest.mark.parametrize('line_kind', ['short', 'long'])
+    @pytest.mark.parametrize(
+        'case_kind',
+        ['discord_slack', 'vault_slash_path', 'terraform_plus_extra'],
+    )
+    def test_overlapping_heuristic_suffix_outside_vendor_span_suppressed(
+        self, style, line_kind, case_kind
+    ):
+        rng = random.Random(2026121904)
+        if case_kind == 'discord_slack':
+            token = (
+                'https://'
+                + 'discord.com/api/webhooks/'
+                + cap_rand(rng, CAP_DIGITS, 18)
+                + '/'
+                + cap_rand(rng, CAP_ALNUM_DASH, 68)
+            )
+            line_text = f'{token}/slack'
+            expected_label = 'Discord webhook URL'
+        elif case_kind == 'vault_slash_path':
+            token = 'hv' + 's.' + cap_rand(rng, CAP_ALNUM, 95)
+            line_text = f'{token}/path'
+            expected_label = 'Vault token'
+        else:
+            token = cap_rand(rng, CAP_ALNUM, 14) + '.atlas' + 'v1.' + cap_rand(rng, CAP_ALNUM, 67)
+            line_text = f'{token}+extra'
+            expected_label = 'Terraform Cloud token'
+
+        pad = '  ' if line_kind == 'short' else ' ' * (_MAX_LINE_LENGTH + 50)
+        filename, lines = _wrap_block(style, [f'{pad}{line_text}\n'])
+        findings = scan_lines(filename, lines, config=Config(no_color=True))
+
+        assert len(findings) == 1, (style, line_kind, case_kind, findings)
+        assert findings[0]['full_value'] == token
+        assert findings[0]['type'].endswith(f':{expected_label}')
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    @pytest.mark.parametrize('line_kind', ['short', 'long'])
+    def test_residual_secret_adjacent_to_vendor_span_still_reported(self, style, line_kind):
+        rng = random.Random(2026121905)
+        vault_tok = 'hv' + 's.' + cap_rand(rng, CAP_ALNUM, 95)
+        residual = cap_rand(rng, CAP_ALNUM, 64)
+        pad = '  ' if line_kind == 'short' else ' ' * (_MAX_LINE_LENGTH + 50)
+        filename, lines = _wrap_block(style, [f'{pad}{vault_tok}/{residual}\n'])
+        findings = scan_lines(filename, lines, config=Config(no_color=True))
+
+        assert len(findings) == 2, (style, line_kind, findings)
+        assert any(
+            f['full_value'] == vault_tok and f['type'].endswith(':Vault token') for f in findings
+        )
+        other = [f for f in findings if f['full_value'] != vault_tok]
+        assert len(other) == 1
+        assert residual in other[0]['full_value']
+        assert vault_tok[4:] not in other[0]['full_value']
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    @pytest.mark.parametrize('line_kind', ['short', 'long'])
+    def test_standalone_copy_of_vendor_body_reports_at_standalone_line(self, style, line_kind):
+        rng = random.Random(2026121906)
+        body_part = cap_rand(rng, CAP_ALNUM, 95)
+        vault_tok = 'hv' + 's.' + body_part
+        if line_kind == 'short':
+            body = [f'  {vault_tok}\n', f'  {body_part}\n']
+        else:
+            pad = ' ' * (_MAX_LINE_LENGTH + 50)
+            comment = '# ' if style == 'py_triple' else '// '
+            body = [f'{pad}{vault_tok}\n', f'{comment}{body_part}\n']
+        filename, lines = _wrap_block(style, body)
+        findings = scan_lines(filename, lines, config=Config(no_color=True))
+
+        assert len(findings) == 2, (style, line_kind, findings)
+        by_val = {f['full_value']: f for f in findings}
+        assert by_val[vault_tok]['line'] == 2
+        assert by_val[vault_tok]['type'].endswith(':Vault token')
+        assert by_val[body_part]['line'] == 3
+        assert by_val[body_part]['type'].endswith(':high-entropy string')
