@@ -190,6 +190,50 @@ _ASSIGN_LHS_RE = re.compile(r'["\']?(?P<var>[\w.\-]{1,128})["\']?\s*(?::=|[:=])\
 # Cap multiline block size to prevent ReDoS on huge triple-quoted strings.
 _MAX_BLOCK_SIZE = 8192
 
+_C_COMMENT_EXTS = frozenset(
+    {'.js', '.ts', '.jsx', '.tsx', '.go', '.java', '.kt', '.cs', '.php', '.tf', '.hcl'}
+)
+_HASH_COMMENT_EXTS = frozenset(
+    {
+        '.py',
+        '.sh',
+        '.bash',
+        '.rb',
+        '.yaml',
+        '.yml',
+        '.toml',
+        '.ini',
+        '.cfg',
+        '.conf',
+        '.config',
+        '.env',
+        '.properties',
+        '.tf',
+        '.hcl',
+        '.php',
+    }
+)
+_BACKTICK_ESCAPE_EXTS = frozenset({'.js', '.ts', '.jsx', '.tsx'})
+_JS_REGEX_PREFIX_CHARS = frozenset('=([{},;:!&|?~+-*%^<>')
+_JS_REGEX_KEYWORDS = frozenset(
+    {
+        'return',
+        'case',
+        'throw',
+        'typeof',
+        'void',
+        'delete',
+        'in',
+        'instanceof',
+        'new',
+        'yield',
+        'await',
+        'else',
+        'do',
+        'of',
+    }
+)
+
 
 # The two entropy-based value detectors share the same extra guards (path/slash +
 # quote-prefix, then hash-context suppression). Named once so the guard block and
@@ -1832,6 +1876,222 @@ def _scan_block_patterns(
             found.append((block, block_lineno, shown, vp.label, vp.severity, val, copies))
 
 
+def _clean_ext(filepath: str) -> str:
+    """Return the normalized lowercase file extension for *filepath*."""
+    clean = _COMMIT_SUFFIX_RE.sub('', filepath)
+    p = Path(clean)
+    name = p.name.lower()
+    if name == '.env' or name.startswith(('.env.', '.env-')):
+        return '.env'
+    return p.suffix.lower()
+
+
+def _skip_single_line_quote(text: str, start: int) -> tuple[int | None, int]:
+    """Return ``(end_idx, -1)`` after a quote at *start*, or ``(None, line_end)``."""
+    quote = text[start]
+    n = len(text)
+    j = start + 1
+    while j < n:
+        ch = text[j]
+        if ch == '\n':
+            return None, j
+        if ch == '\\':
+            if j + 1 >= n or text[j + 1] == '\n':
+                return None, j + 1 if j + 1 < n else n
+            j += 2
+            continue
+        if ch == quote:
+            return j + 1, -1
+        j += 1
+    return None, n
+
+
+def _can_start_js_regex(text: str, start: int) -> bool:
+    """Return True when a ``/`` at *start* can begin a JS regex literal."""
+    k = start - 1
+    while k >= 0 and text[k] in (' ', '\t'):
+        k -= 1
+    if k < 0 or text[k] == '\n':
+        return True
+    if text[k] in _JS_REGEX_PREFIX_CHARS:
+        return True
+    if text[k].isalnum() or text[k] in ('_', '$'):
+        end_word = k + 1
+        while k >= 0 and (text[k].isalnum() or text[k] in ('_', '$')):
+            k -= 1
+        if k >= 0 and text[k] == '.':
+            return False
+        return text[k + 1 : end_word] in _JS_REGEX_KEYWORDS
+    return False
+
+
+def _skip_js_regex(
+    text: str, start: int, open_class: tuple[int, int]
+) -> tuple[int | None, int, tuple[int, int]]:
+    """Return ``(end_idx, line_end, open_class)`` for a JS regex at *start*.
+    *end_idx* is None when it does not close; *line_end* is then set when no
+    ``/`` closes it. *open_class* is the ``(start, line_end)`` of the last
+    ``[`` with no ``]`` after it on its line. A regex that reaches that span
+    cannot close, so the scan stops there and stays linear."""
+    n = len(text)
+    if start + 1 >= n or text[start + 1] in ('/', '*', '\n'):
+        return None, -1, open_class
+    if not _can_start_js_regex(text, start):
+        return None, -1, open_class
+    j = start + 1
+    class_at = -1
+    while j < n:
+        ch = text[j]
+        if ch == '\n':
+            break
+        if ch == '\\':
+            if j + 1 >= n or text[j + 1] == '\n':
+                j = min(j + 1, n)
+                break
+            j += 2
+            continue
+        if ch == '[' and class_at < 0:
+            if open_class[0] <= j < open_class[1]:
+                return None, -1, open_class
+            class_at = j
+        elif ch == ']':
+            class_at = -1
+        elif ch == '/' and class_at < 0:
+            return j + 1, -1, open_class
+        j += 1
+    if class_at >= 0:
+        return None, -1, (class_at, j)
+    return None, j, open_class
+
+
+def _skip_triple_quote(text: str, start: int, delim: str) -> int:
+    """Return the index after a Python triple-quoted block starting at *start*."""
+    n = len(text)
+    j = start + 3
+    while j < n:
+        if text[j] == '\\':
+            j += 2
+            continue
+        if text.startswith(delim, j):
+            return j + 3
+        j += 1
+    return n
+
+
+def _find_backtick_close(text: str, open_idx: int, *, honor_escapes: bool) -> int:
+    """Return the index of the closing backtick for *open_idx*, or -1."""
+    if not honor_escapes:
+        return text.find('`', open_idx + 1)
+    n = len(text)
+    j = open_idx + 1
+    while j < n:
+        ch = text[j]
+        if ch == '\\':
+            j += 2
+            continue
+        if ch == '`':
+            return j
+        j += 1
+    return -1
+
+
+def _skip_line_end(text: str, start: int) -> int:
+    """Return the index after the next newline from *start*, or len(text)."""
+    nl = text.find('\n', start)
+    return len(text) if nl < 0 else nl + 1
+
+
+def _find_backtick_blocks(full_text: str, filepath: str) -> list[tuple[int, int]]:
+    """Return (open_idx, close_idx) spans for backtick blocks in *full_text*."""
+    if '`' not in full_text:
+        return []
+    ext = _clean_ext(filepath)
+    c_comments = ext in _C_COMMENT_EXTS
+    hash_comments = ext in _HASH_COMMENT_EXTS
+    honor_escapes = ext in _BACKTICK_ESCAPE_EXTS
+    is_py = ext == '.py'
+
+    spans: list[tuple[int, int]] = []
+    aware_ticks: list[int] = []
+    unclosed_until: dict[str, int] = {'"': -1, "'": -1, '/': -1}
+    open_class = (-1, -1)
+    n = len(full_text)
+    i = _skip_line_end(full_text, 2) if full_text.startswith('#!') else 0
+    while i < n:
+        ch = full_text[i]
+        if c_comments and ch == '/' and i + 1 < n:
+            nxt = full_text[i + 1]
+            if nxt == '/':
+                i = _skip_line_end(full_text, i + 2)
+                continue
+            if nxt == '*':
+                end = full_text.find('*/', i + 2)
+                i = n if end < 0 else end + 2
+                continue
+        if honor_escapes and ch == '/':
+            if i < unclosed_until['/']:
+                i += 1
+                continue
+            nxt_idx, line_end, open_class = _skip_js_regex(full_text, i, open_class)
+            if nxt_idx is not None:
+                i = nxt_idx
+                continue
+            if line_end >= 0:
+                unclosed_until['/'] = line_end
+            i += 1
+            continue
+        if hash_comments and ch == '#':
+            i = _skip_line_end(full_text, i + 1)
+            continue
+        if is_py and ch in ('"', "'") and full_text[i : i + 3] in ('"""', "'''"):
+            i = _skip_triple_quote(full_text, i, full_text[i : i + 3])
+            continue
+        if ch in ('"', "'"):
+            if i < unclosed_until[ch]:
+                i += 1
+                continue
+            nxt_idx, line_end = _skip_single_line_quote(full_text, i)
+            if nxt_idx is None:
+                unclosed_until[ch] = line_end
+                i += 1
+            else:
+                i = nxt_idx
+            continue
+        if ch == '`':
+            aware_ticks.append(i)
+            close_idx = _find_backtick_close(full_text, i, honor_escapes=honor_escapes)
+            if close_idx < 0:
+                break
+            aware_ticks.append(close_idx)
+            spans.append((i, close_idx))
+            i = close_idx + 1
+            continue
+        i += 1
+    if len(aware_ticks) % 2 == 1:
+        spans.extend(
+            (aware_ticks[k], aware_ticks[k + 1]) for k in range(1, len(aware_ticks) - 1, 2)
+        )
+    return spans
+
+
+def _find_delim_blocks(full_text: str, open_delim: str, close_delim: str) -> list[tuple[int, int]]:
+    """Return (open_idx, close_idx) spans for *open_delim* .. *close_delim*."""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    open_len = len(open_delim)
+    close_len = len(close_delim)
+    while True:
+        idx = full_text.find(open_delim, start)
+        if idx < 0:
+            break
+        end_idx = full_text.find(close_delim, idx + open_len)
+        if end_idx < 0:
+            break
+        spans.append((idx, end_idx))
+        start = end_idx + close_len
+    return spans
+
+
 def _scan_multiline_strings(
     filepath: str,
     lines: list[str],
@@ -1877,25 +2137,30 @@ def _scan_multiline_strings(
     found: list[tuple[str, int, str, str, str, str, list[tuple[int, bool, str]]]] = []
 
     for open_delim, close_delim in delimiters:
-        start = 0
-        while True:
-            idx = full_text.find(open_delim, start)
-            if idx < 0:
-                break
-            end_idx = full_text.find(close_delim, idx + len(open_delim))
-            if end_idx < 0:
-                break  # no more closing delimiters — done with this delimiter type
+        if open_delim == '`':
+            aware_spans = _find_backtick_blocks(full_text, filepath)
+            naive_spans = _find_delim_blocks(full_text, '`', '`')
+            spans = sorted(set(aware_spans) | set(naive_spans))
+        else:
+            spans = _find_delim_blocks(full_text, open_delim, close_delim)
+        warned_openings: set[int] = set()
+        cur_pos = 0
+        cur_lineno = 1 + line_offset
+        for idx, end_idx in spans:
+            cur_lineno += full_text.count('\n', cur_pos, idx)
+            cur_pos = idx
+            block_lineno = cur_lineno
             block = full_text[idx + len(open_delim) : end_idx]
-            # Determine line number of the opening delimiter
-            block_lineno = full_text[:idx].count('\n') + 1 + line_offset
             if len(block) > _MAX_BLOCK_SIZE:
-                logger.warning(
-                    '%s:%d: multiline string longer than %d chars; '
-                    'content past that limit was not scanned',
-                    filepath,
-                    block_lineno,
-                    _MAX_BLOCK_SIZE,
-                )
+                if idx not in warned_openings:
+                    warned_openings.add(idx)
+                    logger.warning(
+                        '%s:%d: multiline string longer than %d chars; '
+                        'content past that limit was not scanned',
+                        filepath,
+                        block_lineno,
+                        _MAX_BLOCK_SIZE,
+                    )
                 block = block[:_MAX_BLOCK_SIZE]
 
             body_start = idx + len(open_delim)
@@ -1916,8 +2181,6 @@ def _scan_multiline_strings(
                 safe_set=safe_set,
                 found=found,
             )
-
-            start = end_idx + len(close_delim)
 
     # A value is a secret when some copy of it is outside a hash field, in any
     # block, or when the line scan reported it.

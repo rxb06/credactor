@@ -6103,3 +6103,184 @@ class TestMultilineVendorSpanRedaction:
         assert vault_tok not in after
         assert body_part not in after
         assert scan_file(str(src), config=Config(no_color=True)) == []
+
+
+def _backtick_hex_secret(seed: int) -> str:
+    rng = random.Random(seed)
+    return ''.join(rng.choice('0123456789abcdef') for _ in range(64))
+
+
+class TestBacktickTemplateLiteralRedaction:
+    """Template literals following stray backticks are detected and redacted."""
+
+    @pytest.mark.parametrize(
+        ('case_id', 'seed', 'filename', 'template'),
+        [
+            (
+                'line_comment_lone_backtick',
+                2026122101,
+                'app.js',
+                '// a lone ` in a comment\nconst cfg = `\n{secret}\n`;\n',
+            ),
+            (
+                'double_quote_triple_backtick',
+                2026122102,
+                'app.js',
+                'const help = "use ``` to fence code";\nconst cfg = `\n{secret}\n`;\n',
+            ),
+            (
+                'block_comment_lone_backtick',
+                2026122103,
+                'app.js',
+                '/* lone ` inside block comment */\nconst cfg = `\n{secret}\n`;\n',
+            ),
+            (
+                'single_quote_backtick_char',
+                2026122104,
+                'app.js',
+                "const ch = '`';\nconst cfg = `\n{secret}\n`;\n",
+            ),
+            (
+                'escaped_backtick_in_template',
+                2026122105,
+                'app.js',
+                'const tpl = `prefix \\` still inside\n{secret}\n`;\n',
+            ),
+            (
+                'matched_backticks_in_comment_control',
+                2026122106,
+                'app.js',
+                '// the `name` field\nconst cfg = `\n{secret}\n`;\n',
+            ),
+            (
+                'js_private_class_field',
+                2026122107,
+                'client.js',
+                'class Client {{\n'
+                '  #secret;\n'
+                '  init() {{\n'
+                '    this.#secret = `\n{secret}\n`;\n'
+                '  }}\n'
+                '}}\n',
+            ),
+            (
+                'js_regex_with_single_quote',
+                2026122108,
+                'regex.js',
+                "const re = /'/; const tpl = `\n{secret}\n`;\n",
+            ),
+            (
+                'go_raw_string_trailing_backslash',
+                2026122109,
+                'main.go',
+                'package main\nvar a = `foo\\`\nvar b = `\n{secret}\n`\n',
+            ),
+            (
+                'jsx_apostrophe_same_line_template',
+                2026122110,
+                'app.jsx',
+                "<p>don't say `it's\n{secret}\n`</p>\n",
+            ),
+            (
+                'jsx_apostrophe_braced_template_with_quote',
+                2026122111,
+                'app.jsx',
+                "<p>don't</p> {{`prefix 'tag'\n{secret}\n`}}\n",
+            ),
+            (
+                'jsx_apostrophe_multiline_template',
+                2026122112,
+                'app.jsx',
+                "<p>don't panic</p>\nconst cfg = `\n{secret}\n`;\n",
+            ),
+            (
+                'js_regex_quote_replace_same_line_template',
+                2026122113,
+                'app.js',
+                "const s = raw.replace(/'/g, '') + `prefix 'tag'\n{secret}\n`;\n",
+            ),
+            (
+                'js_regex_quote_replace_next_line_template',
+                2026122114,
+                'app.js',
+                "const s = raw.replace(/'/g, '');\nconst cfg = `\n{secret}\n`;\n",
+            ),
+            (
+                'js_regex_backtick_test_before_template',
+                2026122115,
+                'app.js',
+                'if (/`/.test(s)) {{}}\nconst cfg = `\n{secret}\n`;\n',
+            ),
+            (
+                'js_regex_backtick_bracketing_template',
+                2026122116,
+                'app.js',
+                'if (/`/.test(a)) {{}}\nconst cfg = `\n{secret}\n`;\nif (/`/.test(b)) {{}}\n',
+            ),
+            (
+                'markdown_fence_in_string_before_template',
+                2026122117,
+                'app.js',
+                'const fence = "```";\nconst cfg = `\n{secret}\n`;\n',
+            ),
+            (
+                'markdown_fence_lang_in_string_before_template',
+                2026122118,
+                'app.js',
+                'const fence = "```js";\nconst cfg = `\n{secret}\n`;\n',
+            ),
+        ],
+        ids=[
+            'line_comment_lone_backtick',
+            'double_quote_triple_backtick',
+            'block_comment_lone_backtick',
+            'single_quote_backtick_char',
+            'escaped_backtick_in_template',
+            'matched_backticks_in_comment_control',
+            'js_private_class_field',
+            'js_regex_with_single_quote',
+            'go_raw_string_trailing_backslash',
+            'jsx_apostrophe_same_line_template',
+            'jsx_apostrophe_braced_template_with_quote',
+            'jsx_apostrophe_multiline_template',
+            'js_regex_quote_replace_same_line_template',
+            'js_regex_quote_replace_next_line_template',
+            'js_regex_backtick_test_before_template',
+            'js_regex_backtick_bracketing_template',
+            'markdown_fence_in_string_before_template',
+            'markdown_fence_lang_in_string_before_template',
+        ],
+    )
+    def test_fix_all_and_ci_clean_template_secret(
+        self, tmp_path, capsys, case_id, seed, filename, template
+    ):
+        from credactor.cli import main
+
+        secret = _backtick_hex_secret(seed)
+        repo = tmp_path / case_id
+        repo.mkdir()
+        src = repo / filename
+        src.write_text(template.format(secret=secret), encoding='utf-8')
+
+        findings = scan_file(str(src), config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+        with pytest.raises(SystemExit) as ci_before:
+            main(['--ci', str(repo)])
+        assert ci_before.value.code == 1
+        capsys.readouterr()
+
+        with pytest.raises(SystemExit) as fix_exc:
+            main(['--fix-all', '--yes', '--no-backup', str(repo)])
+        assert fix_exc.value.code == 0
+        out = capsys.readouterr().out
+        assert '0 failed' in out
+
+        after = src.read_text(encoding='utf-8')
+        assert secret not in after
+        assert secret[:16] not in after
+        assert secret[-16:] not in after
+
+        with pytest.raises(SystemExit) as ci_after:
+            main(['--ci', str(repo)])
+        assert ci_after.value.code == 0

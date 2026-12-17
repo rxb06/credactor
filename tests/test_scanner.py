@@ -9,6 +9,7 @@ import logging
 import os
 import random
 import string
+import time
 
 import pytest
 
@@ -2851,3 +2852,299 @@ class TestMultilineVendorSpanDedup:
         assert by_val[vault_tok]['type'].endswith(':Vault token')
         assert by_val[body_part]['line'] == 3
         assert by_val[body_part]['type'].endswith(':high-entropy string')
+
+
+def _hex_secret(seed: int, length: int = 64) -> str:
+    rng = random.Random(seed)
+    return ''.join(rng.choice('0123456789abcdef') for _ in range(length))
+
+
+class TestBacktickTemplateLiteralPairing:
+    """Stray backticks outside template literals do not shift block parity."""
+
+    def test_lone_backtick_in_line_comment_before_template_literal(self):
+        secret = _hex_secret(2026122001)
+        lines = [
+            '// a lone ` in a comment\n',
+            'const cfg = `\n',
+            f'{secret}\n',
+            '`;\n',
+        ]
+        findings = scan_lines('app.js', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+        assert findings[0]['type'] == 'multiline:hex credential'
+        assert findings[0]['line'] == 3
+
+    def test_triple_backtick_in_double_quoted_string_before_template_literal(self):
+        secret = _hex_secret(2026122002)
+        lines = [
+            'const help = "use ``` to fence code";\n',
+            'const cfg = `\n',
+            f'{secret}\n',
+            '`;\n',
+        ]
+        findings = scan_lines('app.js', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+        assert findings[0]['type'] == 'multiline:hex credential'
+
+    def test_lone_backtick_in_block_comment_before_template_literal(self):
+        secret = _hex_secret(2026122003)
+        lines = [
+            '/* lone ` inside block comment */\n',
+            'const cfg = `\n',
+            f'{secret}\n',
+            '`;\n',
+        ]
+        findings = scan_lines('app.js', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+    def test_single_quoted_backtick_char_before_template_literal(self):
+        secret = _hex_secret(2026122004)
+        lines = [
+            "const ch = '`';\n",
+            'const cfg = `\n',
+            f'{secret}\n',
+            '`;\n',
+        ]
+        findings = scan_lines('app.js', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+    def test_escaped_backtick_inside_template_literal_before_secret(self):
+        secret = _hex_secret(2026122005)
+        lines = [
+            'const tpl = `prefix \\` still inside\n',
+            f'{secret}\n',
+            '`;\n',
+        ]
+        findings = scan_lines('app.js', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+        assert findings[0]['line'] == 2
+
+    def test_commit_suffixed_js_path_comment_from_history_scan(self):
+        secret = _hex_secret(2026122006)
+        lines = [
+            '// a lone ` in a comment\n',
+            'const cfg = `\n',
+            f'{secret}\n',
+            '`;\n',
+        ]
+        findings = scan_lines('a.js (commit 1234567)', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+    def test_commit_suffixed_js_path_escaped_backtick_from_history_scan(self):
+        secret = _hex_secret(2026122013)
+        lines = [
+            'const cfg = `prefix \\`\n',
+            f'{secret}\n',
+            '`;\n',
+        ]
+        findings = scan_lines('a.js (commit 1234567)', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+    def test_matched_backticks_in_comment_control(self):
+        secret = _hex_secret(2026122007)
+        lines = [
+            '// the `name` field\n',
+            'const cfg = `\n',
+            f'{secret}\n',
+            '`;\n',
+        ]
+        findings = scan_lines('app.js', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+    def test_js_private_class_field_with_template_literal(self):
+        secret = _hex_secret(2026122008)
+        lines = [
+            'class Client {\n',
+            '  #secret;\n',
+            '  constructor() {\n',
+            '    this.#secret = `\n',
+            f'{secret}\n',
+            '`;\n',
+            '  }\n',
+            '}\n',
+        ]
+        findings = scan_lines('client.js', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+    def test_js_regex_with_single_quote_before_template_literal(self):
+        secret = _hex_secret(2026122009)
+        lines = [
+            "const re = /'/; const tpl = `\n",
+            f'{secret}\n',
+            '`;\n',
+        ]
+        findings = scan_lines('app.js', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+    def test_go_raw_string_ending_in_backslash_followed_by_secret(self):
+        secret = _hex_secret(2026122010)
+        lines = [
+            'package main\n',
+            'var a = `foo\\`\n',
+            'var b = `\n',
+            f'{secret}\n',
+            '`\n',
+        ]
+        findings = scan_lines('main.go', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+    def test_far_apart_template_literals_with_comment_hash_no_fp_or_warning(self, credactor_caplog):
+        hex40 = _hex_secret(2026122011, length=40)
+        filler = '// ' + ('x' * 100) + '\n'
+        gap_lines = [f'// {hex40}\n', *(filler for _ in range(90))]
+        lines = [
+            '// the `name` field\n',
+            'const a = `hello`;\n',
+            *gap_lines,
+            'const b = `world`;\n',
+        ]
+        findings = scan_lines('long.js', lines, config=Config(no_color=True))
+        assert findings == []
+        warnings = [
+            r.getMessage()
+            for r in credactor_caplog.records
+            if 'multiline string longer than' in r.getMessage()
+        ]
+        assert warnings == []
+
+    def test_python_docstring_backtick_skip(self):
+        secret = _hex_secret(2026122012)
+        lines = [
+            '"""Docstring with a stray ` backtick."""\n',
+            'tpl = `\n',
+            f'{secret}\n',
+            '`\n',
+        ]
+        findings = scan_lines('script.py', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+    def test_python_hash_comment_backtick_skip(self):
+        secret = _hex_secret(2026122014)
+        lines = [
+            '# a lone ` in a hash comment\n',
+            'tpl = `\n',
+            f'{secret}\n',
+            '`\n',
+        ]
+        findings = scan_lines('script.py', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+    def test_env_variant_commit_suffix_hash_comment_skip(self):
+        secret = _hex_secret(2026122015)
+        lines = [
+            '# lone ` in env comment\n',
+            'CERT=`\n',
+            f'{secret}\n',
+            '`\n',
+        ]
+        findings = scan_lines('.env.local (commit abcdef1)', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+    def test_shebang_backtick_skip_in_js_file(self):
+        secret = _hex_secret(2026122016)
+        lines = [
+            '#!/usr/bin/env node `shebang\n',
+            'const cfg = `\n',
+            f'{secret}\n',
+            '`;\n',
+        ]
+        findings = scan_lines('cli.js', lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+    @pytest.mark.parametrize(
+        ('case_id', 'seed', 'filename', 'lines_tpl'),
+        [
+            (
+                'jsx_apostrophe_same_line_template',
+                2026122017,
+                'app.jsx',
+                ["<p>don't say `it's\n", '{secret}\n', '`</p>\n'],
+            ),
+            (
+                'jsx_apostrophe_braced_template_with_quote',
+                2026122018,
+                'app.jsx',
+                ["<p>don't</p> {{`prefix 'tag'\n", '{secret}\n', '`}}\n'],
+            ),
+            (
+                'jsx_apostrophe_multiline_template',
+                2026122019,
+                'app.jsx',
+                ["<p>don't panic</p>\n", 'const cfg = `\n', '{secret}\n', '`;\n'],
+            ),
+            (
+                'js_regex_quote_replace_same_line_template',
+                2026122020,
+                'app.js',
+                ["const s = raw.replace(/'/g, '') + `prefix 'tag'\n", '{secret}\n', '`;\n'],
+            ),
+            (
+                'js_regex_quote_replace_next_line_template',
+                2026122021,
+                'app.js',
+                ["const s = raw.replace(/'/g, '');\n", 'const cfg = `\n', '{secret}\n', '`;\n'],
+            ),
+            (
+                'js_regex_backtick_test_before_template',
+                2026122022,
+                'app.js',
+                ['if (/`/.test(s)) {{}}\n', 'const cfg = `\n', '{secret}\n', '`;\n'],
+            ),
+            (
+                'js_regex_backtick_bracketing_template',
+                2026122023,
+                'app.js',
+                [
+                    'if (/`/.test(a)) {{}}\n',
+                    'const cfg = `\n',
+                    '{secret}\n',
+                    '`;\n',
+                    'if (/`/.test(b)) {{}}\n',
+                ],
+            ),
+            (
+                'markdown_fence_in_string_before_template',
+                2026122024,
+                'app.js',
+                ['const fence = "```";\n', 'const cfg = `\n', '{secret}\n', '`;\n'],
+            ),
+            (
+                'markdown_fence_lang_in_string_before_template',
+                2026122025,
+                'app.js',
+                ['const fence = "```js";\n', 'const cfg = `\n', '{secret}\n', '`;\n'],
+            ),
+        ],
+        ids=[
+            'jsx_apostrophe_same_line_template',
+            'jsx_apostrophe_braced_template_with_quote',
+            'jsx_apostrophe_multiline_template',
+            'js_regex_quote_replace_same_line_template',
+            'js_regex_quote_replace_next_line_template',
+            'js_regex_backtick_test_before_template',
+            'js_regex_backtick_bracketing_template',
+            'markdown_fence_in_string_before_template',
+            'markdown_fence_lang_in_string_before_template',
+        ],
+    )
+    def test_jsx_regex_and_fence_before_template_literal(self, case_id, seed, filename, lines_tpl):
+        secret = _hex_secret(seed)
+        lines = [line.format(secret=secret) for line in lines_tpl]
+        findings = scan_lines(filename, lines, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret], case_id
+
+    @pytest.mark.parametrize('unit', ['\\"', '/['], ids=['escaped_quote', 'open_regex_class'])
+    def test_unclosed_quotes_and_regexes_scan_linearly(self, unit):
+        secret = _hex_secret(2026122026)
+        lines = [
+            unit * 160_000 + '\n',
+            'const cfg = `\n',
+            f'{secret}\n',
+            '`;\n',
+        ]
+        t0 = time.perf_counter()
+        findings = scan_lines('stress.js', lines, config=Config(no_color=True))
+        elapsed = time.perf_counter() - t0
+        assert [f['full_value'] for f in findings] == [secret]
+        assert elapsed < 1.0, f'backtick scan took {elapsed:.2f}s'
