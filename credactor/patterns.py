@@ -683,10 +683,11 @@ ASSIGNMENT_RE = re.compile(
         ["']?                          # optional closing quote around key name
         \s*(?::=|[:=])\s*              # assignment, dict colon, or Go := (M4)
         (?:
-            (?P<q>["'])                # opening quote
+            (?P<q>["'`])               # opening quote or backtick
             (?P<val_q>(?:(?!(?P=q)).)+)  # value: everything up to matching quote
             (?P=q)                     # closing quote
         |
+            `?                         # unclosed multiline backtick opening
             (?P<val_u>
                 \$\{[A-Za-z_][A-Za-z0-9_]*\}   # complete ${POSIX_NAME}: keep the
                                                # closing brace so the safe-value
@@ -695,7 +696,7 @@ ASSIGNMENT_RE = re.compile(
                                                # must keep arriving unclosed (the
                                                # fallback can be a real secret)
             |
-                [^\s#;,\]}"']+         # unquoted: stop at whitespace/comment/delimiters/quotes
+                [^\s#;,\]}"'`][^\s#;,\]}"']*   # unquoted: keep internal backticks
             )
         )
     """,

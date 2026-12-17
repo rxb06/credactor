@@ -9,6 +9,7 @@ import random
 import re
 import shutil
 import stat
+import string
 import subprocess
 import sys
 import tempfile
@@ -5424,3 +5425,184 @@ class TestIngestedSubspanResolution:
         assert gh_tok not in after
         assert wider not in after
         assert scan_file(str(src), config=Config()) == []
+
+
+class TestBacktickQuotedRedaction:
+    """Backtick-quoted literals in Go and JS keep their backticks after redaction."""
+
+    @staticmethod
+    def _synthetic_tokens(seed: int) -> tuple[str, str]:
+        rng = random.Random(seed)
+        alphabet = string.ascii_letters + string.digits
+        plain = ''.join(rng.choice(alphabet) for _ in range(30))
+        ghp = 'gh' + 'p_' + ''.join(rng.choice(alphabet) for _ in range(36))
+        return plain, ghp
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'mask', 'env'])
+    def test_go_and_js_backtick_assignments_keep_backticks_and_valid_syntax(
+        self, make_file, credactor_caplog, mode
+    ):
+        plain, ghp = self._synthetic_tokens(2026121803)
+        go_path = make_file(
+            'main.go',
+            f'package main\n\nvar apiToken = `{plain}`\nvar ghKey = `{ghp}`\n',
+        )
+        js_path = make_file(
+            'app.js',
+            f'const apiToken = `{plain}`;\nconst ghKey = `{ghp}`;\n',
+        )
+        root = os.path.dirname(go_path)
+
+        findings = scan_file(go_path, config=Config(no_color=True)) + scan_file(
+            js_path, config=Config(no_color=True)
+        )
+        assert len(findings) == 4
+        assert all('`' not in f['full_value'] for f in findings)
+
+        if mode == 'custom':
+            cfg = Config(
+                no_backup=True,
+                replace_mode='custom',
+                custom_replacement='REPLACE_CUSTOM',
+            )
+        else:
+            cfg = Config(no_backup=True, replace_mode=mode)
+
+        unresolved = fix_all(findings, root, cfg)
+        assert unresolved == 0
+
+        go_after = Path(go_path).read_text(encoding='utf-8')
+        js_after = Path(js_path).read_text(encoding='utf-8')
+        assert plain not in go_after and ghp not in go_after
+        assert plain not in js_after and ghp not in js_after
+
+        if mode in ('sentinel', 'env'):
+            expected_plain = 'REDACTED_BY_CREDACTOR'
+            expected_ghp = 'REDACTED_BY_CREDACTOR'
+        elif mode == 'custom':
+            expected_plain = 'REPLACE_CUSTOM'
+            expected_ghp = 'REPLACE_CUSTOM'
+        else:
+            assert (cfg.mask_masked, cfg.mask_fallback) == (4, 0)
+            assert not any('mask not applied' in r.getMessage() for r in credactor_caplog.records)
+            plain_mask, _ = partial_mask(plain)
+            ghp_mask, _ = partial_mask(ghp)
+            assert plain_mask == f'{plain[:4]}{MASK_FILL}{plain[-4:]}'
+            assert ghp_mask == f'{ghp[:4]}{MASK_FILL}{ghp[-4:]}'
+            expected_plain = plain_mask
+            expected_ghp = ghp_mask
+
+        assert go_after == (
+            f'package main\n\nvar apiToken = `{expected_plain}`\nvar ghKey = `{expected_ghp}`\n'
+        )
+        assert js_after == (
+            f'const apiToken = `{expected_plain}`;\nconst ghKey = `{expected_ghp}`;\n'
+        )
+
+        rescan_cfg = (
+            Config(no_color=True, custom_replacement='REPLACE_CUSTOM')
+            if mode == 'custom'
+            else Config(no_color=True)
+        )
+        assert scan_file(go_path, config=rescan_cfg) == []
+        assert scan_file(js_path, config=rescan_cfg) == []
+
+        if shutil.which('gofmt'):
+            go_proc = subprocess.run(
+                ['gofmt', '-e', go_path], capture_output=True, text=True, check=False
+            )
+            assert go_proc.returncode == 0, go_proc.stderr
+            assert go_proc.stderr == ''
+        if shutil.which('node'):
+            js_proc = subprocess.run(
+                ['node', '--check', js_path], capture_output=True, text=True, check=False
+            )
+            assert js_proc.returncode == 0, js_proc.stderr
+            assert js_proc.stderr == ''
+
+    @pytest.mark.parametrize('quote', ['"', "'"])
+    def test_quoted_secret_containing_backtick_redacted_whole(self, make_file, quote):
+        val = 'abc' + '`' + 'def123456'
+        path = make_file('cfg.py', f'password = {quote}{val}{quote}\n')
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [val]
+
+        cfg = Config(no_backup=True, replace_mode='sentinel')
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        assert after == f'password = {quote}REDACTED_BY_CREDACTOR{quote}\n'
+        assert scan_file(path, config=Config(no_color=True)) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'mask', 'env'])
+    def test_multiline_backtick_literal_keeps_both_backticks_and_ci_clean(self, make_file, mode):
+        from credactor.cli import main
+
+        plain, _ = self._synthetic_tokens(2026121807)
+        go_path = make_file('multi.go', f'package main\n\nvar apiToken = `{plain}\nmore text\n`\n')
+        js_path = make_file('multi.js', f'const apiToken = `{plain}\nmore text\n`;\n')
+        root = os.path.dirname(go_path)
+
+        findings = scan_file(go_path, config=Config(no_color=True)) + scan_file(
+            js_path, config=Config(no_color=True)
+        )
+        assert [f['full_value'] for f in findings] == [plain, plain]
+        assert all('`' not in f['full_value'] for f in findings)
+
+        if mode == 'custom':
+            cfg = Config(
+                no_backup=True,
+                replace_mode='custom',
+                custom_replacement='REPLACE_CUSTOM',
+            )
+        else:
+            cfg = Config(no_backup=True, replace_mode=mode)
+
+        assert fix_all(findings, root, cfg) == 0
+
+        if mode in ('sentinel', 'env'):
+            expected = 'REDACTED_BY_CREDACTOR'
+        elif mode == 'custom':
+            expected = 'REPLACE_CUSTOM'
+        else:
+            expected, _ = partial_mask(plain)
+            assert expected == f'{plain[:4]}{MASK_FILL}{plain[-4:]}'
+
+        go_after = Path(go_path).read_text(encoding='utf-8')
+        js_after = Path(js_path).read_text(encoding='utf-8')
+        assert go_after == f'package main\n\nvar apiToken = `{expected}\nmore text\n`\n'
+        assert js_after == f'const apiToken = `{expected}\nmore text\n`;\n'
+        assert go_after.count('`') == 2
+        assert js_after.count('`') == 2
+
+        if shutil.which('gofmt'):
+            go_proc = subprocess.run(
+                ['gofmt', '-e', go_path], capture_output=True, text=True, check=False
+            )
+            assert go_proc.returncode == 0, go_proc.stderr
+            assert go_proc.stderr == ''
+        if shutil.which('node'):
+            js_proc = subprocess.run(
+                ['node', '--check', js_path], capture_output=True, text=True, check=False
+            )
+            assert js_proc.returncode == 0, js_proc.stderr
+            assert js_proc.stderr == ''
+
+        ci_args = ['--ci', '--no-color']
+        if mode == 'custom':
+            ci_args.extend(['--replacement', 'REPLACE_CUSTOM'])
+        ci_args.append(root)
+        with pytest.raises(SystemExit) as exc:
+            main(ci_args)
+        assert exc.value.code == 0
+
+    def test_unquoted_env_value_with_internal_backtick_redacted_whole(self, make_file):
+        val = 'abc' + '`' + 'def1234567890'
+        path = make_file('.env', f'API_KEY={val}\n')
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [val]
+
+        cfg = Config(no_backup=True, replace_mode='sentinel')
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        assert after == 'API_KEY=REDACTED_BY_CREDACTOR\n'
+        assert scan_file(path, config=Config(no_color=True)) == []

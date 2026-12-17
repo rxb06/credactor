@@ -8,6 +8,7 @@ documentation.  They MUST NOT be redacted — add this directory to
 import logging
 import os
 import random
+import string
 
 import pytest
 
@@ -2518,3 +2519,116 @@ class TestLineCapStraddlingTokens:
         assert findings[0]['type'] == 'pattern:JWT token'
         assert findings[0]['full_value'] == jwt
         assert jwt in findings[0]['raw']
+
+
+class TestBacktickQuotedAssignments:
+    """Backtick-quoted literals in Go raw strings and JS template literals."""
+
+    @staticmethod
+    def _synthetic_tokens(seed: int) -> tuple[str, str]:
+        rng = random.Random(seed)
+        alphabet = string.ascii_letters + string.digits
+        plain = ''.join(rng.choice(alphabet) for _ in range(30))
+        ghp = 'gh' + 'p_' + ''.join(rng.choice(alphabet) for _ in range(36))
+        return plain, ghp
+
+    def test_go_backtick_assignments_report_plain_values(self, make_file):
+        plain, ghp = self._synthetic_tokens(2026121801)
+        content = f'package main\n\nvar apiToken = `{plain}`\nvar ghKey = `{ghp}`\n'
+        path = make_file('main.go', content)
+
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [plain, ghp]
+        assert all('`' not in f['full_value'] for f in findings)
+        assert [f['type'] for f in findings] == ['variable:apiToken', 'pattern:GitHub token']
+
+    def test_js_backtick_assignments_report_plain_values(self, make_file):
+        plain, ghp = self._synthetic_tokens(2026121802)
+        content = f'const apiToken = `{plain}`;\nconst ghKey = `{ghp}`;\n'
+        path = make_file('app.js', content)
+
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [plain, ghp]
+        assert all('`' not in f['full_value'] for f in findings)
+        assert [f['type'] for f in findings] == ['variable:apiToken', 'pattern:GitHub token']
+
+    @pytest.mark.parametrize('quote', ['"', "'"])
+    def test_quoted_secret_containing_backtick_detected_whole(self, quote):
+        val = 'abc' + '`' + 'def123456'
+        line = f'password = {quote}{val}{quote}\n'
+
+        findings = scan_line(1, line, 'cfg.py', config=Config(no_color=True))
+        assert len(findings) == 1
+        assert findings[0]['full_value'] == val
+
+    def test_multiline_backtick_literal_opening_line_reports_value_without_backtick(
+        self, make_file
+    ):
+        plain, _ = self._synthetic_tokens(2026121804)
+        go_path = make_file('multi.go', f'package main\n\nvar apiToken = `{plain}\nmore text\n`\n')
+        js_path = make_file('multi.js', f'const apiToken = `{plain}\nmore text\n`;\n')
+
+        for path in (go_path, js_path):
+            findings = scan_file(path, config=Config(no_color=True))
+            assert [f['full_value'] for f in findings] == [plain]
+            assert all('`' not in f['full_value'] for f in findings)
+
+    def test_unquoted_env_value_with_internal_backtick_detected_whole(self, make_file):
+        val = 'abc' + '`' + 'def1234567890'
+        path = make_file('.env', f'API_KEY={val}\n')
+
+        findings = scan_file(path, config=Config(no_color=True))
+        assert len(findings) == 1
+        assert findings[0]['full_value'] == val
+
+    @pytest.mark.parametrize('ext', ['.sh', '.bash'])
+    def test_shell_backtick_command_substitution_skipped(self, make_file, ext):
+        path = make_file(f'setup{ext}', 'PASSWORD=`openssl rand -base64 32`\n')
+        assert scan_file(path, config=Config(no_color=True)) == []
+
+        # Commit suffix used by git-history scanning still resolves as shell.
+        findings = scan_line(
+            1,
+            'PASSWORD=`openssl rand -base64 32`\n',
+            f'setup{ext} (commit deadbeef)',
+            config=Config(no_color=True),
+        )
+        assert findings == []
+
+    @pytest.mark.parametrize(
+        'line',
+        [
+            'TS=`date` DB_PASSWORD={pw} ./run\n',
+            'export DB_PASSWORD="{pw}" TS=`date`\n',
+            'DB_PASSWORD="{pw}"  # was DB_PASSWORD=`old-cmd`\n',
+            'TOKEN=`curl -d password={pw} https://api.example.com`\n',
+        ],
+        ids=['command_before', 'command_after', 'command_in_comment', 'inside_command'],
+    )
+    def test_shell_secret_next_to_command_substitution_reported(self, make_file, line):
+        plain, _ = self._synthetic_tokens(2026122101)
+        path = make_file('run.sh', line.format(pw=plain))
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [plain]
+
+    def test_backtick_value_past_the_line_cap_excludes_the_closing_backtick(self):
+        val = cap_rand(random.Random(2026122102), CAP_ALNUM, 1200)
+        line = f'pad = "{"x" * 3990}"; const client_secret = `{val}`;\n'
+        findings = scan_lines('app.js', [line], config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [val]
+
+    def test_js_backtick_password_still_reported(self, make_file):
+        plain, _ = self._synthetic_tokens(2026121805)
+        path = make_file('pw.js', f'const password = `{plain}`;\n')
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [plain]
+
+    def test_shell_backtick_command_with_real_github_token_still_reported(self, make_file):
+        _, ghp = self._synthetic_tokens(2026121806)
+        path = make_file(
+            'fetch.sh',
+            f'TOKEN=`curl -H "Bearer {ghp}" https://api.example.com`\n',
+        )
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [ghp]
+        assert findings[0]['type'] == 'pattern:GitHub token'

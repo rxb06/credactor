@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from ._log import logger
@@ -197,6 +197,15 @@ _MAX_BLOCK_SIZE = 8192
 
 # POSIX env var name — used by the bare $VAR safe-value check.
 _ENV_VAR_NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+_SHELL_EXTS = frozenset({'.sh', '.bash'})
+_COMMIT_SUFFIX_RE = re.compile(r' \(commit [0-9a-f]{7,40}\)\Z')
+
+
+def _is_shell_file(filepath: str) -> bool:
+    """Return True when *filepath* has a shell script extension."""
+    clean = _COMMIT_SUFFIX_RE.sub('', filepath)
+    return Path(clean).suffix.lower() in _SHELL_EXTS
 
 
 def _strip_vendor_prefix(val: str, keywords: tuple[str, ...]) -> str:
@@ -785,6 +794,20 @@ def _evaluate_assignment_candidate(
     )
 
 
+def _iter_assignments(scan_text: str, filepath: str, lineno: int) -> Iterator[re.Match[str]]:
+    """Yield ASSIGNMENT_RE matches. In a shell file a value in backticks is a
+    command, not a secret, so it is skipped and the search goes on inside it:
+    the command itself, or the rest of the line, can still assign one."""
+    pos = 0
+    while (match := ASSIGNMENT_RE.search(scan_text, pos)) is not None:
+        if match.group('q') == '`' and _is_shell_file(filepath):
+            logger.debug('%s:%d shell command substitution is not a value', filepath, lineno)
+            pos = match.start('val_q')
+            continue
+        yield match
+        pos = match.end()
+
+
 def _scan_assignments(
     scan_text: str,
     *,
@@ -804,7 +827,7 @@ def _scan_assignments(
     emitted_spans: set[tuple[int, int]] = set()
     scan_len = len(scan_text)
     full_len = len(full_line)
-    for match in ASSIGNMENT_RE.finditer(scan_text):
+    for match in _iter_assignments(scan_text, filepath, lineno):
         var = match.group('var')
         # #13 fix: use the correct capture group (quoted vs unquoted)
         grp = 'val_q' if match.group('val_q') else 'val_u'
@@ -818,6 +841,12 @@ def _scan_assignments(
             if ext_m is not None:
                 val_end = ext_m.end()
                 val = full_line[val_start:val_end]
+                # The closing backtick of a literal that runs past the cap is
+                # code, not part of the value.
+                tick = val.find('`') if scan_text[val_start - 1] == '`' else -1
+                if tick > 0:
+                    val_end = val_start + tick
+                    val = val[:tick]
 
         cand = _evaluate_assignment_candidate(
             var,

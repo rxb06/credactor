@@ -214,6 +214,40 @@ class TestAssignmentRegex:
         assert len(m.group('var')) == 128
         assert m.group('val_q') == 'v1secret'
 
+    def test_backtick_quoted_value_captured_without_backticks(self):
+        rng = random.Random(20261218)
+        token = ''.join(rng.choice(string.ascii_letters + string.digits) for _ in range(30))
+        for line in (
+            f'var apiToken = `{token}`',
+            f'apiToken := `{token}`',
+            f'const apiToken = `{token}`;',
+        ):
+            m = ASSIGNMENT_RE.search(line)
+            assert m
+            assert m.group('q') == '`'
+            assert m.group('val_q') == token
+            assert m.group('val_u') is None
+
+    def test_unquoted_keeps_internal_backticks(self):
+        m = ASSIGNMENT_RE.search('key = value`extra`')
+        assert m
+        val = m.group('val_u')
+        assert val == 'value`extra`'
+
+    def test_unclosed_leading_backtick_stripped_from_val_u(self):
+        m = ASSIGNMENT_RE.search('var apiToken = `mySecretValue123456')
+        assert m
+        assert m.group('val_q') is None
+        assert m.group('val_u') == 'mySecretValue123456'
+
+    def test_double_and_single_quoted_value_containing_backtick(self):
+        val = 'abc' + '`' + 'def123456'
+        for line in (f'password = "{val}"', f"password = '{val}'"):
+            m = ASSIGNMENT_RE.search(line)
+            assert m
+            assert m.group('val_q') == val
+            assert m.group('val_u') is None
+
 
 # ---------------------------------------------------------------------------
 # XML attribute (#21)
