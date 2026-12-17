@@ -527,6 +527,7 @@ def _flush_history_blocks(
     file_findings: list[Finding],
     config: Config,
     allowlist: AllowList | None,
+    logged_allowlist_lines: set[int] | None = None,
 ) -> list[Finding]:
     """Scan contiguous hunk runs with multiline delimiters for block-only secrets."""
     if not current_file or not hunk_lines or not added_linenos:
@@ -546,6 +547,7 @@ def _flush_history_blocks(
             config,
             allowlist,
             line_offset=start_ln - 1,
+            logged_allowlist_lines=logged_allowlist_lines,
         )
         for f in run_findings[before:]:
             if f['line'] in added_linenos:
@@ -635,6 +637,7 @@ def scan_git_history(
     hunk_lines: dict[int, str] = {}
     added_linenos: set[int] = set()
     file_findings: list[Finding] = []
+    logged_allowlist_lines: set[int] = set()
 
     def _flush() -> None:
         nonlocal in_hunk
@@ -647,12 +650,14 @@ def scan_git_history(
                 file_findings,
                 config,
                 allowlist,
+                logged_allowlist_lines=logged_allowlist_lines,
             )
         )
         in_hunk = False
         hunk_lines.clear()
         added_linenos.clear()
         file_findings.clear()
+        logged_allowlist_lines.clear()
 
     for line in result.stdout.splitlines():
         if line.startswith('commit '):
@@ -694,6 +699,7 @@ def scan_git_history(
                 f'{current_file} (commit {current_commit})',
                 config=config,
                 allowlist=allowlist,
+                logged_allowlist_lines=logged_allowlist_lines,
             )
             for f in line_findings:
                 f['commit'] = current_commit

@@ -3617,3 +3617,45 @@ class TestSuppressedBlockLinesAndUrlPasswordReports:
             for r in parsed_sarif['runs'][0]['results']
         ]
         assert uris and all(uri == f'{word}/config.py' for uri in uris)
+
+
+class TestMultilineAllowlistVerboseCli:
+    """CLI --verbose emits a single [SKIP] line for allowlisted multiline inner lines."""
+
+    @staticmethod
+    def _hex_secret(seed: int, length: int = 40) -> str:
+        rng = random.Random(seed)
+        return ''.join(rng.choice('0123456789abcdef') for _ in range(length))
+
+    @pytest.mark.parametrize(
+        ('filename', 'open_line', 'close_line'),
+        [
+            ('a.js', 'const cfg = `\n', '`;\n'),
+            ('a.py', 'cfg = """\n', '"""\n'),
+        ],
+    )
+    def test_verbose_json_dry_run_logs_inner_block_allowlist_skip_once(
+        self, tmp_path, capsys, filename, open_line, close_line
+    ):
+        suppressed_a = self._hex_secret(2026122301)
+        suppressed_b = self._hex_secret(2026122302)
+        active_hex = self._hex_secret(2026122303)
+        app = tmp_path / filename
+        app.write_text(
+            f'{open_line}{suppressed_a} {suppressed_b}\n{active_hex}\n{close_line}',
+            encoding='utf-8',
+        )
+        (tmp_path / '.credactorignore').write_text(f'{filename}:2\n', encoding='utf-8')
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--dry-run', '-f', 'json', '-v', str(tmp_path)])
+        assert exc.value.code == 1
+
+        captured = capsys.readouterr()
+        parsed = json.loads(captured.out)
+        assert [(item['file'], item['line']) for item in parsed['findings']] == [(filename, 3)]
+
+        expected_tail = f'{filename}:2 suppressed by allowlist (file:line)'
+        matching_lines = [line for line in captured.err.splitlines() if expected_tail in line]
+        assert len(matching_lines) == 1
+        assert '[SKIP]' in matching_lines[0]

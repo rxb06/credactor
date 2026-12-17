@@ -461,6 +461,20 @@ def _make_finding(
     }
 
 
+def _log_allowlist_suppression(
+    filepath: str,
+    lineno: int,
+    reason: str,
+    logged_allowlist_lines: set[int] | None,
+) -> None:
+    """Log an allowlist skip, emitting ``file:line`` at most once per line."""
+    if reason == 'file:line' and logged_allowlist_lines is not None:
+        if lineno in logged_allowlist_lines:
+            return
+        logged_allowlist_lines.add(lineno)
+    logger.debug('%s:%d suppressed by allowlist (%s)', filepath, lineno, reason)
+
+
 def _evaluate_candidate(
     val: str,
     *,
@@ -469,6 +483,7 @@ def _evaluate_candidate(
     filepath: str,
     lineno: int,
     allowlist: AllowList | None,
+    logged_allowlist_lines: set[int] | None = None,
     skip_dotted_access: bool = False,
     skip_url_and_path: bool = False,
     allow_short: bool = False,
@@ -502,7 +517,7 @@ def _evaluate_candidate(
         return None
     reason = allowlist.suppression_reason(filepath, lineno, val) if allowlist else None
     if reason:
-        logger.debug('%s:%d suppressed by allowlist (%s)', filepath, lineno, reason)
+        _log_allowlist_suppression(filepath, lineno, reason, logged_allowlist_lines)
         return None
     return val
 
@@ -532,6 +547,7 @@ def _evaluate_value_pattern_match(
     allowlist: AllowList | None,
     safe_set: set[str],
     accept_part: Callable[..., bool],
+    logged_allowlist_lines: set[int] | None = None,
 ) -> list[tuple[int, int, Finding]]:
     """Validate one VALUE_PATTERNS match and return zero or more candidate spans."""
     # High-entropy / hex credential value detectors: apply path/slash
@@ -559,6 +575,7 @@ def _evaluate_value_pattern_match(
             config=config,
             allowlist=allowlist,
             accept=accept_part,
+            logged_allowlist_lines=logged_allowlist_lines,
         )
         if is_ph:
             return qparts
@@ -570,6 +587,7 @@ def _evaluate_value_pattern_match(
         filepath=filepath,
         lineno=lineno,
         allowlist=allowlist,
+        logged_allowlist_lines=logged_allowlist_lines,
         skip_dotted_access=(deterministic or vp.label == 'JWT token'),
         skip_url_and_path=deterministic,
         allow_short=deterministic,
@@ -609,6 +627,7 @@ def _scan_value_patterns(
     allowlist: AllowList | None,
     safe_set: set[str],
     accept_part: Callable[..., bool],
+    logged_allowlist_lines: set[int] | None = None,
 ) -> list[tuple[int, int, Finding]]:
     """Run pass 1 (VALUE_PATTERNS) on *scan_text* and return candidate spans."""
     candidates: list[tuple[int, int, Finding]] = []
@@ -659,6 +678,7 @@ def _scan_value_patterns(
                     allowlist=allowlist,
                     safe_set=safe_set,
                     accept_part=accept_part,
+                    logged_allowlist_lines=logged_allowlist_lines,
                 )
             )
         if capped and full_len > scan_len and vp.keywords:
@@ -694,6 +714,7 @@ def _scan_value_patterns(
                             allowlist=allowlist,
                             safe_set=safe_set,
                             accept_part=accept_part,
+                            logged_allowlist_lines=logged_allowlist_lines,
                         )
                     )
     return candidates
@@ -712,6 +733,7 @@ def _scan_xml_attrs(
     allowlist: AllowList | None,
     safe_set: set[str],
     accept_part: Callable[..., bool],
+    logged_allowlist_lines: set[int] | None = None,
 ) -> list[tuple[int, int, Finding]]:
     """Run pass 2 (XML attributes) on *scan_text* and return candidate spans."""
     candidates: list[tuple[int, int, Finding]] = []
@@ -732,6 +754,7 @@ def _scan_xml_attrs(
                 filepath=filepath,
                 lineno=lineno,
                 allowlist=allowlist,
+                logged_allowlist_lines=logged_allowlist_lines,
                 safe_values=safe_set,
             )
             is None
@@ -748,6 +771,7 @@ def _scan_xml_attrs(
             config=config,
             allowlist=allowlist,
             accept=accept_part,
+            logged_allowlist_lines=logged_allowlist_lines,
         ):
             continue
         candidates.append(
@@ -783,6 +807,7 @@ def _evaluate_assignment_candidate(
     allowlist: AllowList | None,
     safe_set: set[str],
     accept_part: Callable[..., bool],
+    logged_allowlist_lines: set[int] | None = None,
 ) -> tuple[int, int, Finding] | None:
     """Validate one assignment candidate and return its finding span or None."""
     if not CRED_VAR_PATTERNS.search(var):
@@ -805,6 +830,7 @@ def _evaluate_assignment_candidate(
             filepath=filepath,
             lineno=lineno,
             allowlist=allowlist,
+            logged_allowlist_lines=logged_allowlist_lines,
             safe_values=safe_set,
         )
         is None
@@ -821,6 +847,7 @@ def _evaluate_assignment_candidate(
         config=config,
         allowlist=allowlist,
         accept=accept_part,
+        logged_allowlist_lines=logged_allowlist_lines,
     ):
         return None
 
@@ -865,6 +892,7 @@ def _scan_assignments(
     allowlist: AllowList | None,
     safe_set: set[str],
     accept_part: Callable[..., bool],
+    logged_allowlist_lines: set[int] | None = None,
 ) -> list[tuple[int, int, Finding]]:
     """Run pass 3 (variable assignments) on *scan_text* and return candidate spans."""
     candidates: list[tuple[int, int, Finding]] = []
@@ -907,6 +935,7 @@ def _scan_assignments(
             allowlist=allowlist,
             safe_set=safe_set,
             accept_part=accept_part,
+            logged_allowlist_lines=logged_allowlist_lines,
         )
         if cand is not None:
             emitted_spans.add((val_start, val_end))
@@ -943,6 +972,7 @@ def _scan_assignments(
                 allowlist=allowlist,
                 safe_set=safe_set,
                 accept_part=accept_part,
+                logged_allowlist_lines=logged_allowlist_lines,
             )
             if cand is not None:
                 emitted_spans.add(span)
@@ -957,6 +987,7 @@ def scan_line(
     *,
     config: Config | None = None,
     allowlist: AllowList | None = None,
+    logged_allowlist_lines: set[int] | None = None,
 ) -> list[Finding]:
     """Analyse a single line and return a list of credential findings."""
     findings: list[Finding] = []
@@ -992,6 +1023,7 @@ def scan_line(
         lineno=lineno,
         allowlist=allowlist,
         safe_set=safe_set,
+        logged_allowlist_lines=logged_allowlist_lines,
     )
 
     is_comment = stripped.startswith(('#', '//'))
@@ -1011,6 +1043,7 @@ def scan_line(
         allowlist=allowlist,
         safe_set=safe_set,
         accept_part=accept_part,
+        logged_allowlist_lines=logged_allowlist_lines,
     )
 
     # --- 2. XML attribute check (#21) ---
@@ -1028,6 +1061,7 @@ def scan_line(
                 allowlist=allowlist,
                 safe_set=safe_set,
                 accept_part=accept_part,
+                logged_allowlist_lines=logged_allowlist_lines,
             )
         )
 
@@ -1061,6 +1095,7 @@ def scan_line(
                 allowlist=allowlist,
                 safe_set=safe_set,
                 accept_part=accept_part,
+                logged_allowlist_lines=logged_allowlist_lines,
             )
         )
 
@@ -1158,6 +1193,7 @@ def _make_accept_part(
     lineno: int,
     allowlist: AllowList | None,
     safe_set: set[str],
+    logged_allowlist_lines: set[int] | None = None,
 ) -> Callable[..., bool]:
     """Build the part-acceptance predicate shared by URL checks and dedup."""
 
@@ -1179,6 +1215,7 @@ def _make_accept_part(
                 filepath=filepath,
                 lineno=lineno,
                 allowlist=allowlist,
+                logged_allowlist_lines=logged_allowlist_lines,
                 allow_short=weak,
                 safe_values=safe_set,
             )
@@ -1207,6 +1244,7 @@ def _is_url_password_placeholder(
     allowlist: AllowList | None,
     filepath: str,
     lineno: int,
+    logged_allowlist_lines: set[int] | None = None,
 ) -> bool:
     """Whether a URL password is a placeholder, redacted marker, or allowlisted."""
     if password == DEFAULT_REPLACEMENT:
@@ -1226,7 +1264,7 @@ def _is_url_password_placeholder(
     if allowlist is not None:
         reason = allowlist.suppression_reason(filepath, lineno, password)
         if reason:
-            logger.debug('%s:%d suppressed by allowlist (%s)', filepath, lineno, reason)
+            _log_allowlist_suppression(filepath, lineno, reason, logged_allowlist_lines)
             return True
     return False
 
@@ -1278,6 +1316,7 @@ def _placeholder_conn_query_parts(
     config: Config | None,
     allowlist: AllowList | None,
     accept: Callable[..., bool],
+    logged_allowlist_lines: set[int] | None = None,
 ) -> tuple[bool, list[tuple[int, int, Finding]]]:
     """If *val* is a connection string with a placeholder password, return
     ``(True, query_parts)``; otherwise ``(False, [])``."""
@@ -1289,6 +1328,7 @@ def _placeholder_conn_query_parts(
         allowlist=allowlist,
         filepath=filepath,
         lineno=lineno,
+        logged_allowlist_lines=logged_allowlist_lines,
     ):
         return False, []
     conn_finding = _make_finding(
@@ -1312,6 +1352,7 @@ def _is_redacted_conn_url(
     config: Config | None,
     allowlist: AllowList | None,
     accept: Callable[..., bool],
+    logged_allowlist_lines: set[int] | None = None,
 ) -> bool:
     """Whether *url* is a connection string whose password is a placeholder and
     whose query parameters hold no unredacted secrets."""
@@ -1328,6 +1369,7 @@ def _is_redacted_conn_url(
         config=config,
         allowlist=allowlist,
         accept=accept,
+        logged_allowlist_lines=logged_allowlist_lines,
     )
     return is_ph and not qparts
 
@@ -1524,6 +1566,7 @@ def scan_lines(
     body_only = False
     pem_block_lines = 0
     pem_skipped: set[int] = set()
+    logged_allowlist_lines: set[int] = set()
     for lineno, line in enumerate(lines, start=1):
         header = _PEM_KEY_RE.search(line)
         if header:
@@ -1540,7 +1583,7 @@ def scan_lines(
                 allowlist.suppression_reason(filepath, lineno, line.strip()) if allowlist else None
             )
             if reason:
-                logger.debug('%s:%d suppressed by allowlist (%s)', filepath, lineno, reason)
+                _log_allowlist_suppression(filepath, lineno, reason, logged_allowlist_lines)
                 in_pem_block, body_only, pem_block_lines = opens, True, 0
                 continue
             in_pem_block, body_only, pem_block_lines = opens, False, 0
@@ -1569,20 +1612,51 @@ def scan_lines(
                     _MAX_PEM_BLOCK_LINES,
                 )
                 findings.extend(
-                    scan_line(lineno, line, filepath, config=config, allowlist=allowlist)
+                    scan_line(
+                        lineno,
+                        line,
+                        filepath,
+                        config=config,
+                        allowlist=allowlist,
+                        logged_allowlist_lines=logged_allowlist_lines,
+                    )
                 )
             elif body_only and not _PEM_BODY_LINE_RE.match(line):
                 findings.extend(
-                    scan_line(lineno, line, filepath, config=config, allowlist=allowlist)
+                    scan_line(
+                        lineno,
+                        line,
+                        filepath,
+                        config=config,
+                        allowlist=allowlist,
+                        logged_allowlist_lines=logged_allowlist_lines,
+                    )
                 )
             else:
                 pem_skipped.add(lineno)
                 continue  # skip lines inside PEM block
         else:
-            findings.extend(scan_line(lineno, line, filepath, config=config, allowlist=allowlist))
+            findings.extend(
+                scan_line(
+                    lineno,
+                    line,
+                    filepath,
+                    config=config,
+                    allowlist=allowlist,
+                    logged_allowlist_lines=logged_allowlist_lines,
+                )
+            )
 
     # basic multi-line detection: triple-quoted strings in Python
-    _scan_multiline_strings(filepath, lines, findings, config, allowlist, skip_lines=pem_skipped)
+    _scan_multiline_strings(
+        filepath,
+        lines,
+        findings,
+        config,
+        allowlist,
+        skip_lines=pem_skipped,
+        logged_allowlist_lines=logged_allowlist_lines,
+    )
 
     return findings
 
@@ -2097,6 +2171,7 @@ def _scan_multiline_strings(
     allowlist: AllowList | None,
     line_offset: int = 0,
     skip_lines: set[int] | None = None,
+    logged_allowlist_lines: set[int] | None = None,
 ) -> None:
     """Detect credentials inside triple-quoted strings and JS template literals.
     This is a best-effort heuristic: it concatenates the contents of multi-line
@@ -2181,6 +2256,7 @@ def _scan_multiline_strings(
     # Blocks with a copy outside a hash field go first, so a value is reported
     # at such a copy, and a hash field copy elsewhere is reported on its own.
     found.sort(key=lambda c: all(h for _ln, h, _t in c[5]))
+    logged_lines = logged_allowlist_lines if logged_allowlist_lines is not None else set()
     for block, block_lineno, label, severity, val, copies in found:
         if val not in secrets:
             continue  # only in hash fields (SR-21)
@@ -2204,11 +2280,12 @@ def _scan_multiline_strings(
                 val, label, lines[lineno - 1 - line_offset], line_existing.get(lineno, [])
             ):
                 continue
-            if lineno != block_lineno and (
-                (allowlist and allowlist.is_line_suppressed(filepath, lineno))
-                or has_inline_suppression(text)
-            ):
-                continue
+            if lineno != block_lineno:
+                if allowlist and allowlist.is_line_suppressed(filepath, lineno):
+                    _log_allowlist_suppression(filepath, lineno, 'file:line', logged_lines)
+                    continue
+                if has_inline_suppression(text):
+                    continue
             if not (first or hashed):
                 continue
             first = False

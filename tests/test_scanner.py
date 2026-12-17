@@ -3181,3 +3181,155 @@ class TestMultilineFindingRawLine:
             assert hidden not in finding['raw']
             assert hidden[:8] not in finding['raw']
             assert hidden[-8:] not in finding['raw']
+
+
+class TestMultilineAllowlistVerboseLogging:
+    """Verbose skip logging for file:line allowlist entries inside multiline blocks."""
+
+    @pytest.mark.parametrize(
+        ('filename', 'open_line', 'close_line'),
+        [
+            ('a.js', 'const cfg = `\n', '`;\n'),
+            ('a.py', 'cfg = """\n', '"""\n'),
+        ],
+    )
+    def test_inner_line_file_line_suppression_logs_once(
+        self, tmp_path, credactor_caplog, filename, open_line, close_line
+    ):
+        suppressed_hex = _hex_secret(2026122201, length=40)
+        active_hex = _hex_secret(2026122202, length=40)
+        app = tmp_path / filename
+        app.write_text(
+            f'{open_line}{suppressed_hex}\n{active_hex}\n{close_line}',
+            encoding='utf-8',
+        )
+        (tmp_path / '.credactorignore').write_text(f'{filename}:2\n', encoding='utf-8')
+        allowlist = AllowList(str(tmp_path))
+
+        findings = scan_file(str(app), config=Config(), allowlist=allowlist)
+
+        assert [f['full_value'] for f in findings] == [active_hex]
+        assert [f['line'] for f in findings] == [3]
+        allowlist_logs = [
+            r.getMessage()
+            for r in credactor_caplog.records
+            if 'suppressed by allowlist (file:line)' in r.getMessage()
+        ]
+        assert allowlist_logs == [f'{app}:2 suppressed by allowlist (file:line)']
+
+    @pytest.mark.parametrize(
+        ('filename', 'open_line', 'close_line', 'duplicate_same'),
+        [
+            ('a.js', 'const cfg = `\n', '`;\n', True),
+            ('a.js', 'const cfg = `\n', '`;\n', False),
+            ('a.py', 'cfg = """\n', '"""\n', True),
+            ('a.py', 'cfg = """\n', '"""\n', False),
+        ],
+    )
+    def test_inner_line_multiple_matches_on_same_line_log_once(
+        self, tmp_path, credactor_caplog, filename, open_line, close_line, duplicate_same
+    ):
+        first_hex = _hex_secret(2026122203, length=40)
+        second_hex = first_hex if duplicate_same else _hex_secret(2026122204, length=40)
+        active_hex = _hex_secret(2026122205, length=40)
+        app = tmp_path / filename
+        app.write_text(
+            f'{open_line}{first_hex} {second_hex}\n{active_hex}\n{close_line}',
+            encoding='utf-8',
+        )
+        (tmp_path / '.credactorignore').write_text(f'{filename}:2\n', encoding='utf-8')
+        allowlist = AllowList(str(tmp_path))
+
+        findings = scan_file(str(app), config=Config(), allowlist=allowlist)
+
+        assert [f['full_value'] for f in findings] == [active_hex]
+        allowlist_logs = [
+            r.getMessage()
+            for r in credactor_caplog.records
+            if 'suppressed by allowlist (file:line)' in r.getMessage()
+        ]
+        assert allowlist_logs == [f'{app}:2 suppressed by allowlist (file:line)']
+
+    def test_opening_line_file_line_suppression_logs_once(self, tmp_path, credactor_caplog):
+        suppressed_hex = _hex_secret(2026122206, length=40)
+        app = tmp_path / 'a.js'
+        app.write_text(
+            f'const cfg = `\n{suppressed_hex}\n`;\n',
+            encoding='utf-8',
+        )
+        (tmp_path / '.credactorignore').write_text('a.js:1\n', encoding='utf-8')
+        allowlist = AllowList(str(tmp_path))
+
+        findings = scan_file(str(app), config=Config(), allowlist=allowlist)
+
+        assert findings == []
+        allowlist_logs = [
+            r.getMessage()
+            for r in credactor_caplog.records
+            if 'suppressed by allowlist (file:line)' in r.getMessage()
+        ]
+        assert allowlist_logs == [f'{app}:1 suppressed by allowlist (file:line)']
+
+    @pytest.mark.parametrize(
+        ('filename', 'open_line', 'close_line', 'comment'),
+        [
+            ('a.js', 'const cfg = `\n', '`;\n', '// credactor:ignore'),
+            ('a.py', 'cfg = """\n', '"""\n', '# credactor:ignore'),
+        ],
+    )
+    def test_inner_line_inline_ignore_logs_once(
+        self, tmp_path, credactor_caplog, filename, open_line, close_line, comment
+    ):
+        suppressed_hex = _hex_secret(2026122207, length=40)
+        active_hex = _hex_secret(2026122208, length=40)
+        app = tmp_path / filename
+        app.write_text(
+            f'{open_line}{suppressed_hex} {comment}\n{active_hex}\n{close_line}',
+            encoding='utf-8',
+        )
+        allowlist = AllowList(str(tmp_path))
+
+        findings = scan_file(str(app), config=Config(), allowlist=allowlist)
+
+        assert [f['full_value'] for f in findings] == [active_hex]
+        inline_logs = [
+            r.getMessage()
+            for r in credactor_caplog.records
+            if 'suppressed by inline credactor:ignore' in r.getMessage()
+        ]
+        assert inline_logs == [f'{app}:2 suppressed by inline credactor:ignore']
+        assert not any(
+            'suppressed by allowlist (file:line)' in r.getMessage()
+            for r in credactor_caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        ('filename', 'open_line', 'close_line'),
+        [
+            ('a.js', 'const cfg = `\n', '`;\n'),
+            ('a.py', 'cfg = """\n', '"""\n'),
+        ],
+    )
+    def test_inner_line_with_vendor_token_and_block_secret_logs_once(
+        self, tmp_path, credactor_caplog, filename, open_line, close_line
+    ):
+        vendor_tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        block_hex = _hex_secret(2026122209, length=64)
+        active_hex = _hex_secret(2026122210, length=64)
+        app = tmp_path / filename
+        app.write_text(
+            f'{open_line}{vendor_tok} {block_hex}\n{active_hex}\n{close_line}',
+            encoding='utf-8',
+        )
+        (tmp_path / '.credactorignore').write_text(f'{filename}:2\n', encoding='utf-8')
+        allowlist = AllowList(str(tmp_path))
+
+        findings = scan_file(str(app), config=Config(), allowlist=allowlist)
+
+        assert [f['full_value'] for f in findings] == [active_hex]
+        allowlist_logs = [
+            r.getMessage()
+            for r in credactor_caplog.records
+            if 'suppressed by allowlist (file:line)' in r.getMessage()
+        ]
+        assert allowlist_logs == [f'{app}:2 suppressed by allowlist (file:line)']
