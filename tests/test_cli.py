@@ -3417,3 +3417,203 @@ class TestMultilineBlockCapCliOutput:
         assert 'content past that limit was not scanned' in captured.err
         assert 'filler_line_marker' not in captured.err
         assert hex_val not in captured.err
+
+
+class TestSuppressedBlockLinesAndUrlPasswordReports:
+    """CLI reports never leak suppressed block lines or short/delimited URL passwords."""
+
+    @staticmethod
+    def _hex_val(seed: int, length: int = 40) -> str:
+        rng = random.Random(seed)
+        return ''.join(rng.choice('0123456789abcdef') for _ in range(length))
+
+    @staticmethod
+    def _tok() -> str:
+        return 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+
+    @staticmethod
+    def _runs(text: str, width: int) -> list[str]:
+        return [text[i : i + width] for i in range(len(text) - width + 1)]
+
+    def test_suppressed_lines_in_triple_quoted_block_never_leak_in_reports(self, tmp_path, capsys):
+        inline_hex = self._hex_val(2026122201)
+        fileline_hex = self._hex_val(2026122202)
+        reported_a = self._hex_val(2026122203)
+        reported_b = self._hex_val(2026122204)
+        weak_pw = 'Maple' + 'Winter99!'
+
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        app = repo / 'blocks.py'
+        app.write_text(
+            'FIRST = """\n'
+            f'ignored_inline = {inline_hex}  # credactor:ignore\n'
+            f'ignored_fileline = {fileline_hex}\n'
+            f'password = "{weak_pw}"  # credactor:ignore\n'
+            f'reported_one = {reported_a}\n'
+            '"""\n'
+            'SECOND = """\n'
+            f'reported_two = {reported_b}\n'
+            '"""\n',
+            encoding='utf-8',
+        )
+        (repo / '.credactorignore').write_text('blocks.py:3\n', encoding='utf-8')
+
+        forbidden = [
+            *self._runs(inline_hex, 8),
+            *self._runs(fileline_hex, 8),
+            *self._runs(weak_pw, 6),
+        ]
+
+        for argv in (
+            ['--dry-run', '--no-color', '-v', str(repo)],
+            ['--ci', '--no-color', str(repo)],
+            ['--ci', '--format', 'json', str(repo)],
+            ['--ci', '--format', 'sarif', str(repo)],
+        ):
+            with pytest.raises(SystemExit) as exc:
+                main(argv)
+            assert exc.value.code == 1
+            cap = capsys.readouterr()
+            combined = cap.out + cap.err
+            for frag in forbidden:
+                assert frag not in combined
+            assert reported_a[:4] in cap.out
+            assert reported_b[:4] in cap.out
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--format', 'json', str(repo)])
+        assert exc.value.code == 1
+        parsed = json.loads(capsys.readouterr().out)
+        assert [f['line'] for f in parsed['findings']] == [5, 8]
+
+    @pytest.mark.parametrize(
+        ('line_template', 'host_marker'),
+        [
+            ('v = "{s3} https://{tok}:{s3}@github.com/r.git"\n', '@github.com'),
+            ('v = "{s3} redis://:{s3}@redis.internal/0?key={tok}"\n', '@redis.internal'),
+            ('v = "{s3} https://admin:{s3}@db.internal/x?key={tok}"\n', '@db.internal'),
+        ],
+    )
+    def test_short_url_password_cli_reports_review_and_fix_all(
+        self, tmp_path, monkeypatch, capsys, line_template, host_marker
+    ):
+        s3 = 'A' + 'b9'
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        app = repo / 'app.py'
+        app.write_text(line_template.format(s3=s3, tok=tok), encoding='utf-8')
+
+        for argv in (
+            ['--dry-run', '--no-color', str(repo)],
+            ['--ci', '--no-color', str(repo)],
+        ):
+            with pytest.raises(SystemExit) as exc:
+                main(argv)
+            assert exc.value.code == 1
+            cap = capsys.readouterr()
+            assert s3 not in cap.out + cap.err
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--format', 'json', str(repo)])
+        assert exc.value.code == 1
+        json_out = capsys.readouterr().out
+        assert s3 not in json_out
+        parsed_json = json.loads(json_out)
+        conn_items = [
+            f for f in parsed_json['findings'] if f['type'] == 'pattern:connection string'
+        ]
+        assert conn_items and all(item['value'] == '[REDACTED]' for item in conn_items)
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--format', 'sarif', str(repo)])
+        assert exc.value.code == 1
+        sarif_out = capsys.readouterr().out
+        assert s3 not in sarif_out
+        parsed_sarif = json.loads(sarif_out)
+        sarif_conn = [
+            r
+            for r in parsed_sarif['runs'][0]['results']
+            if r['ruleId'] == 'pattern-connection string'
+        ]
+        assert sarif_conn and all('([REDACTED])' in r['message']['text'] for r in sarif_conn)
+
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda *_a: 'n')
+        with pytest.raises(SystemExit) as exc:
+            main(['--no-color', '--no-backup', str(repo)])
+        assert exc.value.code == 1
+        review_cap = capsys.readouterr()
+        assert s3 not in review_cap.out + review_cap.err
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--fix-all', '--yes', '--no-backup', '--no-color', str(repo)])
+        assert exc.value.code == 0
+        fix_cap = capsys.readouterr()
+        assert s3 not in fix_cap.out + fix_cap.err
+        rewritten = app.read_text(encoding='utf-8')
+        assert tok not in rewritten
+        assert f':{s3}@' not in rewritten
+        assert f'admin:{s3}@' not in rewritten
+        assert host_marker in rewritten
+
+    @pytest.mark.parametrize(
+        'line_template',
+        [
+            'v = "{pw} https://{tok}:{pw}@github.com/r.git"\n',
+            'v = "{pw} https://admin:{pw}@db.internal/x?key={tok}"\n',
+        ],
+    )
+    def test_longer_delimited_url_password_masked_in_text_and_ci(
+        self, tmp_path, capsys, line_template
+    ):
+        pw = 'S4c' + 'r3t'
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        app = repo / 'app.py'
+        app.write_text(line_template.format(pw=pw, tok=tok), encoding='utf-8')
+        runs = self._runs(pw, 3)
+
+        for argv in (
+            ['--dry-run', '--no-color', str(repo)],
+            ['--ci', '--no-color', str(repo)],
+        ):
+            with pytest.raises(SystemExit) as exc:
+                main(argv)
+            assert exc.value.code == 1
+            cap = capsys.readouterr()
+            assert 'v = "[REDACTED]' in cap.out
+            for run in runs:
+                assert run not in cap.out + cap.err
+
+    def test_plain_word_url_password_does_not_mask_directory_path_in_cli(self, tmp_path, capsys):
+        word = 'pa' + 'ss'
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        sub = repo / word
+        sub.mkdir(parents=True)
+        app = sub / 'config.py'
+        app.write_text(f'v = "https://{tok}:{word}@github.com/r.git"\n', encoding='utf-8')
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--no-color', str(repo)])
+        assert exc.value.code == 1
+        assert f'{word}/config.py' in capsys.readouterr().out
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--format', 'json', str(repo)])
+        assert exc.value.code == 1
+        parsed_json = json.loads(capsys.readouterr().out)
+        assert all(item['file'] == f'{word}/config.py' for item in parsed_json['findings'])
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--format', 'sarif', str(repo)])
+        assert exc.value.code == 1
+        parsed_sarif = json.loads(capsys.readouterr().out)
+        uris = [
+            r['locations'][0]['physicalLocation']['artifactLocation']['uri']
+            for r in parsed_sarif['runs'][0]['results']
+        ]
+        assert uris and all(uri == f'{word}/config.py' for uri in uris)

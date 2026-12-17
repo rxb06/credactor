@@ -38,6 +38,9 @@ _FINDING_KEYS = {
     'raw',
     'commit',
     'refuse_reason',
+    'no_sweep',
+    'hidden',
+    'url_password',
 }
 
 # Temp files are named randomly by mkstemp. If one is ever left behind, record

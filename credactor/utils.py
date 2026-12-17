@@ -242,15 +242,43 @@ def mask_secret(value: str, *, visible: int = 4) -> str:
     return value[:visible] + '[REDACTED]'
 
 
+_CONN_PW_RE = re.compile(r'://[^:@/\s]*:(?P<password>[^@\s]+)@')
+
+
 def hidden_values(findings: Iterable[Mapping[str, Any]]) -> frozenset[str]:
     """The values reports show no character of: parts cut out of a URL
     (``no_sweep``) or merged from one (``hidden``). Their first characters can
     be most of a short password."""
-    return frozenset(
-        f['full_value']
-        for f in findings
-        if (f.get('no_sweep') or f.get('hidden')) and f['full_value']
-    )
+    out: set[str] = set()
+    for f in findings:
+        val = f['full_value']
+        if (f.get('no_sweep') or f.get('hidden')) and val:
+            out.add(val)
+            pw = f.get('url_password')
+            if isinstance(pw, str) and pw:
+                out.add(pw)
+    return frozenset(out)
+
+
+def conn_string_passwords(findings: Iterable[Mapping[str, Any]]) -> frozenset[str]:
+    """Bare passwords extracted from token-free connection-string findings."""
+    out: set[str] = set()
+    for f in findings:
+        if (
+            f.get('type') not in ('pattern:connection string', 'multiline:connection string')
+            or f.get('no_sweep')
+            or f.get('hidden')
+        ):
+            continue
+        val = f.get('full_value')
+        if not isinstance(val, str) or not val:
+            continue
+        m = _CONN_PW_RE.search(val)
+        if m is not None:
+            pw = m.group('password')
+            if pw:
+                out.add(pw)
+    return frozenset(out)
 
 
 def mask_value(value: str, hidden: _Hidden | Iterable[str] = ()) -> str:
@@ -553,7 +581,8 @@ def _distinctive(value: str) -> bool:
 
 def name_secrets(values: Iterable[str], hidden: Iterable[str] = ()) -> KnownSecrets:
     """The known values that may mask a path or a type (see ``OutputMasker``)."""
-    return KnownSecrets((v for v in values if _distinctive(v)), hidden)
+    hide = frozenset(hidden)
+    return KnownSecrets((v for v in set(values) | hide if _distinctive(v)), hide)
 
 
 # An escape sequence left unfinished at the very end of a text, as a cut can
@@ -671,9 +700,9 @@ class OutputMasker:
     """
 
     def __init__(self, values: Iterable[str], hidden: Iterable[str] = ()) -> None:
-        every = set(values)
         # Values shown with no character (see ``hidden_values``).
         hide = frozenset(hidden)
+        every = set(values) | hide
         # A source line may have been cut before it got here (the scanner
         # keeps 4,096 characters), so a value cut off at its end is masked.
         self._lines = _Displayed(every, hidden=hide, mask_tail=True)

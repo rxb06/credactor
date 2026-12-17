@@ -1359,7 +1359,7 @@ def _connection_secret_parts(
     taken = list(kept_spans)
     parts: list[tuple[int, int, Finding]] = []
 
-    def take(value: str, offset: int) -> bool:
+    def take(value: str, offset: int, *, url_password: str | None = None) -> bool:
         s = start + offset
         e = s + len(value)
         if any(s < ke and ks < e for ks, ke in taken) or raw.find(value) != s:
@@ -1368,6 +1368,8 @@ def _connection_secret_parts(
         part['full_value'] = value
         part['value_preview'] = preview(value)
         part['no_sweep'] = True
+        if url_password is not None:
+            part['url_password'] = url_password
         parts.append((s, e, part))
         taken.append((s, e))
         return True
@@ -1381,11 +1383,11 @@ def _connection_secret_parts(
             userless = m.group('userinfo').startswith(':')
             delimited = url[ps - 1 : pe + 1]
             alone = strong and (
-                take(password, ps)
+                take(password, ps, url_password=password)
                 or (
-                    take(delimited, ps - 1)
+                    take(delimited, ps - 1, url_password=password)
                     if userless
-                    else take(m.group('userinfo'), m.start('userinfo'))
+                    else take(m.group('userinfo'), m.start('userinfo'), url_password=password)
                 )
             )
             # A short or low-entropy password (or one whose text appears
@@ -1402,14 +1404,14 @@ def _connection_secret_parts(
             if (
                 not alone
                 and (strong or accept(password, 'password', True))
-                and not (userless and take(delimited, ps - 1))
-                and not take(url[:pe], 0)
+                and not (userless and take(delimited, ps - 1, url_password=password))
+                and not take(url[:pe], 0, url_password=password)
             ):
                 cut = min(
                     (ks - start for ks, _ke in kept_spans if start <= ks < start + len(url)),
                     default=len(url),
                 )
-                if not (cut >= pe and take(url[:cut], 0)):
+                if not (cut >= pe and take(url[:cut], 0, url_password=password)):
                     # The delimited forms first: on its own, a short password
                     # would be swept from every word on the line that equals it.
                     after = min(
@@ -1421,9 +1423,9 @@ def _connection_secret_parts(
                         default=len(url),
                     )
                     _ = (
-                        take(delimited, ps - 1)
-                        or take(url[ps - 1 : after], ps - 1)
-                        or take(password, ps)
+                        take(delimited, ps - 1, url_password=password)
+                        or take(url[ps - 1 : after], ps - 1, url_password=password)
+                        or take(password, ps, url_password=password)
                     )
     for q in _URL_PARAM_RE.finditer(url):
         key = q.group('key')
@@ -1675,7 +1677,6 @@ def _multiline_placeholder_conn_parts(
     block: str,
     block_lineno: int,
     prefix: str,
-    shown: str,
     vp_label: str,
     vp_severity: str,
     filepath: str,
@@ -1685,7 +1686,7 @@ def _multiline_placeholder_conn_parts(
     min_len: int,
     safe_set: set[str],
     done: set[str],
-    found: list[tuple[str, int, str, str, str, str, list[tuple[int, bool, str]]]],
+    found: list[tuple[str, int, str, str, str, list[tuple[int, bool, str]]]],
 ) -> bool:
     """If *val* is a multiline connection string with a placeholder password,
     emit any unredacted query secrets into *found* and return True."""
@@ -1718,7 +1719,7 @@ def _multiline_placeholder_conn_parts(
             continue
         done.add(qval)
         copies = _block_value_copies(block, block_lineno, prefix, qval)
-        found.append((block, block_lineno, shown, vp_label, vp_severity, qval, copies))
+        found.append((block, block_lineno, vp_label, vp_severity, qval, copies))
     return True
 
 
@@ -1731,13 +1732,12 @@ def _emit_residual_heuristic_matches(
     *,
     block_lineno: int,
     prefix: str,
-    shown: str,
     filepath: str,
     allowlist: AllowList | None,
     min_len: int,
     safe_set: set[str],
     done: set[str],
-    found: list[tuple[str, int, str, str, str, str, list[tuple[int, bool, str]]]],
+    found: list[tuple[str, int, str, str, str, list[tuple[int, bool, str]]]],
 ) -> None:
     """Re-scan uncovered sub-intervals of a heuristic match overlapping vendor spans."""
     for rs, re_end in _subtract_spans(m_start, m_end, vendor_spans):
@@ -1767,7 +1767,7 @@ def _emit_residual_heuristic_matches(
             copies = _block_value_copies(
                 block, block_lineno, prefix, sub_val, skip_spans=vendor_spans
             )
-            found.append((block, block_lineno, shown, vp.label, vp.severity, sub_val, copies))
+            found.append((block, block_lineno, vp.label, vp.severity, sub_val, copies))
 
 
 def _scan_block_patterns(
@@ -1775,14 +1775,13 @@ def _scan_block_patterns(
     *,
     block_lineno: int,
     prefix: str,
-    shown: str,
     filepath: str,
     config: Config | None,
     allowlist: AllowList | None,
     ent_threshold: float,
     min_len: int,
     safe_set: set[str],
-    found: list[tuple[str, int, str, str, str, str, list[tuple[int, bool, str]]]],
+    found: list[tuple[str, int, str, str, str, list[tuple[int, bool, str]]]],
 ) -> None:
     """Run VALUE_PATTERNS on one multiline block and append matches to *found*."""
     # Each distinct value is handled once per block, whichever rule matches it
@@ -1816,7 +1815,6 @@ def _scan_block_patterns(
                     vendor_spans,
                     block_lineno=block_lineno,
                     prefix=prefix,
-                    shown=shown,
                     filepath=filepath,
                     allowlist=allowlist,
                     min_len=min_len,
@@ -1831,7 +1829,6 @@ def _scan_block_patterns(
                 block=block,
                 block_lineno=block_lineno,
                 prefix=prefix,
-                shown=shown,
                 vp_label=vp.label,
                 vp_severity=vp.severity,
                 filepath=filepath,
@@ -1873,7 +1870,7 @@ def _scan_block_patterns(
                 val,
                 skip_spans=vendor_spans if heuristic else None,
             )
-            found.append((block, block_lineno, shown, vp.label, vp.severity, val, copies))
+            found.append((block, block_lineno, vp.label, vp.severity, val, copies))
 
 
 def _clean_ext(filepath: str) -> str:
@@ -2131,10 +2128,10 @@ def _scan_multiline_strings(
 
     full_text = ''.join(lines)
     # Values found in blocks, in scan order, with the copies of each:
-    # (block, opening line, displayed block, rule label, severity, value,
-    # copies). Findings are made after every block is read, so whether a
-    # copy in a hash field counts does not depend on the order of the blocks.
-    found: list[tuple[str, int, str, str, str, str, list[tuple[int, bool, str]]]] = []
+    # (block, opening line, rule label, severity, value, copies). Findings are
+    # made after every block is read, so whether a copy in a hash field counts
+    # does not depend on the order of the blocks.
+    found: list[tuple[str, int, str, str, str, list[tuple[int, bool, str]]]] = []
 
     for open_delim, close_delim in delimiters:
         if open_delim == '`':
@@ -2165,14 +2162,10 @@ def _scan_multiline_strings(
 
             body_start = idx + len(open_delim)
             prefix = full_text[full_text.rfind('\n', 0, body_start) + 1 : body_start]
-            # The whole block (already capped at _MAX_BLOCK_SIZE): the report
-            # cuts it for display only after masking (SR-05).
-            shown = block.replace('\n', '\\n')
             _scan_block_patterns(
                 block,
                 block_lineno=block_lineno,
                 prefix=prefix,
-                shown=shown,
                 filepath=filepath,
                 config=config,
                 allowlist=allowlist,
@@ -2187,8 +2180,8 @@ def _scan_multiline_strings(
     secrets = covered | {v for *_rest, v, copies in found if not all(h for _ln, h, _t in copies)}
     # Blocks with a copy outside a hash field go first, so a value is reported
     # at such a copy, and a hash field copy elsewhere is reported on its own.
-    found.sort(key=lambda c: all(h for _ln, h, _t in c[6]))
-    for block, block_lineno, shown, label, severity, val, copies in found:
+    found.sort(key=lambda c: all(h for _ln, h, _t in c[5]))
+    for block, block_lineno, label, severity, val, copies in found:
         if val not in secrets:
             continue  # only in hash fields (SR-21)
         if val in covered and not _sweep_leaves_a_copy(
@@ -2221,6 +2214,11 @@ def _scan_multiline_strings(
             first = False
             covered.add(val)
             taken[val].add(lineno)
+            raw = (
+                val.replace('\n', '\\n')
+                if '\n' in val
+                else lines[lineno - 1 - line_offset].rstrip()
+            )
             existing_findings.append(
                 _make_finding(
                     filepath,
@@ -2228,7 +2226,7 @@ def _scan_multiline_strings(
                     type=f'multiline:{label}',
                     severity=severity,
                     value=val,
-                    raw=shown,
+                    raw=raw,
                 )
             )
 

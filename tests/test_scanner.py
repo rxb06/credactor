@@ -3148,3 +3148,36 @@ class TestBacktickTemplateLiteralPairing:
         elapsed = time.perf_counter() - t0
         assert [f['full_value'] for f in findings] == [secret]
         assert elapsed < 1.0, f'backtick scan took {elapsed:.2f}s'
+
+
+class TestMultilineFindingRawLine:
+    """Each multiline finding stores only its own line, never suppressed sibling lines."""
+
+    def test_suppressed_lines_in_triple_quoted_block_do_not_appear_in_raw(self, tmp_path):
+        inline_hex = _hex_secret(2026122101)
+        fileline_hex = _hex_secret(2026122102)
+        reported_hex = _hex_secret(2026122103)
+        weak_pw = 'Maple' + 'Winter99!'
+        app = tmp_path / 'block.py'
+        app.write_text(
+            'DATA = """\n'
+            f'ignored_a = {inline_hex}  # credactor:ignore\n'
+            f'ignored_b = {fileline_hex}\n'
+            f'password = "{weak_pw}"  # credactor:ignore\n'
+            f'active = {reported_hex}\n'
+            '"""\n',
+            encoding='utf-8',
+        )
+        (tmp_path / '.credactorignore').write_text('block.py:3\n', encoding='utf-8')
+        allowlist = AllowList(str(tmp_path))
+        findings = scan_file(str(app), config=Config(), allowlist=allowlist)
+
+        assert [f['full_value'] for f in findings] == [reported_hex]
+        finding = findings[0]
+        assert finding['type'].startswith('multiline:')
+        assert finding['line'] == 5
+        assert finding['raw'] == f'active = {reported_hex}'
+        for hidden in (inline_hex, fileline_hex, weak_pw):
+            assert hidden not in finding['raw']
+            assert hidden[:8] not in finding['raw']
+            assert hidden[-8:] not in finding['raw']

@@ -1638,6 +1638,8 @@ def deduplicate_findings(
                 # its own. Keep this one, so the value is swept from the whole
                 # file, and mark it hidden so reports still show none of it.
                 merged: Finding = {**f, 'hidden': True}
+                if survivor.get('url_password'):
+                    merged['url_password'] = survivor['url_password']
                 kept_sev = survivor.get('severity', 'medium')
                 new_sev = f.get('severity', 'medium')
                 if SEVERITY_RANK.get(kept_sev, 1) > SEVERITY_RANK.get(new_sev, 1):

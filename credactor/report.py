@@ -20,6 +20,7 @@ from .utils import (
     KNOWN_MIN_LEN,
     OutputMasker,
     _Hidden,
+    conn_string_passwords,
     defuse_json_ci_commands,
     group_by_file,
     hidden_values,
@@ -95,13 +96,16 @@ def print_report(
     # label) and paths.
     hidden = hidden_values(findings)
     hidden_idx: _Hidden | tuple[()] = _Hidden(hidden) if hidden else ()
-    masker = OutputMasker((f['full_value'] for f in findings), hidden)
+    masker = OutputMasker(
+        (f['full_value'] for f in findings), hidden | conn_string_passwords(findings)
+    )
     # A hidden value too short to mask inside other text: a line of the same
     # file that holds it is not shown.
     short: dict[str, set[str]] = {}
     for f in findings:
-        if f['full_value'] in hidden and len(f['full_value']) < KNOWN_MIN_LEN:
-            short.setdefault(f['file'], set()).add(f['full_value'])
+        for val in hidden_values((f,)) | conn_string_passwords((f,)):
+            if len(val) < KNOWN_MIN_LEN:
+                short.setdefault(f['file'], set()).add(val)
 
     print(f'\n{"=" * 70}', file=stream)
     header = f'  CREDENTIAL SCAN REPORT  --  {len(findings)} finding(s) in {len(by_file)} file(s)'
@@ -144,14 +148,28 @@ _RAW_DISPLAY = 120
 _NAME_NOTE = 'the path holds a secret, so rename the file or directory as well'
 
 
+def _is_word_char(ch: str) -> bool:
+    """Whether *ch* is an ASCII identifier character."""
+    return ch.isascii() and (ch.isalnum() or ch == '_')
+
+
 def _holds_short(text: str, values: set[str] | frozenset[str]) -> bool:
-    """Whether *text* holds one of *values*, each shorter than KNOWN_MIN_LEN.
+    """Whether *text* holds one of *values* at ASCII word boundaries.
     Each piece of *text* is looked up, so the time does not grow with how
     many values there are."""
     if not values:
         return False
+    end = len(text)
     sizes = {len(v) for v in values}
-    return any(text[i : i + n] in values for n in sizes for i in range(len(text) - n + 1))
+    for n in sizes:
+        for i in range(end - n + 1):
+            if (
+                text[i : i + n] in values
+                and (i == 0 or not _is_word_char(text[i - 1]))
+                and (i + n == end or not _is_word_char(text[i + n]))
+            ):
+                return True
+    return False
 
 
 def _mask_in_line(

@@ -26,6 +26,7 @@ from .types import Finding
 from .utils import (
     OutputMasker,
     _Hidden,
+    conn_string_passwords,
     detect_encoding,
     group_by_file,
     hidden_values,
@@ -1412,7 +1413,11 @@ def _interactive_review_inner(
             # password next to the URL). Keep that one: its type names the env
             # var, and its value is swept from the whole file, while keeping
             # it hidden in reports.
-            deduped[seen[key]] = {**f, 'hidden': True}
+            prev = deduped[seen[key]]
+            merged: Finding = {**f, 'hidden': True}
+            if prev.get('url_password'):
+                merged['url_password'] = prev['url_password']
+            deduped[seen[key]] = merged
     findings = deduped
 
     total = len(findings)
@@ -1482,7 +1487,9 @@ def _interactive_review_inner(
     # path can hold a secret.
     hidden = hidden_values(findings)
     hidden_idx: _Hidden | tuple[()] = _Hidden(hidden) if hidden else ()
-    masker = OutputMasker((f['full_value'] for f in findings), hidden)
+    masker = OutputMasker(
+        (f['full_value'] for f in findings), hidden | conn_string_passwords(findings)
+    )
 
     for i, finding in enumerate(findings, 1):
         rel = relativize(finding['file'], root_path)

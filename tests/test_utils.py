@@ -112,6 +112,67 @@ class TestHiddenMasking:
         ]
         assert hidden_values(findings) == frozenset({'pw1', 'pw2'})
 
+    def test_hidden_values_reads_explicit_url_password_field(self):
+        findings = [
+            {
+                'type': 'pattern:connection string',
+                'full_value': ':Ab9@',
+                'no_sweep': True,
+                'url_password': 'Ab9',
+            },
+            {
+                'type': 'pattern:connection string',
+                'full_value': 'https://admin:S4cr3t',
+                'hidden': True,
+                'url_password': 'S4cr3t',
+            },
+            {
+                'type': 'pattern:connection string',
+                'full_value': 'foo:bar9xK2m',
+                'no_sweep': True,
+            },
+            {'type': 'variable:secret', 'full_value': 'foo:bar', 'no_sweep': True},
+        ]
+        assert hidden_values(findings) == frozenset(
+            {
+                ':Ab9@',
+                'Ab9',
+                'https://admin:S4cr3t',
+                'S4cr3t',
+                'foo:bar9xK2m',
+                'foo:bar',
+            }
+        )
+
+    def test_conn_string_passwords_extracts_from_token_free_urls_only(self):
+        from credactor.utils import conn_string_passwords
+
+        findings = [
+            {
+                'type': 'pattern:connection string',
+                'full_value': 'https://user:Ab9@db.example.com/app',
+            },
+            {
+                'type': 'multiline:connection string',
+                'full_value': 'redis://:S4cr3t@redis.internal/0',
+            },
+            {
+                'type': 'pattern:connection string',
+                'full_value': 'https://user:SkipMe@db.example.com/app',
+                'no_sweep': True,
+            },
+            {
+                'type': 'pattern:connection string',
+                'full_value': 'https://user:HiddenMe@db.example.com/app',
+                'hidden': True,
+            },
+            {
+                'type': 'variable:url',
+                'full_value': 'https://user:NotConn@db.example.com/app',
+            },
+        ]
+        assert conn_string_passwords(findings) == frozenset({'Ab9', 'S4cr3t'})
+
     def test_mask_value_hides_prefix_and_near_start(self):
         pw = 'X9kL' + 'm2PqR7vT'
         assert mask_value(f'{pw}_suffix', [pw]) == '[REDACTED]'
