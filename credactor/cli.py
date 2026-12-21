@@ -141,8 +141,9 @@ def build_parser() -> argparse.ArgumentParser:
         '-y',
         action='store_true',
         dest='assume_yes',
-        help='skip the --fix-all confirmation prompt; required for '
-        'non-interactive use (a piped/CI run without a TTY otherwise aborts)',
+        help='skip the --fix-all confirmation prompt (does not skip the '
+        '--replace-with mask confirmation); required for non-interactive use '
+        '(a piped/CI run without a TTY otherwise aborts)',
     )
     mode.add_argument(
         '--staged',

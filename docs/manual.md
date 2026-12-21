@@ -35,7 +35,7 @@ credactor path/to/file.py   # scan one file
 | `--ci` | mode | Read-only gate: report, exit 1 on findings, no prompts; **forces `--dry-run`**, **blocks `--fix-all`** |
 | `--dry-run` | mode | Report findings, modify nothing |
 | `--fix-all` | mode | Batch-redact all findings after one confirmation |
-| `--yes`, `-y` | mode | Skip the `--fix-all` confirmation (required non-interactively) |
+| `--yes`, `-y` | mode | Skip the `--fix-all` confirmation (required non-interactively; does not skip the `--replace-with mask` confirmation) |
 | `--staged` | mode | Scan only git-staged files; **read-only (forces dry-run)** |
 | `--scan-history` | mode | Scan up to 100 commits of git history; **read-only (forces dry-run)** |
 | `--format`, `-f` | output | `text` (default) \| `json` \| `sarif` |
@@ -64,7 +64,7 @@ with `-f json` and read the `severity` field):
 
 | Severity | What earns it | Examples (verified) |
 |----------|---------------|---------------------|
-| **critical** | Deterministic provider prefixes and PEM private-key blocks: unambiguous, **no entropy floor** | AWS `AKIA…`/`ASIA…`/`ABIA…`/`ACCA…`, GCP `AIza…`, Google OAuth `GOCSPX-…`, Azure AD `…Q~…` and storage `AccountKey=…`, OpenAI `sk-proj-…`/`sk-svcacct-…`/`sk-admin-…`, Anthropic `sk-ant-…`, Hugging Face `hf_…`/`api_org_…`, Groq `gsk_…`, GitHub `ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`/`github_pat_`, GitLab `glpat-`/`gldt-`/`glrt-`/`glft-`/`glsoat-`/`glffct-`/`glimt-`/`glagent-`/`gloas-`/`glcbt-`/`glptt-`, Atlassian `ATATT3…`, Docker Hub `dckr_pat_…`/`dckr_oat_…`, DigitalOcean `doo_v1_…`/`dop_v1_…`/`dor_v1_…`, Vercel `vcp_…`/`vca_…`/`vcr_…`/`vci_…`/`vck_…`, Cloudflare `cfut_…`/`cfat_…`, Databricks `dapi…`, Vault `hvs.…`/`hvb.…`, Terraform Cloud `….atlasv1.…`, Slack tokens `xox…`/`xapp-…`, Telegram `…:AA…`, SendGrid `SG.…`, Twilio `SK…`, Stripe live `sk_live_…`/`rk_live_…` and webhook `whsec_…`, Square `sq0atp-…`/`sq0csp-…`/`EAAA…` (the last only on a line that mentions Square or `Bearer`), Shopify `shpat_…`/`shpca_…`/`shppa_…`/`shpss_…`, Sentry `sntryu_…`/`sntrys_…`, New Relic `NRAK-…`/`NRII-…`/`NRJS-…`, Grafana `glsa_…`/`glc_…`, Postman `PMAK-…`, Notion `ntn_…`, npm `npm_`, PyPI `pypi-AgE…`, `-----BEGIN … PRIVATE KEY-----` (encrypted ones included), `-----BEGIN PGP PRIVATE KEY BLOCK-----` |
+| **critical** | Deterministic provider prefixes and PEM private-key blocks: unambiguous, **no entropy floor** | AWS `AKIA…`/`ASIA…`/`ABIA…`/`ACCA…`, GCP `AIza…`, Google OAuth `GOCSPX-…`, Azure AD `…Q~…` and storage `AccountKey=…`, OpenAI `sk-proj-…`/`sk-svcacct-…`/`sk-admin-…`, Anthropic `sk-ant-…`, Hugging Face `hf_…`/`api_org_…`, Groq `gsk_…`, GitHub `ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`/`github_pat_`, GitLab `glpat-`/`gldt-`/`glrt-`/`glft-`/`glsoat-`/`glffct-`/`glimt-`/`glagent-`/`gloas-`/`glcbt-`/`glptt-`, Atlassian `ATATT3…`, Docker Hub `dckr_pat_…`/`dckr_oat_…`, DigitalOcean `doo_v1_…`/`dop_v1_…`/`dor_v1_…`, Vercel `vcp_…`/`vca_…`/`vcr_…`/`vci_…`/`vck_…`, Cloudflare `cfut_…`/`cfat_…`, Databricks `dapi…`, Vault `hvs.…`/`hvb.…`, Terraform Cloud `….atlasv1.…`, Slack tokens `xox…`/`xapp-…`, Telegram `…:AA…`, SendGrid `SG.…`, Twilio `SK…`, `SK…:secret`, `AC…:secret` (32+ hex), Stripe live `sk_live_…`/`rk_live_…` and webhook `whsec_…`, Square `sq0atp-…`/`sq0csp-…`/`EAAA…` (the last only on a line that mentions Square or `Bearer`), Shopify `shpat_…`/`shpca_…`/`shppa_…`/`shpss_…`, Sentry `sntryu_…`/`sntrys_…`, New Relic `NRAK-…`/`NRII-…`/`NRJS-…`, Grafana `glsa_…`/`glc_…`, Postman `PMAK-…`, Notion `ntn_…`, npm `npm_`, PyPI `pypi-AgE…`, `-----BEGIN … PRIVATE KEY-----` (encrypted ones included), `-----BEGIN PGP PRIVATE KEY BLOCK-----` |
 | **high** | JWTs, connection strings, webhook URLs (scoped to one channel rather than a whole account), and credential variables whose name implies a secret | `eyJ…` JWT, `postgresql://user:pass@host`, Slack `hooks.slack.com/…`, Discord `discord.com/api/…/webhooks/…`, `password`/`api_key`/`token`/`secret_key`/`access_key` `= …` |
 | **medium** | Heuristic value matches and generic credential variables | quoted hex (32 to 64 chars), Stripe **test** key `sk_test_…`, `webhook_secret = …` |
 | **low** | Weak heuristics and ID-type variables | quoted Base64 (≥60 chars), `client_id` / `tenant_id` / `app_id` |
@@ -213,7 +213,9 @@ including PEM blocks and secrets inside triple-quoted / template-literal strings
 Each distinct secret found inside such a string is reported at the line that
 holds it, not the line that opens the string, so `--fix-all` can replace it
 there. A `.credactorignore` `path:line` entry for the opening line suppresses
-the string; one for another line, or a `credactor:ignore` comment on it,
+bare values inside the string. A provider token or named credential on an inner
+line is still reported unless that line has its own entry. A `path:line` entry
+for another line, or a `credactor:ignore` comment on it,
 suppresses the copy on that line. A value found only in hash fields is not
 reported; a hash field copy of a reported secret is.
 Staged `.json` files follow the same opt-in as the directory walk: scanned only
@@ -237,6 +239,11 @@ synthetic `path (commit <hash>)` form; the hash is also in the separate
 On a repository deeper than 100 commits a `[WARN]` states that only the most
 recent 100 were scanned, so a truncated scan is never silently presented as a
 full-history all-clear. The exit code is unaffected by the notice.
+A bare value inside a multi-line string is found only when both the opening
+and closing quotes are inside the diff hunk (3 lines of context), so one added
+in the middle of a long docstring is not seen. Provider tokens and named
+credentials on added lines are found either way.
+`.credactorignore` filename and `file:line` rules apply to history findings.
 **Read-only: it forces dry-run even with `--fix-all`**: history findings
 reference committed content, not files on disk, so they cannot be redacted in
 place. To purge a committed secret, rewrite history (e.g. `git filter-repo`)
@@ -309,7 +316,12 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   `.env`, `.yaml`, `.txt`, `.cs`, `.tf` and so on) gets a `${VAR}`
   placeholder instead of the sentinel: a bare token there is rewritten to
   `${VAR}` (e.g. `${GITHUB_TOKEN}`), and in a quoted assignment the placeholder
-  goes inside the existing quotes (`token = "${GITHUB_TOKEN}"`).
+  goes inside the existing quotes (`token = "${GITHUB_TOKEN}"`). In `.sh`,
+  `.bash`, `.env`, and `.env.*` files, a secret in its own single quotes
+  becomes `"${VAR}"` so it expands at runtime, while a secret inside a longer
+  single-quoted string becomes `REDACTED_BY_CREDACTOR`. Backtick-quoted values
+  in Go raw strings and JS template literals keep their backticks across
+  replacement modes.
   Such findings still count as *replaced*. `${VAR}` is a real lookup only
   where something expands it (a shell script, a `.env` loader, many config
   tools). In C# or Terraform it is not a working environment lookup, so use
@@ -357,7 +369,9 @@ How a value is masked, in order:
 1. **Plain token.** Every character must belong to `[A-Za-z0-9_\-+/=.]`.
    Whitespace, quotes, backslashes, `$`, `:`, `@`, `%`, and non-ASCII text
    get `REDACTED_BY_CREDACTOR`, so connection strings, `id:secret` pairs,
-   multi-line keys, and passwords with punctuation are fully replaced.
+   multi-line keys, and passwords with punctuation are fully replaced. Slack
+   and Discord webhook URLs (both `https://` and scheme-less forms) and URL
+   password or query parts also fall back to `REDACTED_BY_CREDACTOR`.
 2. **Length tier.** Trailing `=` padding is stripped first. The remaining
    length sets the most characters each side may keep:
 
@@ -370,9 +384,9 @@ How a value is masked, in order:
 
 3. **Short hex.** A value under 24 characters made only of hex digits (including
    plain decimal digits) gets `REDACTED_BY_CREDACTOR`.
-4. **Entropy.** Shannon entropy must be at least `3.0` bits per character at
-   16 characters or more, or `0.8 * log2(length)` below 16. Repeated patterns
-   such as `passwordpasswordpassword1` get `REDACTED_BY_CREDACTOR`.
+4. **Entropy.** Shannon entropy must be at least `min(3.0, 0.8 * log2(length))`
+   bits per character (3.0 from 14 characters up, lower below 14). Repeated
+   patterns such as `passwordpasswordpassword1` get `REDACTED_BY_CREDACTOR`.
 5. **Kept characters.** `--keep-start` and `--keep-end` can only shrink the
    tier window. Only `[A-Za-z0-9_-]` characters are kept; `+`, `/`, or `.`
    stops the kept run at the edge. If both sides end up empty, the value gets
@@ -385,8 +399,10 @@ Properties and rules:
   tier limits and asks `Keep these fragments in the files? [y/N]:` at a
   terminal. `--yes` does not answer or skip this prompt, and there is no flag,
   config key, or environment variable that does. Without a terminal, the run
-  aborts with exit **1**. Mask mode cannot run unattended in a script or
-  pipeline.
+  aborts with exit **1**. Prompts and mask warnings go to stderr when stdout
+  is redirected, buffered input is flushed before reading the mask answer, and
+  mask mode aborts unless the prompt stream is a terminal. Mask mode cannot run
+  unattended in a script or pipeline.
 - **Fixed windows and deterministic output.** The mask depends only on the
   value and the two keep counts, so the same secret gets the same mask across
   files and runs. Repeated runs with different flags cannot expose more than
@@ -408,15 +424,15 @@ Residual risks to weigh before keeping fragments in files:
   both sees 4 + 2 characters of a 12-to-23-character secret and 5 of 8
   characters of an 8-character secret.
 - Human-chosen passwords of letters and digits from 8 characters up (such as
-  `Summer2024` -> `S....4`) pass the entropy rule and are masked unless they
-  hold punctuation or spaces.
+  `Winter2024` -> `W....4`) pass the entropy rule and are masked unless they hold punctuation or spaces.
 - Short tiers collide more often, especially when provider tokens share a
   prefix. Identical masks do not prove identical secrets, and different masks
   do not prove a secret is live.
 - Long dictionary-style values with no spaces are eligible, and their edge
   characters can hint at words.
 - Secrets already committed stay in git history. Hand-typed values matching
-  `abcd....wxyz` are treated as masks and ignored.
+  `abcd....wxyz`, including space-padded mask shapes inside quotes such as
+  `" abcd....wxyz "`, are treated as masks and ignored.
 
 ---
 
@@ -548,7 +564,12 @@ space); and CI workflow command markers
 (`::` at the start of a line, `##[` and `##vso[`) are broken with a `?`. The
 same applies to the values in warnings on stderr. JSON and SARIF are not
 sanitized for terminals: they escape control characters, and write the command
-markers with a JSON escape (`#\u0023[`), so the data is unchanged. Verified
+markers with a JSON escape (`#\u0023[`), so the data is unchanged. A text
+report line in the same file holding a URL password under 4 characters as a
+whole word (no `[A-Za-z0-9_]` on either side) is replaced by the masked value
+alone, while longer bare URL passwords repeated on the same line are also
+masked. Multi-line findings store only their own source line in `raw`, so
+suppressed sibling lines are not printed. Verified
 output:
 
 ```text
@@ -709,6 +730,9 @@ Ingested findings filtered by the allowlist log the same
 `suppressed by allowlist (<kind>)` breadcrumb (allowlist entries are the only
 suppression layer that applies to them; see
 [Suppression layers and ingested findings](#suppression-layers-and-ingested-findings)).
+A `file:line` allowlist suppression of an inner line in a multi-line string
+also logs one `[SKIP] <file>:<line> suppressed by allowlist (file:line)` line
+per suppressed line.
 
 ---
 
@@ -756,7 +780,9 @@ locations. Verified: each of the following yields 0 findings:
   `TODO`, `change_this`), the literal strings `test_password` / `mock_api_key` /
   `fake_secret`, the sentinel `REDACTED_BY_CREDACTOR`, and exact partial-mask
   shapes (`[A-Za-z0-9_-]{0,4}....[A-Za-z0-9_-]{0,4}` with at least one kept
-  character). These match by
+  character). An exact partial-mask shape padded with leading or trailing
+  spaces inside quotes (such as `" abcd....wxyz "`) is also exempt from
+  re-scanning. These match by
   **value**: a real secret in a variable merely *named* `test_api_key` is still
   flagged, and a hand-typed literal like `password = "abcd....wxyz"` is also
   skipped as a mask shape.
@@ -766,6 +792,9 @@ locations. Verified: each of the following yields 0 findings:
   Doppler, 1Password `op://`), property access (`self.config.password`), function
   calls/defs (`get_secret()`, `def get_password(password="default")`), and
   Terraform refs (`var.password`, `local.secret`, `module.db.password`, `data.*`).
+  In `.sh` and `.bash` files, a value in backticks is treated as a command
+  substitution and is not reported as an assignment value, while a secret inside
+  the command or elsewhere on the line is still reported.
 - **Hashes, not secrets:** three cases. (1) A credential-named variable whose
   name ends in `_hash`, `_hashed`, `_digest`, `_checksum`, `_fingerprint`, or
   `_hmac` (e.g. `secret_hash`). Two further suffixes, `_encrypted` and
@@ -1183,7 +1212,7 @@ Verified across the scenarios above:
 |------|---------|
 | `0` | No findings, or all resolved/redacted |
 | `1` | Unresolved findings detected (incl. `--dry-run`/`--ci`/`--staged`/`--scan-history` with findings) |
-| `2` | Error: path not found; a target that is neither a regular file nor a directory (a FIFO/device); system/home/protected directory; explicit `--config` missing/unreadable/invalid-TOML, or refused under `--ci` (outside project root); dangerous `--replacement`; `--ci --fix-all`; `--scan-history` + ingestion; ingestion with a file target; a missing/unreadable/unparseable/oversized ingestion report file or an empty `--from-*` flag or `[ingest]` config value; `--staged`/`--scan-history` outside a git repo, combined with each other, or with a file target; `--fail-on-error` with unreadable files or undescendable directories; a failing `git diff --cached` or `git log` in a repository (not history in one with no commits yet); under `--staged`, a staged file that cannot be read; an unexpected internal error (the traceback is printed to stderr) |
+| `2` | Error: path not found; a target that is neither a regular file nor a directory (a FIFO/device); system/home/protected directory; explicit `--config` missing/unreadable/invalid-TOML, or refused under `--ci` (outside project root); dangerous `--replacement`; `--ci --fix-all`; `--keep-start` or `--keep-end` without `--replace-with mask`; `--keep-start 0` with `--keep-end 0`; `--scan-history` + ingestion; ingestion with a file target; a missing/unreadable/unparseable/oversized ingestion report file or an empty `--from-*` flag or `[ingest]` config value; `--staged`/`--scan-history` outside a git repo, combined with each other, or with a file target; `--fail-on-error` with unreadable files or undescendable directories; a failing `git diff --cached` or `git log` in a repository (not history in one with no commits yet); under `--staged`, a staged file that cannot be read; an unexpected internal error (the traceback is printed to stderr) |
 
 Two adjacent notes: **Ctrl-C during a scan exits 130**; at an interactive
 `Replace?` or `--fix-all` `Proceed?` prompt it is caught (the run reports and
@@ -1260,7 +1289,8 @@ detail; these are the behaviours most likely to surprise.)
   visible (and short-tier masks combined with the first 4 characters in scan
   reports reveal up to 5 of 8 characters). Alphanumeric passwords of 8 or more
   characters and space-free phrases are masked too, short tiers can collide,
-  and any string shaped like `abcd....wxyz` is treated as a safe mask.
+  and any string shaped like `abcd....wxyz`, including space-padded mask
+  shapes inside quotes, is treated as a safe mask.
 - **Unprefixed keys rely on variable names.** Keys that are plain hex, a UUID
   or unprefixed Base64 (such as AWS secret access keys, Datadog keys and
   Twilio auth tokens) are still found only through the variable name. Pair
@@ -1269,25 +1299,45 @@ detail; these are the behaviours most likely to surprise.)
 - **Hugging Face rule flags 34-letter identifiers.** A name that is exactly
   `hf_` or `api_org_` plus 34 letters is reported as a Hugging Face token.
   Suppress false positives with `credactor:ignore` or `.credactorignore`.
+- **Twilio `SID:secret` pairs.** `SK<32 hex>:<secret>` matches any
+  `[A-Za-z0-9_-]+` secret, whereas `AC<32 hex>:<secret>` matches as a pair only
+  when the secret is 32 or more hex characters. Otherwise only the 34-character
+  `AC` SID matches as `pattern:hex credential` and the secret stays.
 - **Square `EAAA…` tokens need context.** The rule runs only when the line
   (or multi-line string) mentions Square or `Bearer` (any of `Bearer`,
-  `bearer`, `BEARER`), because base64 of
-  binary data often contains `EAAA`. A token under an unrelated name, such
-  as `PAY_TOKEN=EAAA…`, is left to the variable-name and entropy checks.
+  `bearer`, `BEARER`), because base64 of binary data often contains `EAAA`. An
+  unquoted assignment under an unrelated name such as `PAY_TOKEN=EAAA…` in a
+  `.env` file is not reported at all, so a Square `EAAA…` token without
+  `Square` or `Bearer` context may be missed unless the variable name or
+  quoting triggers another rule.
 - **URL passwords next to a provider token.** When a credentialed URL also
   holds a provider token, the password and the query values are reported on
   their own. A password that passes the usual checks (at least
   `min_value_length` characters, the entropy floor) is replaced alone. A
   shorter or plainer one is replaced together with the scheme and user name
   (`postgres://admin:admin1`), or on its own when the token is the URL's user
-  name. Reports (text, JSON, SARIF and the interactive prompt) show no
-  character of these values, since the first characters of a short password
-  are most of it; a text report line holding one shorter than 4 characters
-  is shown as the masked value only. Template references and placeholders
-  (`${DB_PASS}`, `{pw}`, `%s`, `<password>`, `****`) are left, as are query
-  values under hash keys such as `sha=` or `commit=`. With `--replace-with
-  env` these values take the sentinel, since one variable cannot stand for a
-  piece of a URL.
+  name, and the `:` and `@` delimiters stay in place (userless
+  `scheme://:password@host` URLs work the same way). Reports (text, JSON,
+  SARIF and the interactive prompt) show no character of these values, since
+  the first characters of a short password are most of it; a text report line
+  in the same file holding a URL password shorter than 4 characters as a whole
+  word (not inside a longer identifier like `db_password`) is shown as the
+  masked value only, both for URL parts and for token-free connection strings.
+  Only query keys ending in `_hash`, `_hashed`, `_digest`, `_checksum`,
+  `_fingerprint`, `_hmac`, `_encrypted`, or `_cipher` are kept; keys such as
+  `sha=` and `commit=` are replaced. `${VAR}` is always treated as a
+  placeholder; `$NAME`, `{{name}}`, and `${{name}}` (without spaces inside the
+  braces) count as placeholders only when the inner name fails the password
+  checks, so `$DB_PASSWORD`, `{{DB_PASSWORD}}`, and `${{DB_PASSWORD}}` are
+  still reported (with spaces around `name`, `{{ name }}` never matches the
+  connection-string regex because URL passwords exclude whitespace). Other
+  template placeholders (`{pw}`, `%s`, `<password>`, `****`) are also left. A
+  password starting with 1 to 5 digits and `/` followed immediately by `@`, or
+  followed later by `?` or `#`, reads as a port and path (such as
+  `host:443/@scope` or `host:8080/path?email=a@b`) and is not reported;
+  `postgres://admin:2024/<alnum>@db.example.com/app` is reported. Under
+  `--replace-with env` and `--replace-with mask`, URL password and query parts
+  always take `REDACTED_BY_CREDACTOR`.
 - **Overlap-tail artifacts.** When any scanner (native or ingested) reports a
   shorter substring of a longer on-disk secret (overlapping rules, or a
   connection string truncated at the port), redacting the substring leaves a
@@ -1300,7 +1350,11 @@ detail; these are the behaviours most likely to surprise.)
 - **`--scan-history` covers the most recent 100 commits.** Secrets introduced
   and removed earlier are out of scope; on a deeper repository a `[WARN]`
   says so. For full-history audits use a dedicated history scanner
-  (e.g. `gitleaks git`), then remediate with Credactor.
+  (e.g. `gitleaks git`), then remediate with Credactor. Multi-line strings are
+  scanned as a whole only when both the opening and closing quotes
+  are inside the diff hunk (3 lines of context), so a bare value
+  added in the middle of an existing long docstring is not seen
+  (provider tokens and named credentials on added lines are still found).
 - **Pathological content scans slowly.** Files made of very long
   low-diversity lines (wrapped base64 blobs, repeated-character runs, some
   minified/log content) can scan at ~0.1 MB/s (content-dependent, up to
@@ -1308,11 +1362,20 @@ detail; these are the behaviours most likely to surprise.)
   can take minutes with no progress output. Typical trees scan at ~1 MB/s.
   Exclude such files with `skip_files` or `skip_dirs`, and bound CI gates
   with a job timeout.
-- **Lines are matched up to 4096 characters.** Matching cost grows
-  superlinearly with line length, so each line is truncated at 4096 chars
-  before pattern matching. A secret past that column (e.g. at the end of a
-  minified one-liner) is not detected. A `[WARN]` names every affected file;
-  the warning also fires for staged blobs and history scans.
+- **Lines are matched up to 4096 characters.** A token or quoted credential
+  assignment starting before column 4,096 is read past the cap to its end
+  (quoted assignments up to 64 KiB past the opening quote; keyword-gated
+  patterns such as long JWTs up to 16 KiB). Outside a multi-line block string,
+  a secret starting at or after column 4,096 is still missed, with a `[WARN]`
+  naming every affected file (including staged blobs and history scans). For
+  XML attributes, a value starting before column 4,096 matches as `xml-attr:*`
+  when it closes within the 1,024-character overlap (up to column 5,120); past
+  column 5,120 it is covered only by the quoted high-entropy rule (entropy >=
+  3.8), and an attribute value starting at or after column 4,096 is missed.
+  Inside a triple-quoted or backtick template string, secrets past column
+  4,096 are scanned by the block pass up to the 8,192-character per-block cap;
+  blocks over 8,192 characters log a `[WARN]` naming the file and opening line,
+  and content past 8,192 characters is not scanned.
 - **UTF-8 / Latin-1 / ASCII-payload UTF-16 by default.** Other encodings
   (UTF-32, mixed-script UTF-16, …) require the optional `charset-normalizer`
   (`[encoding]`) extra; without it such files are read as Latin-1 and their secrets

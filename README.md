@@ -116,7 +116,7 @@ written beside it so you can undo.
 ```bash
 credactor .                          # ask y/N for each finding (needs a terminal)
 credactor --fix-all .                # fix all after one confirmation
-credactor --fix-all --yes .          # fix all, no prompt (scripts)
+credactor --fix-all --yes .          # fix all, no prompt (scripts; does not skip --replace-with mask confirmation)
 credactor --replace-with env --fix-all .   # environment lookups instead of the sentinel
 ```
 
@@ -240,7 +240,7 @@ versions are in the
 | AI providers | OpenAI (`sk-proj-…`, `sk-svcacct-…`, `sk-admin-…`), Anthropic (`sk-ant-…`), Hugging Face (`hf_…`, `api_org_…`), Groq (`gsk_…`) | Critical |
 | Source control, CI and registries | GitHub (`ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, `github_pat_`), GitLab (`glpat-`, `gldt-`, `glrt-`, `glft-`, `glsoat-`, `glffct-`, `glimt-`, `glagent-`, `gloas-`, `glcbt-`, `glptt-`), npm (`npm_`), PyPI (`pypi-AgE…`), Atlassian (`ATATT3…`), Docker Hub (`dckr_pat_…`, `dckr_oat_…`) | Critical |
 | Cloud and infrastructure | AWS (`AKIA…`, `ASIA…`, `ABIA…`, `ACCA…`), GCP (`AIza…`), Google OAuth (`GOCSPX-…`), Azure AD (`…Q~…`) and storage (`AccountKey=…`), DigitalOcean (`doo_v1_…`, `dop_v1_…`, `dor_v1_…`), Vercel (`vcp_…`, `vca_…`, `vcr_…`, `vci_…`, `vck_…`), Cloudflare (`cfut_…`, `cfat_…`), Databricks (`dapi…`), Vault (`hvs.…`, `hvb.…`), Terraform Cloud (`….atlasv1.…`) | Critical |
-| Messaging and email | Slack (`xoxb-…`, `xoxp-…`, `xoxe-…`, `xoxo-…`, `xoxr-…`, `xapp-…`), Telegram (`…:AA…`), SendGrid (`SG.…`), Twilio (`SK…`) | Critical |
+| Messaging and email | Slack (`xoxb-…`, `xoxp-…`, `xoxe-…`, `xoxo-…`, `xoxr-…`, `xapp-…`), Telegram (`…:AA…`), SendGrid (`SG.…`), Twilio (`SK…`, `SK…:secret`, `AC…:secret`) | Critical |
 | Payments and commerce | Stripe live (`sk_live_…`, `rk_live_…`) and webhook (`whsec_…`), Square (`sq0atp-…`, `sq0csp-…`, and `EAAA…` on a line that mentions Square or `Bearer`), Shopify (`shpat_…`, `shpca_…`, `shppa_…`, `shpss_…`) | Critical |
 | Observability and dev tools | Sentry (`sntryu_…`, `sntrys_…`), New Relic (`NRAK-…`, `NRII-…`, `NRJS-…`), Grafana (`glsa_…`, `glc_…`), Postman (`PMAK-…`), Notion (`ntn_…`) | Critical |
 | Private keys | PEM blocks (`-----BEGIN … PRIVATE KEY-----`, encrypted ones included), PGP private key blocks | Critical |
@@ -297,7 +297,10 @@ Env mode writes the lookup in the file's language: `os.environ[…]` in Python,
 `process.env[…]` in JavaScript and TypeScript, `ENV[…]` in Ruby, and the native
 form in Go, Java, Kotlin and PHP. Every other file type gets a `${VAR}`
 placeholder, which is a real lookup only where something expands it (a shell
-script, a `.env` loader, many config tools). In C# it stays a plain string,
+script, a `.env` loader, many config tools). In `.sh`, `.bash`, `.env`, and
+`.env.*` files, a standalone single-quoted secret becomes `"${VAR}"` and one
+inside a longer single-quoted string becomes `REDACTED_BY_CREDACTOR`. In C# it
+stays a plain string,
 and in Terraform it reads as a reference that does not exist, so the config
 fails to validate; use the sentinel for both. The name comes from the finding:
 `db_password` becomes `DB_PASSWORD`, and a known token type gets its own name,
@@ -307,7 +310,9 @@ used instead.
 
 Mask mode (`--replace-with mask`) keeps at most 4 characters per side (2 under
 24 characters, 1 under 12, and `REDACTED_BY_CREDACTOR` under 8 or for short hex,
-low-entropy, or non-token values), tuned with `--keep-start` and `--keep-end`.
+low-entropy, non-token values, Slack and Discord webhook URLs with or without
+`https://`, and URL password or query parts), tuned with `--keep-start` and
+`--keep-end`.
 It asks for terminal confirmation on every writing run (`--yes` does not skip
 it), and masked values re-scan clean.
 
