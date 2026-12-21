@@ -163,7 +163,7 @@ Every flag and combination is in the
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/rxb06/credactor
-    rev: v2.7.5
+    rev: v2.8.0
     hooks:
       - id: credactor
 ```
@@ -182,7 +182,7 @@ without the framework, see the
 ```yaml
 steps:
   - uses: actions/checkout@v7
-  - uses: rxb06/credactor@v2.7.5
+  - uses: rxb06/credactor@v2.8.0
 ```
 
 The Action always runs with `--ci`, so it never rewrites the checkout. Findings
@@ -196,7 +196,7 @@ permissions:
 
 steps:
   - uses: actions/checkout@v7
-  - uses: rxb06/credactor@v2.7.5
+  - uses: rxb06/credactor@v2.8.0
     with:
       format: sarif
       upload-sarif: true

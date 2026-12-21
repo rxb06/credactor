@@ -4,8 +4,8 @@
 
 | Version | Supported          |
 |---------|--------------------|
-| 2.7.x   | :white_check_mark: |
-| < 2.7   | :x:                |
+| 2.8.x   | :white_check_mark: |
+| < 2.8   | :x:                |
 
 Only the latest minor release receives security patches. We recommend always running the most recent version.
 
@@ -76,7 +76,7 @@ Where a defence guards an invariant that is not obvious from the code, the sourc
 
 If an ID has multiple sites, the first is the primary defence; the rest are propagation/usage points.
 
-> **Note:** The *Primary site(s)* column names the function or constant that holds each defence, as of 2.7.5. It used to give line numbers, which drifted with every refactor. If a name has moved, locate the defence by its summary.
+> **Note:** The *Primary site(s)* column names the function or constant that holds each defence, as of 2.8.0. It used to give line numbers, which drifted with every refactor. If a name has moved, locate the defence by its summary.
 
 ### SEC series
 

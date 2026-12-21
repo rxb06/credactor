@@ -41,7 +41,7 @@ In CI on a pull request, `.credactor.toml`, `.credactorignore` and inline marker
 
 ## Hardening Measures
 
-### Unreleased (partial mask mode)
+### v2.8.0 (partial mask mode)
 
 - **Tiered length limits, short-hex exclusion, and entropy floor (D4).** Only plain `[A-Za-z0-9_\-+/=.]` tokens of at least 8 characters (after stripping trailing `=` padding) are masked: at most 4 characters per side at 24+ characters, 2 at 12 to 23, and 1 at 8 to 11. Values under 8 characters, hex-only or digit-only values under 24 characters, values below the Shannon entropy floor of `min(3.0, 0.8 * log2(length))` (3.0 from 14 characters up), non-token strings, Slack and Discord webhook URLs (both `https://` and scheme-less forms), and URL password or query parts fall back to `REDACTED_BY_CREDACTOR`. Thresholds are fixed constants in code and unaffected by `.credactor.toml`.
 - **Safe kept-character allowlist (D5).** Kept edge characters are restricted to `[A-Za-z0-9_-]` so attacker-controlled file or report text cannot close quotes, start escapes, or trigger shell expansion.

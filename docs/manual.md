@@ -1,7 +1,7 @@
 # Credactor Manual
 
 Complete reference for every flag, mode, and combination. 
-Reflects Credactor 2.7.5 (see the [CHANGELOG](../CHANGELOG.md)). For installation see [Setup](setup.md).
+Reflects Credactor 2.8.0 (see the [CHANGELOG](../CHANGELOG.md)). For installation see [Setup](setup.md).
 For limitations and safe usage see the
 [Disclaimer](DISCLAIMER.md); for the threat model see [Security](security.md).
 
