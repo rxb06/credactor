@@ -11,6 +11,7 @@ from credactor.config import Config
 from credactor.patterns import (
     _AWS_RE,
     _CONN_STRING_RE,
+    _CONN_USERINFO_RE,
     _GCP_RE,
     _GITHUB_RE,
     _GITLAB_RE,
@@ -20,6 +21,8 @@ from credactor.patterns import (
     _PYPI_RE,
     _SLACK_RE,
     _STRIPE_LIVE_RE,
+    _TELEGRAM_RE,
+    _TWILIO_RE,
     ASSIGNMENT_RE,
     CRED_VAR_PATTERNS,
     DYNAMIC_LOOKUP_RE,
@@ -98,6 +101,62 @@ class TestConnectionStrings:
     def test_no_match_without_creds(self):
         assert not _CONN_STRING_RE.search('https://example.com/path')
 
+    @pytest.mark.parametrize(
+        'scheme',
+        ['postgres', 'mysql', 'redis', 'amqp', 'mongodb+srv', 'https'],
+    )
+    def test_userless_url_matches_conn_and_userinfo(self, scheme):
+        pw = 's3cr3t' + 'P4ssw0rd'
+        conn = f'{scheme}://:{pw}@host.example.com:6379/app'
+        m_conn = _CONN_STRING_RE.search(conn)
+        assert m_conn is not None
+        assert m_conn.group(0) == conn
+        m_info = _CONN_USERINFO_RE.search(conn)
+        assert m_info is not None
+        assert m_info.group('userinfo') == f':{pw}'
+        assert m_info.group('password') == pw
+
+    def test_port_and_email_query_param_does_not_match(self):
+        assert not _CONN_STRING_RE.search('https://example.com:8080/path?email=user@example.com')
+        assert not _CONN_USERINFO_RE.search('https://example.com:8080/path?email=user@example.com')
+
+    def test_port_and_scoped_path_does_not_match(self):
+        assert not _CONN_STRING_RE.search('https://registry.npmjs.org:443/@scope/pkg')
+        assert not _CONN_USERINFO_RE.search('https://registry.npmjs.org:443/@scope/pkg')
+
+    def test_password_starting_with_digits_and_slash_matches_conn_and_userinfo(self):
+        pw_pg = '2024/' + 'aB3cD6eF' + '9gH2jK5m'
+        pg_url = f'postgres://admin:{pw_pg}@db.example.com/app'
+        m_conn = _CONN_STRING_RE.search(pg_url)
+        assert m_conn is not None
+        assert m_conn.group(0) == pg_url
+        m_info = _CONN_USERINFO_RE.search(pg_url)
+        assert m_info is not None
+        assert m_info.group('userinfo') == f'admin:{pw_pg}'
+        assert m_info.group('password') == pw_pg
+
+        pw_redis = '7/' + 'xK9mL2vQ' + '7nR5pT8w'
+        tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        redis_url = f'redis://:{pw_redis}@host:6379/0?key={tok}'
+        m_conn = _CONN_STRING_RE.search(redis_url)
+        assert m_conn is not None
+        assert m_conn.group(0) == redis_url
+        m_info = _CONN_USERINFO_RE.search(redis_url)
+        assert m_info is not None
+        assert m_info.group('userinfo') == f':{pw_redis}'
+        assert m_info.group('password') == pw_redis
+
+    def test_long_url_with_query_past_256_chars_matches_whole(self):
+        pw = 'xK9mL2' + 'vQ7nR5pT8w'
+        sec = 'Ab3Cd6' + 'Ef9Gh2Jk5Mn8Pq1Rs4'
+        long_path = 'segment/' * 36
+        conn = f'https://svc:{pw}@api.example.com/{long_path}v1?client_secret={sec}'
+        at_pos = conn.index('@')
+        assert conn.index('client_secret=') - (at_pos + 1) > 256
+        m = _CONN_STRING_RE.search(conn)
+        assert m is not None
+        assert m.group(0) == conn
+
 
 # ---------------------------------------------------------------------------
 # Assignment regex (#13 fix)
@@ -154,6 +213,40 @@ class TestAssignmentRegex:
         assert m
         assert len(m.group('var')) == 128
         assert m.group('val_q') == 'v1secret'
+
+    def test_backtick_quoted_value_captured_without_backticks(self):
+        rng = random.Random(20261218)
+        token = ''.join(rng.choice(string.ascii_letters + string.digits) for _ in range(30))
+        for line in (
+            f'var apiToken = `{token}`',
+            f'apiToken := `{token}`',
+            f'const apiToken = `{token}`;',
+        ):
+            m = ASSIGNMENT_RE.search(line)
+            assert m
+            assert m.group('q') == '`'
+            assert m.group('val_q') == token
+            assert m.group('val_u') is None
+
+    def test_unquoted_keeps_internal_backticks(self):
+        m = ASSIGNMENT_RE.search('key = value`extra`')
+        assert m
+        val = m.group('val_u')
+        assert val == 'value`extra`'
+
+    def test_unclosed_leading_backtick_stripped_from_val_u(self):
+        m = ASSIGNMENT_RE.search('var apiToken = `mySecretValue123456')
+        assert m
+        assert m.group('val_q') is None
+        assert m.group('val_u') == 'mySecretValue123456'
+
+    def test_double_and_single_quoted_value_containing_backtick(self):
+        val = 'abc' + '`' + 'def123456'
+        for line in (f'password = "{val}"', f"password = '{val}'"):
+            m = ASSIGNMENT_RE.search(line)
+            assert m
+            assert m.group('val_q') == val
+            assert m.group('val_u') is None
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +347,14 @@ class TestCredVarPatterns:
             'aws_api_key',
             'stripe_api_key',
             'sendgrid_apikey',
+            'TWILIO_AUTH_TOKEN',
+            'twilio_auth_token',
+            'my-auth-token',
+            'SLACK_BOT_TOKEN',
+            'GITHUB_OAUTH_TOKEN',
+            'GOOGLE_REFRESH_TOKEN',
+            'STRIPE_ACCESS_TOKEN',
+            'API_BEARER_TOKEN',
         ],
     )
     def test_matches(self, name):
@@ -285,6 +386,12 @@ class TestCredVarPatterns:
             'max_tokens',
             'token_count',
             'tokenizer',
+            'unauthtoken',
+            'myoauth_token',
+            'robot_token',
+            'reaccess_token',
+            'unrefresh_token',
+            'prebearer_token',
         ],
     )
     def test_no_match(self, name):
@@ -1264,3 +1371,175 @@ class TestVendorRules:
             vp.pattern.search(line)
             elapsed = time.perf_counter() - t0
             assert elapsed < 0.25, f'{case_id}: {elapsed:.3f}s exceeds 0.25s'
+
+
+def _end_guard_cases() -> dict[str, tuple[str, str]]:
+    """Return case_id -> (label, synthetic overlong/tailed token)."""
+    rng = random.Random(2026)
+    return {
+        'atlassian_overlong': (
+            'Atlassian API token',
+            'ATATT3' + _pick(rng, _ALNUM + '_=-', 210),
+        ),
+        'atlassian_eq_hex_tail': (
+            'Atlassian API token',
+            'ATATT3' + _pick(rng, _ALNUM + '_=-', 186) + '===' + _pick(rng, _HEX_LOWER, 16),
+        ),
+        'terraform_overlong': (
+            'Terraform Cloud token',
+            _pick(rng, _ALNUM, 14) + '.atlasv1.' + _pick(rng, _ALNUM + '_=-', 90),
+        ),
+        'terraform_eq_alnum_tail': (
+            'Terraform Cloud token',
+            _pick(rng, _ALNUM, 14)
+            + '.atlasv1.'
+            + _pick(rng, _ALNUM + '_=-', 64)
+            + '=='
+            + _pick(rng, _ALNUM, 12),
+        ),
+        'grafana_overlong': (
+            'Grafana token',
+            'glc_' + _pick(rng, _B64_CHARS, 424) + '==',
+        ),
+        'grafana_dash_tail': (
+            'Grafana token',
+            'glc_' + _pick(rng, _B64_CHARS, 48) + '-' + _pick(rng, _ALNUM, 12),
+        ),
+        'sentry_overlong': (
+            'Sentry auth token',
+            'sntrys_eyJ' + _pick(rng, _ALNUM + '+/=_-', 525),
+        ),
+        'sentry_dot_tail': (
+            'Sentry auth token',
+            'sntrys_eyJ' + _pick(rng, _ALNUM + '+/=_-', 80) + '.' + _pick(rng, _ALNUM + '_-', 24),
+        ),
+        'pypi_dot_tail': (
+            'PyPI token',
+            'pypi-AgEIcHlwaS5vcmc'
+            + _pick(rng, _ALNUM_DASH, 24)
+            + '.'
+            + _pick(rng, _ALNUM_DASH, 16),
+        ),
+        'pypi_test_dot_tail': (
+            'PyPI token',
+            'pypi-AgENdGVzdC5weXBpLm9yZw'
+            + _pick(rng, _ALNUM_DASH, 24)
+            + '.'
+            + _pick(rng, _ALNUM_DASH, 16),
+        ),
+    }
+
+
+_END_GUARD_CASES = _end_guard_cases()
+
+
+class TestVendorEndGuards:
+    """Overlong bodies and trailing segments match whole without absorbing sentence periods."""
+
+    @pytest.mark.parametrize('case_id', list(_END_GUARD_CASES), ids=list(_END_GUARD_CASES))
+    def test_overlong_and_tailed_tokens_match_whole(self, case_id):
+        label, token = _END_GUARD_CASES[case_id]
+        vp = next(r for r in VALUE_PATTERNS if r.label == label)
+        m = vp.pattern.search(token)
+        assert m is not None, f'{case_id}: token did not match'
+        assert m.group(0) == token, f'{case_id}: partial match {len(m.group(0))} != {len(token)}'
+        m_quoted = vp.pattern.search(f'"{token}"')
+        assert m_quoted is not None and m_quoted.group(0) == token
+
+    @pytest.mark.parametrize('case_id', list(_END_GUARD_CASES), ids=list(_END_GUARD_CASES))
+    def test_sentence_ending_period_not_absorbed(self, case_id):
+        label, token = _END_GUARD_CASES[case_id]
+        vp = next(r for r in VALUE_PATTERNS if r.label == label)
+        for text in (f'Use {token}.', f'Use {token}. Then rotate it.'):
+            m = vp.pattern.search(text)
+            assert m is not None, f'{case_id}: did not match in {text!r}'
+            assert m.group(0) == token, f'{case_id}: absorbed trailing period in {text!r}'
+
+
+class TestTwilioPairAndBoundary:
+    @staticmethod
+    def _build_pairs():
+        rng = random.Random(20261216)
+        ac_sid = 'A' + 'C' + _pick(rng, _HEX_LOWER, 32)
+        sk_sid = 'S' + 'K' + _pick(rng, _HEX_LOWER, 32)
+        hex_secret = _pick(rng, _HEX_LOWER, 32)
+        alnum_31 = _pick(rng, _ALNUM, 31)
+        alnum_32 = _pick(rng, _ALNUM, 32)
+        alnum_33 = _pick(rng, _ALNUM, 33)
+        dashed = _pick(rng, _ALNUM, 16) + '-' + _pick(rng, _ALNUM, 15)
+        return (
+            ac_sid,
+            sk_sid,
+            [
+                ('ac_hex32', f'{ac_sid}:{hex_secret}'),
+                ('sk_alnum31', f'{sk_sid}:{alnum_31}'),
+                ('sk_alnum32', f'{sk_sid}:{alnum_32}'),
+                ('sk_alnum33', f'{sk_sid}:{alnum_33}'),
+                ('sk_dashed', f'{sk_sid}:{dashed}'),
+            ],
+        )
+
+    @pytest.mark.parametrize(
+        'case_idx',
+        [0, 1, 2, 3, 4],
+        ids=['ac_hex32', 'sk_alnum31', 'sk_alnum32', 'sk_alnum33', 'sk_dashed'],
+    )
+    def test_twilio_pairs_match_full_pair(self, case_idx):
+        _, _, pairs = self._build_pairs()
+        case_id, pair = pairs[case_idx]
+        match = _TWILIO_RE.search(pair)
+        assert match is not None, f'{case_id}: did not match _TWILIO_RE'
+        assert match.group(0) == pair, (
+            f'{case_id}: matched {match.group(0)!r} instead of whole pair'
+        )
+        assert _KEYWORD_GATE.search(pair) is not None, f'{case_id}: missed _KEYWORD_GATE'
+        vp = next(r for r in VALUE_PATTERNS if r.label == 'Twilio API key')
+        assert any(kw in pair for kw in vp.keywords), f'{case_id}: missing keyword in {vp.keywords}'
+
+    def test_bare_ac_sid_does_not_match(self):
+        ac_sid, _, _ = self._build_pairs()
+        assert _TWILIO_RE.search(ac_sid) is None
+
+    def test_sk_sid_followed_by_colon_space_matches_only_sid(self):
+        _, sk_sid, _ = self._build_pairs()
+        line = f'{sk_sid}: val'
+        match = _TWILIO_RE.search(line)
+        assert match is not None
+        assert match.group(0) == sk_sid
+
+
+class TestTelegramBotBoundary:
+    @staticmethod
+    def _build_token() -> str:
+        rng = random.Random(20261217)
+        return f'{_pick(rng, string.digits, 9)}:AA{_pick(rng, _ALNUM_DASH, 33)}'
+
+    @pytest.mark.parametrize(
+        ('case_id', 'template'),
+        [
+            ('bot_api_url', 'https://api.telegram.org/bot{token}/getMe'),
+            ('quoted_bot_prefix', '"bot{token}"'),
+            ('leading_bot_prefix', 'bot{token}'),
+            ('bare_token', '{token}'),
+            ('myrobot_comment', '# see myrobot{token}'),
+            ('chatbot_prefix', 'name = "chatbot{token}"'),
+        ],
+        ids=[
+            'bot_api_url',
+            'quoted_bot_prefix',
+            'leading_bot_prefix',
+            'bare_token',
+            'myrobot_comment',
+            'chatbot_prefix',
+        ],
+    )
+    def test_valid_bot_prefix_and_bare_token_match_only_token(self, case_id, template):
+        token = self._build_token()
+        line = template.format(token=token)
+        match = _TELEGRAM_RE.search(line)
+        assert match is not None, f'{case_id}: did not match _TELEGRAM_RE'
+        assert match.group(0) == token
+        findings = scanner.scan_line(1, line, 'sample.py', config=Config())
+        assert [(f['type'], f['full_value']) for f in findings] == [
+            ('pattern:Telegram bot token', token)
+        ]

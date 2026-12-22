@@ -41,10 +41,16 @@ class TestConfigPostInit:
             Config(replace_mode='custom', custom_replacement='').validate_replacement()
         with pytest.raises(ValueError, match='custom_replacement'):
             Config(replace_mode='custom', custom_replacement='bad;rm').validate_replacement()
-        # valid value, and env/mask modes do not consume custom_replacement
+        # valid value, and env mode does not consume custom_replacement
         Config(replace_mode='custom', custom_replacement='OK-1_x').validate_replacement()
         Config(replace_mode='env', custom_replacement='ignored;here').validate_replacement()
-        Config(replace_mode='mask', custom_replacement='ignored;here').validate_replacement()
+
+    def test_validate_replacement_rejects_invalid_in_mask_mode(self):
+        with pytest.raises(ValueError, match='custom_replacement'):
+            Config(replace_mode='mask', custom_replacement='').validate_replacement()
+        with pytest.raises(ValueError, match='custom_replacement'):
+            Config(replace_mode='mask', custom_replacement='bad;rm').validate_replacement()
+        Config(replace_mode='mask', custom_replacement='OK-1_x').validate_replacement()
 
     def test_accepts_mask_mode_and_validates_keep_counts_x7(self):
         cfg = Config(replace_mode='mask', mask_keep_start=0, mask_keep_end=4)

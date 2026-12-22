@@ -17,7 +17,15 @@ from typing import Any
 from ._log import logger
 from .patterns import CRED_VAR_PATTERNS
 from .types import SEVERITY_RANK, Finding
-from .utils import KnownSecrets, in_git_dir, is_within_root, name_secrets, preview, read_lines
+from .utils import (
+    KnownSecrets,
+    hidden_values,
+    in_git_dir,
+    is_within_root,
+    name_secrets,
+    preview,
+    read_lines,
+)
 
 # Maximum number of findings to ingest to prevent memory exhaustion
 _MAX_FINDINGS = 10_000
@@ -1626,21 +1634,42 @@ def deduplicate_findings(
             survivor = result[seen[key]]
             if survivor.get('no_sweep') and not f.get('no_sweep'):
                 # The survivor is a part cut out of a URL, and this finding
-                # reports the same value on its own. Keep this one: its type
-                # names the env var, and its value is swept from the whole
-                # file, as it was before parts existed.
-                if SEVERITY_RANK.get(survivor.get('severity', 'medium'), 1) > SEVERITY_RANK.get(
-                    f.get('severity', 'medium'), 1
-                ):
-                    f = {**f, 'severity': survivor['severity']}
-                result[seen[key]] = f
+                # (native or from an external report) names the same value on
+                # its own. Keep this one, so the value is swept from the whole
+                # file, and mark it hidden so reports still show none of it.
+                merged: Finding = {**f, 'hidden': True}
+                if survivor.get('url_password'):
+                    merged['url_password'] = survivor['url_password']
+                kept_sev = survivor.get('severity', 'medium')
+                new_sev = f.get('severity', 'medium')
+                if SEVERITY_RANK.get(kept_sev, 1) > SEVERITY_RANK.get(new_sev, 1):
+                    merged['severity'] = kept_sev
+                elif SEVERITY_RANK.get(new_sev, 1) > SEVERITY_RANK.get(kept_sev, 1):
+                    if known is None:
+                        known = name_secrets(
+                            (x['full_value'] for x in findings),
+                            hidden_values(findings),
+                        )
+                    logger.info(
+                        'Dedup raised severity %s -> %s at %s:%s (kept %s, merged %s).',
+                        kept_sev,
+                        new_sev,
+                        known.redact(survivor.get('file', '')),
+                        survivor.get('line'),
+                        known.redact(f.get('type', '')),
+                        known.redact(survivor.get('type', '')),
+                    )
+                result[seen[key]] = merged
                 continue
             dropped_sev = f.get('severity', 'medium')
             if SEVERITY_RANK.get(dropped_sev, 1) > SEVERITY_RANK.get(
                 survivor.get('severity', 'medium'), 1
             ):
                 if known is None:
-                    known = name_secrets(x['full_value'] for x in findings)
+                    known = name_secrets(
+                        (x['full_value'] for x in findings),
+                        hidden_values(findings),
+                    )
                 logger.info(
                     'Dedup raised severity %s -> %s at %s:%s (kept %s, merged %s).',
                     survivor.get('severity'),

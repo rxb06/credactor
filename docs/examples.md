@@ -104,7 +104,7 @@ credactor --fix-all /path/to/project
 ======================================================================
 ```
 
-In a script, CI job, or piped run there is no TTY to answer the prompt, so the run aborts. Pass `--yes` / `-y` to skip it:
+In a script, CI job, or piped run there is no TTY to answer the prompt, so the run aborts. Pass `--yes` / `-y` to skip it (`--yes` does not skip the `--replace-with mask` confirmation):
 
 ```bash
 credactor --fix-all --yes /path/to/project
@@ -130,7 +130,7 @@ AWS_KEY = os.environ["AWS_ACCESS_KEY"]
 DB_PASSWORD = os.environ["DB_PASSWORD"]
 ```
 
-Language-aware: `.js` and `.ts` get `process.env["AWS_ACCESS_KEY"]`, `.go` gets `os.Getenv("AWS_ACCESS_KEY")`, `.rb` gets `ENV['AWS_ACCESS_KEY']`, Java and Kotlin get `System.getenv(...)`, and PHP gets `getenv(...)`. Every other file type gets a `${AWS_ACCESS_KEY}` placeholder, which is a real lookup only where something expands it (a shell script, a `.env` loader, many config tools). In C# it stays a plain string, and in Terraform it reads as a reference that does not exist, so the config fails to validate; use the sentinel for both.
+Language-aware: `.js` and `.ts` get `process.env["AWS_ACCESS_KEY"]`, `.go` gets `os.Getenv("AWS_ACCESS_KEY")`, `.rb` gets `ENV['AWS_ACCESS_KEY']`, Java and Kotlin get `System.getenv(...)`, and PHP gets `getenv(...)`. Every other file type gets a `${AWS_ACCESS_KEY}` placeholder, which is a real lookup only where something expands it (a shell script, a `.env` loader, many config tools). In `.sh`, `.bash`, `.env`, and `.env.*` files, a standalone single-quoted secret becomes `"${VAR}"`, and a secret inside a longer single-quoted string becomes `REDACTED_BY_CREDACTOR`. In C# it stays a plain string, and in Terraform it reads as a reference that does not exist, so the config fails to validate; use the sentinel for both.
 
 Env mode writes the lookup, not the import: the Python "After" above only runs if the file already has `import os`, so add it (or your language's equivalent) if it is missing. The env-var name comes from the finding: a recognised provider key (the `AKIA…` pattern) maps to its canonical name (`AWS_ACCESS_KEY`), while a plain credential variable keeps its own name (`DB_PASSWORD`).
 

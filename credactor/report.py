@@ -19,6 +19,8 @@ from .types import Finding
 from .utils import (
     KNOWN_MIN_LEN,
     OutputMasker,
+    _Hidden,
+    conn_string_passwords,
     defuse_json_ci_commands,
     group_by_file,
     hidden_values,
@@ -93,13 +95,17 @@ def print_report(
     # report shows it: in lines, types (an ingested type holds a report's
     # label) and paths.
     hidden = hidden_values(findings)
-    masker = OutputMasker((f['full_value'] for f in findings), hidden)
+    hidden_idx: _Hidden | tuple[()] = _Hidden(hidden) if hidden else ()
+    masker = OutputMasker(
+        (f['full_value'] for f in findings), hidden | conn_string_passwords(findings)
+    )
     # A hidden value too short to mask inside other text: a line of the same
     # file that holds it is not shown.
     short: dict[str, set[str]] = {}
     for f in findings:
-        if f['full_value'] in hidden and len(f['full_value']) < KNOWN_MIN_LEN:
-            short.setdefault(f['file'], set()).add(f['full_value'])
+        for val in hidden_values((f,)) | conn_string_passwords((f,)):
+            if len(val) < KNOWN_MIN_LEN:
+                short.setdefault(f['file'], set()).add(val)
 
     print(f'\n{"=" * 70}', file=stream)
     header = f'  CREDENTIAL SCAN REPORT  --  {len(findings)} finding(s) in {len(by_file)} file(s)'
@@ -122,7 +128,7 @@ def print_report(
                 finding['raw'],
                 finding['full_value'],
                 masker,
-                hidden=hidden,
+                hidden=hidden_idx,
                 unsafe=short.get(filepath, set()),
             )
             safe_type = masker.show_name(finding['type'])
@@ -142,14 +148,28 @@ _RAW_DISPLAY = 120
 _NAME_NOTE = 'the path holds a secret, so rename the file or directory as well'
 
 
+def _is_word_char(ch: str) -> bool:
+    """Whether *ch* is an ASCII identifier character."""
+    return ch.isascii() and (ch.isalnum() or ch == '_')
+
+
 def _holds_short(text: str, values: set[str] | frozenset[str]) -> bool:
-    """Whether *text* holds one of *values*, each shorter than KNOWN_MIN_LEN.
+    """Whether *text* holds one of *values* at ASCII word boundaries.
     Each piece of *text* is looked up, so the time does not grow with how
     many values there are."""
     if not values:
         return False
+    end = len(text)
     sizes = {len(v) for v in values}
-    return any(text[i : i + n] in values for n in sizes for i in range(len(text) - n + 1))
+    for n in sizes:
+        for i in range(end - n + 1):
+            if (
+                text[i : i + n] in values
+                and (i == 0 or not _is_word_char(text[i - 1]))
+                and (i + n == end or not _is_word_char(text[i + n]))
+            ):
+                return True
+    return False
 
 
 def _mask_in_line(
@@ -157,7 +177,7 @@ def _mask_in_line(
     full_value: str,
     masker: OutputMasker,
     *,
-    hidden: frozenset[str] = frozenset(),
+    hidden: _Hidden | Iterable[str] = (),
     unsafe: set[str] | frozenset[str] = frozenset(),
 ) -> str:
     """Return the raw line with every known value masked, safe to display and
@@ -192,14 +212,16 @@ def json_report(findings: list[Finding], root: str) -> str:
     """
     root_path = Path(root).resolve()
     hidden = hidden_values(findings)
-    names = name_secrets((f['full_value'] for f in findings), hidden)  # PA-04, SR-07
+    hidden_idx: _Hidden | tuple[()] = _Hidden(hidden) if hidden else ()
+    in_names = hidden | conn_string_passwords(findings)
+    names = name_secrets((f['full_value'] for f in findings), in_names)  # PA-04, SR-07
     output = [
         {
             'file': names.redact(relativize(f['file'], root_path)),
             'line': f['line'],
             'type': names.redact(f['type']),
             'severity': f['severity'],
-            'value': mask_value(f['full_value'], hidden),
+            'value': mask_value(f['full_value'], hidden_idx),
             'commit': f.get('commit'),
         }
         for f in findings
@@ -226,7 +248,9 @@ def sarif_report(findings: list[Finding], root: str) -> str:
     # PA-04: the type becomes the rule id, its descriptions and the message,
     # and an ingested type holds a report's label, so it is masked first.
     hidden = hidden_values(findings)
-    names = name_secrets((f['full_value'] for f in findings), hidden)
+    hidden_idx: _Hidden | tuple[()] = _Hidden(hidden) if hidden else ()
+    in_names = hidden | conn_string_passwords(findings)
+    names = name_secrets((f['full_value'] for f in findings), in_names)
 
     for f in findings:
         safe_type = html.escape(names.redact(f['type']))
@@ -285,7 +309,7 @@ def sarif_report(findings: list[Finding], root: str) -> str:
                 'message': {
                     'text': (
                         f'Potential credential detected: {safe_type}'
-                        f' ({html.escape(mask_value(f["full_value"], hidden))}){name_note}'
+                        f' ({html.escape(mask_value(f["full_value"], hidden_idx))}){name_note}'
                     ),
                 },
                 'locations': [{'physicalLocation': location}],
@@ -340,6 +364,7 @@ def print_gitignore_skipped(
     no_color: bool = False,
     stream: TextIO | None = None,
     values: Iterable[str] = (),
+    hidden: Iterable[str] = (),
 ) -> None:
     """List the files a ``.gitignore`` pattern excluded from the scan, with
     the secret *values* found in the run masked in their names (SR-07)."""
@@ -357,7 +382,7 @@ def print_gitignore_skipped(
         ),
         file=stream,
     )
-    masker = OutputMasker(values)
+    masker = OutputMasker(values, hidden)
     for s in sorted(skipped):
         print(f'    {masker.show_name(relativize(s, root_path))}', file=stream)
     print(file=stream)

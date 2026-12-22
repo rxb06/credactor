@@ -11,6 +11,7 @@ import pytest
 
 from credactor.cli import main
 from credactor.config import Config
+from credactor.redactor import interactive_review
 from credactor.report import (
     json_report,
     print_gitignore_skipped,
@@ -437,11 +438,10 @@ class TestSecretInFileName:
 
 
 class TestMultilineRawIsWhole:
-    """A multi-line finding's raw holds the whole block, so the report can
-    mask a value that sits past the first 120 characters before cutting."""
+    """A multiline finding stores its own source line, and masks before cutting."""
 
     # A Square token whose Bearer context is on another line of the block: only
-    # the multi-line pass reports it.
+    # the multiline pass reports it.
     TOKEN = 'EA' + 'AA' + 'Mn34Op56Qr78St90Uv12Wx34Yz56Ab78Cd90Ef12Gh34Ij56Kl78Mn90Op12'
 
     def _scan(self, tmp_path):
@@ -457,18 +457,33 @@ class TestMultilineRawIsWhole:
         return scan_file(str(path), config=Config())
 
     def test_no_part_of_a_value_past_the_cut_shows(self, tmp_path):
-        # The second copy starts before character 120 of the escaped block
-        # and ends after it.
         findings = self._scan(tmp_path)
+        (block,) = [f for f in findings if f['type'].startswith('multiline:')]
+        assert block['raw'] == f'primary: {self.TOKEN}'
+        assert 'backup:' not in block['raw']
+        assert 'note:' not in block['raw']
+
+        # A single line longer than 120 chars with a second copy straddling
+        # column 120 still masks every copy before cutting at display width.
+        long_path = tmp_path / 'long_cfg.js'
+        pad = 'x' * 25
+        long_path.write_text(
+            f'const cfg = `\nprimary: {self.TOKEN} {pad} {self.TOKEN}\nnote: Bearer, rotate\n`;\n',
+            encoding='utf-8',
+        )
+        long_findings = scan_file(str(long_path), config=Config())
+        (long_block,) = [f for f in long_findings if f['type'].startswith('multiline:')]
+        assert long_block['raw'].count(self.TOKEN) == 2
+        second_pos = long_block['raw'].index(self.TOKEN, len('primary: ') + len(self.TOKEN))
+        assert 95 <= second_pos < 120 < second_pos + len(self.TOKEN)
+        assert 'note:' not in long_block['raw']
         buf = io.StringIO()
-        print_report(findings, str(tmp_path), no_color=True, stream=buf)
+        print_report(long_findings, str(tmp_path), no_color=True, stream=buf)
         out = buf.getvalue()
         leaked = {self.TOKEN[i : i + 8] for i in range(4, len(self.TOKEN) - 7)} & {
             out[j : j + 8] for j in range(len(out) - 7)
         }
         assert leaked == set()
-        (block,) = [f for f in findings if f['type'].startswith('multiline:')]
-        assert block['raw'].count(self.TOKEN) == 2
 
     def test_sarif_omits_columns_for_a_block(self, tmp_path):
         findings = [f for f in self._scan(tmp_path) if f['type'].startswith('multiline:')]
@@ -991,3 +1006,386 @@ class TestUnknownLine:
         print_report([finding], str(tmp_path))
         assert 'Line    0' in capsys.readouterr().out
         assert json.loads(json_report([finding], str(tmp_path)))['findings'][0]['line'] == 0
+
+
+def _runs_of_len(text: str, n: int) -> list[str]:
+    return [text[i : i + n] for i in range(len(text) - n + 1)]
+
+
+class TestHiddenUrlPartReportLeaks:
+    """Reports show no character of a hidden URL password."""
+
+    @staticmethod
+    def _pw() -> str:
+        return 'X9kL' + 'm2PqR7vT'
+
+    def _findings(self, tmp_path: Path, pw: str) -> list[dict]:
+        app = str(tmp_path / 'app.py')
+        return [
+            {
+                'file': app,
+                'line': 1,
+                'type': 'pattern:connection string',
+                'severity': 'high',
+                'full_value': pw,
+                'value_preview': pw,
+                'raw': f'url = "postgres://u:{pw}@db.example.com/app"',
+                'no_sweep': True,
+            },
+            {
+                'file': app,
+                'line': 2,
+                'type': 'variable:token',
+                'severity': 'high',
+                'full_value': f'{pw}_suffix1',
+                'value_preview': f'{pw}_suffix1',
+                'raw': 'token = "<encoded>"',
+            },
+            {
+                'file': app,
+                'line': 3,
+                'type': 'variable:other',
+                'severity': 'high',
+                'full_value': f'zz{pw}_suffix2',
+                'value_preview': f'zz{pw}_suffix2',
+                'raw': f'other = "zz{pw}_suffix2"',
+            },
+        ]
+
+    def test_reports_hide_findings_starting_with_or_near_hidden_pw(self, tmp_path):
+        pw = self._pw()
+        findings = self._findings(tmp_path, pw)
+        runs = _runs_of_len(pw, 3)
+
+        json_out = json_report(findings, str(tmp_path))
+        sarif_out = sarif_report(findings, str(tmp_path))
+        buf = io.StringIO()
+        print_report(findings, str(tmp_path), no_color=True, stream=buf)
+        text_out = buf.getvalue()
+
+        for out in (json_out, sarif_out, text_out):
+            for run in runs:
+                assert run not in out
+            assert f'zz{pw[:2]}' not in out
+
+    def test_gitignore_skipped_masks_hidden_pw_completely(self, tmp_path, capsys):
+        pw = self._pw()
+        skipped = str(tmp_path / f'{pw}.log')
+        buf = io.StringIO()
+        print_gitignore_skipped(
+            [skipped],
+            str(tmp_path),
+            no_color=True,
+            stream=buf,
+            values=[pw],
+            hidden=[pw],
+        )
+        direct_out = buf.getvalue()
+        assert '    [REDACTED].log\n' in direct_out
+        for run in _runs_of_len(pw, 3):
+            assert run not in direct_out
+
+        tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        (tmp_path / '.gitignore').write_text('*.log\n', encoding='utf-8')
+        (tmp_path / 'app.py').write_text(
+            f'DSN = "postgres://{tok}:{pw}@db.example.com/app"\n',
+            encoding='utf-8',
+        )
+        (tmp_path / f'{pw}.log').write_text('ignored\n', encoding='utf-8')
+        with pytest.raises(SystemExit):
+            main(['--ci', '--no-color', str(tmp_path)])
+        cli_out = capsys.readouterr().out
+        assert '    [REDACTED].log\n' in cli_out
+        for run in _runs_of_len(pw, 3):
+            assert run not in cli_out
+
+
+class TestShortAndDelimitedUrlPasswordReportMasking:
+    """Short and delimited hidden URL passwords never leak earlier on the same line."""
+
+    @staticmethod
+    def _tok() -> str:
+        return 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+
+    @pytest.mark.parametrize(
+        'line_template',
+        [
+            'v = "{s3} https://{tok}:{s3}@github.com/r.git"\n',
+            'v = "{s3} redis://:{s3}@redis.internal/0?key={tok}"\n',
+            'v = "{s3} https://admin:{s3}@db.internal/x?key={tok}"\n',
+        ],
+    )
+    def test_short_url_password_repeated_earlier_is_hidden_everywhere(
+        self, tmp_path, monkeypatch, capsys, line_template
+    ):
+        s3 = 'A' + 'b9'
+        tok = self._tok()
+        app = tmp_path / 'app.py'
+        app.write_text(line_template.format(s3=s3, tok=tok), encoding='utf-8')
+        findings = scan_file(str(app), config=Config())
+        assert any(f['type'] == 'pattern:connection string' for f in findings)
+
+        buf = io.StringIO()
+        print_report(findings, str(tmp_path), no_color=True, stream=buf)
+        text_out = buf.getvalue()
+        json_out = json_report(findings, str(tmp_path))
+        sarif_out = sarif_report(findings, str(tmp_path))
+
+        monkeypatch.setattr('builtins.input', lambda *_a: 'n')
+        interactive_review(findings, str(tmp_path), Config(no_backup=True))
+        review_cap = capsys.readouterr()
+        review_out = review_cap.out + review_cap.err
+
+        for out in (text_out, json_out, sarif_out, review_out):
+            assert s3 not in out
+
+        parsed_json = json.loads(json_out)
+        conn_items = [
+            f for f in parsed_json['findings'] if f['type'] == 'pattern:connection string'
+        ]
+        assert conn_items
+        assert all(item['value'] == '[REDACTED]' for item in conn_items)
+
+        parsed_sarif = json.loads(sarif_out)
+        sarif_conn = [
+            r
+            for r in parsed_sarif['runs'][0]['results']
+            if r['ruleId'] == 'pattern-connection string'
+        ]
+        assert sarif_conn
+        assert all('([REDACTED])' in r['message']['text'] for r in sarif_conn)
+
+    @pytest.mark.parametrize(
+        'line_template',
+        [
+            'v = "{pw} https://{tok}:{pw}@github.com/r.git"\n',
+            'v = "{pw} https://admin:{pw}@db.internal/x?key={tok}"\n',
+        ],
+    )
+    def test_longer_delimited_url_password_repeated_earlier_is_masked(
+        self, tmp_path, line_template
+    ):
+        pw = 'S4c' + 'r3t'
+        tok = self._tok()
+        app = tmp_path / 'app.py'
+        app.write_text(line_template.format(pw=pw, tok=tok), encoding='utf-8')
+        findings = scan_file(str(app), config=Config())
+
+        buf = io.StringIO()
+        print_report(findings, str(tmp_path), no_color=True, stream=buf)
+        text_out = buf.getvalue()
+        assert 'v = "[REDACTED]' in text_out
+        for run in _runs_of_len(pw, 3):
+            assert run not in text_out
+
+    def test_plain_word_url_password_keeps_directory_name_intact(self, tmp_path):
+        word = 'pa' + 'ss'
+        shown = str(Path(word, 'config.py'))
+        tok = self._tok()
+        sub = tmp_path / word
+        sub.mkdir()
+        app = sub / 'config.py'
+        app.write_text(
+            f'v = "https://{tok}:{word}@github.com/r.git"\n',
+            encoding='utf-8',
+        )
+        findings = scan_file(str(app), config=Config())
+        assert any(f['type'] == 'pattern:connection string' for f in findings)
+
+        buf = io.StringIO()
+        print_report(findings, str(tmp_path), no_color=True, stream=buf)
+        text_out = buf.getvalue()
+        assert shown in text_out
+
+        parsed_json = json.loads(json_report(findings, str(tmp_path)))
+        assert all(item['file'] == shown for item in parsed_json['findings'])
+
+        parsed_sarif = json.loads(sarif_report(findings, str(tmp_path)))
+        uris = [
+            r['locations'][0]['physicalLocation']['artifactLocation']['uri']
+            for r in parsed_sarif['runs'][0]['results']
+        ]
+        assert uris and all(uri == shown for uri in uris)
+
+    def test_query_part_with_colon_sets_no_url_password_or_suffix_in_hidden_values(self, tmp_path):
+        from credactor.utils import hidden_values
+
+        tok = self._tok()
+        suffix = 'bar9xK' + '2mN8pQ4'
+        qval = f'foo:{suffix}'
+        app = tmp_path / 'query.py'
+        app.write_text(
+            f'v = "https://{tok}:pw@api.example.com/v1?auth={qval}"\n',
+            encoding='utf-8',
+        )
+        findings = scan_file(str(app), config=Config())
+        q_findings = [f for f in findings if f['full_value'] == qval]
+        assert len(q_findings) == 1
+        assert 'url_password' not in q_findings[0]
+        assert suffix not in hidden_values(findings)
+
+    def test_placeholder_url_query_part_with_colon_excludes_suffix_from_hidden_values(
+        self, tmp_path
+    ):
+        from credactor.utils import hidden_values
+
+        suffix = 'bar9xK' + '2mN8pQ4'
+        qval = f'foo:{suffix}'
+        app = tmp_path / 'ph_query.py'
+        app.write_text(
+            f'v = "https://user:${{DB_PASS}}@api.example.com/v1?auth={qval}"\n',
+            encoding='utf-8',
+        )
+        findings = scan_file(str(app), config=Config())
+        q_findings = [f for f in findings if f['full_value'] == qval]
+        assert len(q_findings) == 1
+        assert 'url_password' not in q_findings[0]
+        assert suffix not in hidden_values(findings)
+
+    @pytest.mark.parametrize(
+        'line_template',
+        [
+            'v = "https://{tok}:{pw}@github.com/r.git"\n',
+            'v = "https://admin:{pw}@db.internal/x?key={tok}"\n',
+        ],
+    )
+    def test_password_part_records_url_password_and_hidden_values_includes_both(
+        self, tmp_path, line_template
+    ):
+        from credactor.utils import hidden_values
+
+        pw = 'S4c' + 'r3t'
+        tok = self._tok()
+        app = tmp_path / 'pw.py'
+        app.write_text(line_template.format(pw=pw, tok=tok), encoding='utf-8')
+        findings = scan_file(str(app), config=Config())
+        conn_parts = [f for f in findings if f['type'] == 'pattern:connection string']
+        assert len(conn_parts) == 1
+        part = conn_parts[0]
+        assert part.get('url_password') == pw
+        hv = hidden_values(findings)
+        assert part['full_value'] in hv
+        assert pw in hv
+
+    def test_deduplicate_findings_keeps_url_password_when_replacing_no_sweep_survivor(self):
+        from credactor.ingest import deduplicate_findings
+        from credactor.utils import hidden_values
+
+        pw = 'S4c' + 'r3t'
+        part_val = f':{pw}@'
+        survivor = {
+            'file': '/tmp/app.py',
+            'line': 1,
+            'type': 'pattern:connection string',
+            'severity': 'high',
+            'full_value': part_val,
+            'value_preview': part_val,
+            'raw': f'v = "{pw} https://u{part_val}h"',
+            'no_sweep': True,
+            'url_password': pw,
+        }
+        external = {
+            'file': '/tmp/app.py',
+            'line': 1,
+            'type': 'external:gitleaks:generic',
+            'severity': 'high',
+            'full_value': part_val,
+            'value_preview': part_val,
+            'raw': f'v = "{pw} https://u{part_val}h"',
+        }
+        merged = deduplicate_findings([survivor, external])
+        assert len(merged) == 1
+        assert merged[0].get('hidden') is True
+        assert merged[0].get('url_password') == pw
+        assert pw in hidden_values(merged)
+
+    def test_short_url_password_does_not_hide_unrelated_word_substring_line(self, tmp_path):
+        tok1 = self._tok()
+        tok2 = 'gh' + 'p_' + 'Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2'
+        app = tmp_path / 'app.py'
+        app.write_text(
+            f'v = "db https://{tok1}:db@host.example/app"\ndb_password = "{tok2}"\n',
+            encoding='utf-8',
+        )
+        findings = scan_file(str(app), config=Config())
+
+        buf = io.StringIO()
+        print_report(findings, str(tmp_path), no_color=True, stream=buf)
+        text_out = buf.getvalue()
+        assert 'v = "db' not in text_out
+        assert ':db@' not in text_out
+        assert 'db_password = "ghp_[REDACTED]"' in text_out
+
+    def test_holds_short_checks_word_boundaries(self):
+        from credactor.report import _holds_short
+
+        short = {'db'}
+        assert not _holds_short('db_password = "x"', short)
+        assert not _holds_short('mydb = "x"', short)
+        assert not _holds_short('db1 = "x"', short)
+        assert _holds_short('v = "db https://u:db@h"', short)
+        assert _holds_short('redis://:db@h', short)
+        assert _holds_short('db', short)
+
+    def test_token_free_connection_string_hides_short_and_weak_repeated_passwords(self, tmp_path):
+        short_pw = 'A' + 'b9'
+        weak_pw = 'sec' + 'ret'
+        app = tmp_path / 'urls.py'
+        app.write_text(
+            f'a = "{short_pw} https://user:{short_pw}@db.example.com/app"\n'
+            f'b = "{weak_pw} https://user:{weak_pw}@db.example.com/app"\n'
+            'c = "https://user:NormalPass9x@db.example.com/app"\n',
+            encoding='utf-8',
+        )
+        findings = scan_file(str(app), config=Config())
+        assert len(findings) == 3
+
+        buf = io.StringIO()
+        print_report(findings, str(tmp_path), no_color=True, stream=buf)
+        text_out = buf.getvalue()
+        body = text_out.split('ACTION REQUIRED')[0]
+        assert short_pw not in body
+        assert weak_pw not in body
+        assert f'{weak_pw[:4]}[REDACTED]' not in body
+        assert 'b = "[REDACTED] http[REDACTED]"' in body
+        assert 'c = "http[REDACTED]"' in body
+
+    def test_interactive_and_masker_hide_token_free_conn_string_password(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        from credactor.utils import OutputMasker, conn_string_passwords, hidden_values
+
+        pw = 'S4cR3t' + 'K9x2'
+        app = tmp_path / f'{pw}_db.py'
+        line = f'v = "{pw} https://user:{pw}@db.example.com/app"\n'
+        app.write_text(line, encoding='utf-8')
+        findings = scan_file(str(app), config=Config())
+        assert len(findings) == 1
+
+        masker = OutputMasker(
+            (f['full_value'] for f in findings),
+            hidden_values(findings) | conn_string_passwords(findings),
+        )
+        masked_line = masker.show_line(line.rstrip())
+        assert masked_line == 'v = "[REDACTED] http[REDACTED]"'
+        assert pw not in masked_line
+
+        monkeypatch.setattr('builtins.input', lambda *_a: 'n')
+        interactive_review(findings, str(tmp_path), Config(no_backup=True))
+        cap = capsys.readouterr()
+        review_out = cap.out + cap.err
+        assert pw not in review_out
+        assert '[REDACTED]_db.py' in review_out
+
+
+def test_url_password_in_a_path_is_masked_in_json_and_sarif(tmp_path):
+    pw = 'Kq7' + 'vR2mZx9Lt'
+    folder = tmp_path / pw
+    folder.mkdir()
+    target = folder / 'a.env'
+    line = f'U=amqp://u:{pw}@h.example.com'
+    target.write_text(line + '\n', encoding='utf-8')
+    findings = scan_file(str(target))
+    assert findings
+    assert pw not in json_report(findings, str(tmp_path))
+    assert pw not in sarif_report(findings, str(tmp_path))

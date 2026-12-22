@@ -20,6 +20,8 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   and 1 at 8 to 11; values under 8 characters, hex/digit strings under 24
   characters, low-entropy values, and non-token strings such as connection
   strings or passwords with punctuation fall back to `REDACTED_BY_CREDACTOR`).
+  Slack and Discord webhook URLs (both `https://` and scheme-less forms) and
+  URL password or query parts also fall back to `REDACTED_BY_CREDACTOR`.
 - **`--keep-start` and `--keep-end` flags.** Integer bounds from `0` to `4`
   (default `4`, CLI-only) to narrow the kept edge windows.
 - **Mandatory terminal confirmation.** Every writing run in mask mode prints
@@ -33,13 +35,14 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   keys, Vercel, Cloudflare, Databricks, HashiCorp Vault, Terraform Cloud, Slack
   and Discord webhooks, Telegram, SendGrid, Twilio, Stripe webhooks, Square,
   Shopify, Sentry, New Relic, Grafana, Postman, Notion, and Google OAuth client
-  secrets. Webhook findings cover the whole URL, scheme included. A Twilio key
-  SID written as `SID:secret` is matched with its secret. Square `EAAA…`
-  tokens are reported only when the line mentions Square or `Bearer`, since
-  base64 of binary data often contains `EAAA`.
+  secrets. Webhook findings cover the whole URL, scheme included. A Twilio
+  `SK…` key SID or `AC…` account SID written as `SID:secret` is matched with
+  its secret (32 or more hex characters after `AC…`). Square `EAAA…` tokens are
+  reported only when the line mentions Square or `Bearer`, since base64 of
+  binary data often contains `EAAA`.
 - **Expanded existing provider prefixes.** Added GitHub `ghr_`, Slack
-  `xoxe-`, `xoxo-`, `xoxr-` (body starting with a digit) and `xapp-`, GitLab token family prefixes (`gldt-`,
-  `glrt-`, `glft-`, `glsoat-`, `glffct-`, `glimt-`, `glagent-`, `gloas-`,
+  `xoxe-`, `xoxo-` and `xoxr-` (all three need a body starting with a digit)
+  and `xapp-`, GitLab token family prefixes (`gldt-`, `glrt-`, `glft-`, `glsoat-`, `glffct-`, `glimt-`, `glagent-`, `gloas-`,
   `glcbt-`, `glptt-`), and AWS `ABIA`/`ACCA` (`ACCA` followed by only A, C, G
   and T is a DNA sequence and is skipped).
 - **Vendor environment variable names.** Pattern findings for the new vendor
@@ -60,15 +63,21 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   also held a provider token (`https://user:pass@host/?key=<token>`), only the
   token was reported and redacted, and `--fix-all` left the password in the
   file. The password and the query values (`client_secret=`, `signature=`
-  and so on, except hash fields) are now findings of their own when they pass
-  the usual checks (length, entropy, placeholders, `.credactorignore`). A
-  shorter or plainer password is replaced with the scheme and user name in
-  front of it, or on its own when the token is the URL's user name. Reports
-  show no character of these values. Placeholders such as `${DB_PASS}`,
-  `{pw}` or `****` are left. They are
-  replaced where found (with the sentinel under `--replace-with env`), not
-  swept from the rest of the file unless they are also reported on their own,
-  and the rest of the URL is kept.
+  and so on, except keys ending in `_hash`, `_digest`, `_checksum` and similar
+  suffixes) are now findings of their own when they pass the usual checks
+  (length, entropy, placeholders, `.credactorignore`). A shorter or plainer
+  password is replaced with the scheme and user name in front of it, or on its
+  own when the token is the URL's user name, and the `:` and `@` delimiters
+  stay in place. Reports show no character of these values. Each is replaced
+  where found (with `REDACTED_BY_CREDACTOR` under `--replace-with env` and
+  `--replace-with mask`), not swept from the rest of the file unless it is
+  also reported on its own, and the rest of the URL is kept. Placeholders such
+  as `${VAR}`, `{pw}` or `****` are left. `$NAME` and `{{name}}` are left only
+  when the name does not look like a secret. A password that holds an `@` is
+  taken up to the last `@` before the path.
+- **URLs joined without a space.** In a list such as
+  `amqp://u:pw@host1,amqp://u:pw@host2`, each URL is now a finding of its own,
+  so one with a placeholder password does not hide the next.
 - **Secrets in triple-quoted and template strings are reported at their own
   line.** A secret only the block scan finds (a bare value on a line inside
   the string, or one past the 4,096-character line limit) was reported at the
@@ -77,11 +86,55 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   so others were missed. Each distinct value is now reported at the line that
   holds it and replaced. A value found only in hash fields (`sha256 =`,
   `checksum:`) is not reported. A `.credactorignore` entry for the opening
-  line still applies.
+  line covers these values, but not a provider token on an inner line.
 - **PyPI token false positives.** Tightened the PyPI rule to require the
   macaroon prefix (`pypi-AgEIcHlwaS5vcmc` or `pypi-AgENdGVzdC5weXBpLm9yZw`) so
   package names such as `pypi-simple-repository-browser` are no longer
   flagged or rewritten under `--fix-all`.
+- **Prefixed token names.** Unquoted `.env` and YAML values under names such as
+  `SLACK_BOT_TOKEN`, `GITHUB_OAUTH_TOKEN` or `GOOGLE_REFRESH_TOKEN` were not
+  reported.
+- **Provider tokens containing a placeholder word.** A real token was ignored
+  when one of its segments was a word such as `todo` or `change`. It is now
+  ignored only when the whole token body is placeholder words or a run of `x`.
+- **Missed secrets in multi-line strings.** A secret inside the string was
+  missed when the opening line had a finding of its own, or when a stray
+  backtick in an earlier comment, string or regex came before a JavaScript or
+  TypeScript template literal. A string longer than 8,192 characters now gives
+  a `[WARN]`, since the rest of it is not scanned.
+- **Secrets that cross column 4,096.** A token or quoted value that starts
+  before the line limit is now read to its end. It used to be missed or only
+  partly replaced.
+- **URL passwords.** URLs with a password and no user name
+  (`redis://:password@host`) are now reported. A port and path followed by an
+  `@` (`host:8080/path?email=a@b.com`, `host:443/@scope`) no longer is.
+- **Redacted URLs re-scan clean.** A URL whose password is already the
+  sentinel or `${VAR}` is no longer reported again, so `--ci` passes after
+  `--fix-all`. The same holds for your own `--replacement` value when the
+  re-scan gets the same `--replacement` or has it in `.credactor.toml`.
+- **`--replace-with env` in shell and `.env` files.** The placeholder was
+  written inside single quotes, where the shell does not expand it. A
+  single-quoted secret now becomes `"${VAR}"`, and one inside a longer
+  single-quoted string becomes `REDACTED_BY_CREDACTOR`.
+- **Backtick-quoted values.** Replacing a value in a JavaScript template
+  literal or Go raw string removed the backticks and broke the code. They now
+  stay.
+- **`--scan-history` paths and lines.** Findings in a file with non-ASCII
+  characters in its path were listed under another file, and line numbers were
+  off after a `\ No newline at end of file` marker.
+  `.credactorignore` file and `file:line` entries now apply to history, and
+  multi-line strings are scanned when both quotes are inside the diff context.
+- **Text report.** A finding in a multi-line string shows only its own line,
+  not the lines around it. A URL password repeated elsewhere on the reported
+  line is masked too.
+- **Prompts with redirected output.** The interactive prompts, the `--fix-all`
+  banner, the `--no-backup` warning and the `Aborted:` line go to stderr when
+  stdout is redirected, so they no longer end up in the output file.
+- **Shell commands in backticks.** A command such as
+  ``PASSWORD=`get-secret` `` in a `.sh` or `.bash` file is no longer reported
+  as a secret. A value in backticks in a shell comment still is.
+- **Ingested findings inside a wider one.** When the wider finding is
+  replaced, the one inside it counts as resolved instead of failed.
 
 ## [2.7.5] - 2026-10-22
 

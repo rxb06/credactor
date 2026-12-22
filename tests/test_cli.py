@@ -1,12 +1,17 @@
 """Tests for CLI argument parsing and main entry point."""
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
+import random
+import select
+import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -22,6 +27,7 @@ from credactor.cli import (
 )
 from credactor.config import Config
 from credactor.masking import MASK_TIERS, partial_mask
+from credactor.scanner import _MAX_BLOCK_SIZE
 
 
 class TestConfigFromArgs:
@@ -352,6 +358,30 @@ class TestTtyGates:
         assert not os.path.exists(path + '.bak')
         assert any('requires a TTY' in r.getMessage() for r in credactor_caplog.records)
 
+    def test_interactive_mask_non_tty_reports_terminal_requirement(
+        self, make_file, monkeypatch, credactor_caplog
+    ):
+        token = 'gh' + 'p_' + 'x9Kq2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2Ue4Io'
+        path = make_file('secret.py', f'token = "{token}"\n')
+        monkeypatch.setattr(
+            'builtins.input', lambda *_a: (_ for _ in ()).throw(AssertionError('must not prompt'))
+        )
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: False)
+        with pytest.raises(SystemExit) as exc_info:
+            main(['--replace-with', 'mask', os.path.dirname(path)])
+        assert exc_info.value.code == 1
+        with open(path, encoding='utf-8') as f:
+            assert token in f.read()
+        assert not os.path.exists(path + '.bak')
+        tty_msgs = [
+            r.getMessage()
+            for r in credactor_caplog.records
+            if r.getMessage().startswith('Interactive mode requires a TTY on stdin')
+        ]
+        assert len(tty_msgs) == 1
+        assert '--replace-with mask needs a terminal' in tty_msgs[0]
+        assert 'or --fix-all --yes to redact unattended' not in tty_msgs[0]
+
     def test_fix_all_without_yes_non_tty_aborts(self, make_file, monkeypatch, capsys):
         path = make_file('secret.py', f'aws_key = "{self._KEY}"\n')
         monkeypatch.setattr('builtins.input', lambda *a: 'y')
@@ -361,7 +391,7 @@ class TestTtyGates:
         assert exc_info.value.code == 1
         with open(path) as f:
             assert self._KEY in f.read()
-        assert 'pass --yes' in capsys.readouterr().out
+        assert 'pass --yes' in capsys.readouterr().err
 
     def test_interactive_with_tty_redacts(self, make_file, monkeypatch):
         # Control: a real TTY (pty wrappers included) keeps working.
@@ -419,8 +449,8 @@ class TestNonTextFixAllStreamPurity:
         with pytest.raises(SystemExit) as exc_info:
             main(['--fix-all', '--yes', os.path.dirname(path)])
         assert exc_info.value.code == 0
-        out, _ = capsys.readouterr()
-        assert '--fix-all will modify' in out
+        out, err = capsys.readouterr()
+        assert '--fix-all will modify' in err
         assert 'Summary' in out
 
 
@@ -1696,6 +1726,7 @@ class TestExitCodeEdgeBranches:
         # it the TTY gate aborts first and 'n' is never read.
         path, key = self._make_secret(tmp_dir)
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
         with pytest.raises(SystemExit) as exc:
             main(['--fix-all', tmp_dir])
@@ -1733,6 +1764,7 @@ class TestScanJsonEndToEnd:
         # file-picker prompt is gone — the only prompt is Replace?.
         self._make_json_secret(tmp_dir)
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
         with pytest.raises(SystemExit) as exc:
             main(['--scan-json', tmp_dir])
@@ -2504,6 +2536,77 @@ class TestMaskCliFlagsAndWarnings:
             for r in credactor_caplog.records
         )
 
+    @pytest.mark.parametrize('bad_value', ['', 'bad;rm'], ids=['empty', 'shell_meta'])
+    def test_invalid_replacement_with_mask_mode_exits_2(self, tmp_dir, credactor_caplog, bad_value):
+        src, _ = self._repo(tmp_dir)
+        before = Path(src).read_bytes()
+        with pytest.raises(SystemExit) as exc:
+            main(['--replace-with', 'mask', '--replacement', bad_value, tmp_dir])
+        assert exc.value.code == 2
+        assert any(
+            'Replacement string is empty or contains characters outside the allowed set.'
+            in r.getMessage()
+            for r in credactor_caplog.records
+        )
+        assert Path(src).read_bytes() == before
+
+    def test_toml_invalid_replacement_with_mask_mode_exits_2(self, tmp_dir, credactor_caplog):
+        src, _ = self._repo(tmp_dir)
+        before = Path(src).read_bytes()
+        with open(os.path.join(tmp_dir, '.credactor.toml'), 'w', encoding='utf-8') as f:
+            f.write('replacement = "bad;rm"\n')
+        with pytest.raises(SystemExit) as exc:
+            main(['--replace-with', 'mask', tmp_dir])
+        assert exc.value.code == 2
+        assert any(
+            'Replacement string is empty or contains characters outside the allowed set.'
+            in r.getMessage()
+            for r in credactor_caplog.records
+        )
+        assert Path(src).read_bytes() == before
+
+    @pytest.mark.parametrize('fmt', ['json', 'sarif'])
+    def test_non_text_format_mask_mode_warns_read_only(self, tmp_dir, monkeypatch, capsys, fmt):
+        src, _ = self._repo(tmp_dir)
+        before = Path(src).read_bytes()
+        monkeypatch.setattr(
+            'builtins.input',
+            lambda *_a: (_ for _ in ()).throw(AssertionError('read-only run must not prompt')),
+        )
+        with pytest.raises(SystemExit) as exc:
+            main(['-f', fmt, '--replace-with', 'mask', tmp_dir])
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert '[WARN] --replace-with mask has no effect in a read-only run.' in captured.err
+        data = json.loads(captured.out)
+        if fmt == 'json':
+            assert len(data['findings']) == 1
+        else:
+            assert data['version'] == '2.1.0'
+            assert len(data['runs'][0]['results']) == 1
+        assert Path(src).read_bytes() == before
+
+    def test_json_fix_all_mask_mode_omits_read_only_warning(
+        self, tmp_dir, monkeypatch, capsys, credactor_caplog
+    ):
+        self._repo(tmp_dir)
+        answers = iter(['y', 'y'])
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('credactor.cli._is_terminal', lambda _stream: True)
+        monkeypatch.setattr('builtins.input', lambda *_a: next(answers))
+        with pytest.raises(SystemExit) as exc:
+            main(['-f', 'json', '--fix-all', '--replace-with', 'mask', tmp_dir])
+        assert exc.value.code == 0
+        captured = capsys.readouterr()
+        assert 'Keep these fragments in the files? [y/N]:' in captured.err
+        assert list(answers) == []
+        assert '--replace-with mask has no effect in a read-only run.' not in captured.err
+        assert not any(
+            '--replace-with mask has no effect in a read-only run.' in r.getMessage()
+            for r in credactor_caplog.records
+        )
+        assert len(json.loads(captured.out)['findings']) == 1
+
     @pytest.mark.parametrize(
         'mode_flag',
         ['--ci', '--dry-run', '--staged', '--scan-history'],
@@ -2610,6 +2713,7 @@ class TestMaskConfirmationPrompt:
             return 'y'
 
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', _answer)
         with pytest.raises(SystemExit) as exc:
             main(['--replace-with', 'mask', '--fix-all', '--yes', tmp_dir])
@@ -2641,6 +2745,7 @@ class TestMaskConfirmationPrompt:
         src, token, _ = self._repo(tmp_dir)
         answers = iter(['y', 'y'])
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', lambda *_a: next(answers))
         with pytest.raises(SystemExit) as exc:
             main(['--replace-with', 'mask', '--fix-all', tmp_dir])
@@ -2658,6 +2763,7 @@ class TestMaskConfirmationPrompt:
         src, token, _ = self._repo(tmp_dir)
         before = Path(src).read_bytes()
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', lambda *_a: reply)
         with pytest.raises(SystemExit) as exc:
             main(['--replace-with', 'mask', '--fix-all', '--yes', tmp_dir])
@@ -2679,6 +2785,7 @@ class TestMaskConfirmationPrompt:
         src, _, _ = self._repo(tmp_dir)
         before = Path(src).read_bytes()
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
 
         def _raise(*_a):
             raise exc_cls()
@@ -2719,11 +2826,11 @@ class TestMaskConfirmationPrompt:
             with pytest.raises(SystemExit) as exc:
                 main(argv)
             assert exc.value.code == 1
-            out = capsys.readouterr().out
+            err = capsys.readouterr().err
             assert (
                 'Aborted: --replace-with mask asks for confirmation on every run and needs a '
                 'terminal. --yes does not answer it.'
-            ) in out
+            ) in err
             assert hashlib.sha256(Path(src).read_bytes()).hexdigest() == (
                 hashlib.sha256(before).hexdigest()
             )
@@ -2741,6 +2848,7 @@ class TestMaskConfirmationPrompt:
             return 'n'
 
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', _decline_mask)
         with pytest.raises(SystemExit) as exc:
             main(['--replace-with', 'mask', tmp_dir])
@@ -2775,6 +2883,7 @@ class TestMaskConfirmationPrompt:
         assert exc.value.code == 0
 
     def test_json_fix_all_separates_stdout_and_stderr_c9_w13(self, tmp_dir, monkeypatch, capsys):
+        monkeypatch.setattr('credactor.cli._is_terminal', lambda _stream: True)
         self._repo(tmp_dir)
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', lambda *_a: 'yes')
@@ -2800,6 +2909,7 @@ class TestMaskConfirmationPrompt:
     def test_warning_text_matches_tiers_and_keep_flags_c11(self, tmp_dir, monkeypatch, capsys):
         self._repo(tmp_dir)
         monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         monkeypatch.setattr('builtins.input', lambda *_a: 'n')
         with pytest.raises(SystemExit) as exc:
             main(
@@ -2836,3 +2946,717 @@ class TestMaskConfirmationPrompt:
         with pytest.raises(SystemExit) as exc:
             main(['--replace-with', 'mask', '--fix-all', '--yes', tmp_dir])
         assert exc.value.code == 1
+
+
+class TestHiddenUrlPartCliRegression:
+    """Messages that print a file path keep a hidden URL password masked."""
+
+    @staticmethod
+    def _pw() -> str:
+        return 'X9kL' + 'm2PqR7vT'
+
+    @staticmethod
+    def _tok() -> str:
+        return 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+
+    @staticmethod
+    def _runs3(text: str) -> list[str]:
+        return [text[i : i + 3] for i in range(len(text) - 2)]
+
+    def _write_external_report(
+        self, tmp_path: Path, scanner: str, rel_file: str, app: Path, pw: str
+    ) -> tuple[str, Path]:
+        if scanner == 'gitleaks':
+            rp = tmp_path / 'gl.json'
+            rp.write_text(
+                json.dumps(
+                    [
+                        {
+                            'File': rel_file,
+                            'StartLine': 1,
+                            'EndLine': 1,
+                            'Secret': pw,
+                            'Match': pw,
+                            'RuleID': 'generic-api-key',
+                            'Tags': [],
+                            'Commit': '',
+                            'SymlinkFile': '',
+                        }
+                    ]
+                ),
+                encoding='utf-8',
+            )
+            return '--from-gitleaks', rp
+        if scanner == 'trufflehog':
+            rp = tmp_path / 'th.json'
+            rp.write_text(
+                json.dumps(
+                    {
+                        'DetectorName': 'Generic',
+                        'Verified': True,
+                        'Raw': pw,
+                        'SourceMetadata': {
+                            'Data': {'Filesystem': {'file': str(app), 'line': 1}},
+                        },
+                    }
+                )
+                + '\n',
+                encoding='utf-8',
+            )
+            return '--from-trufflehog', rp
+        rp = tmp_path / 'bl.json'
+        rp.write_text(
+            json.dumps(
+                [
+                    {
+                        'RuleID': 'generic-api-key',
+                        'Description': 'Generic API Key',
+                        'StartLine': 1,
+                        'EndLine': 1,
+                        'StartColumn': 1,
+                        'EndColumn': 1 + len(pw),
+                        'Match': pw,
+                        'Secret': pw,
+                        'Attributes': {
+                            'path': rel_file,
+                            'resource': 'fs.content',
+                            'confidence': 'high',
+                        },
+                        'Commit': '',
+                    }
+                ]
+            ),
+            encoding='utf-8',
+        )
+        return '--from-betterleaks', rp
+
+    @pytest.mark.parametrize('scanner', ['gitleaks', 'trufflehog', 'betterleaks'])
+    def test_cli_ingest_reports_and_fix_all_hide_url_password(self, tmp_path, scanner, capsys):
+        pw = self._pw()
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        app = repo / 'app.py'
+        app.write_text(
+            f'DSN = "postgres://{tok}:{pw}@db.example.com/prod"\n',
+            encoding='utf-8',
+        )
+        flag, report = self._write_external_report(tmp_path, scanner, 'app.py', app, pw)
+        runs = self._runs3(pw)
+
+        for fmt_args in (
+            ['--ci', '--no-color'],
+            ['--ci', '--format', 'json'],
+            ['--ci', '--format', 'sarif'],
+        ):
+            with pytest.raises(SystemExit) as exc:
+                main([*fmt_args, flag, str(report), str(repo)])
+            assert exc.value.code == 1
+            out = capsys.readouterr().out
+            for run in runs:
+                assert run not in out
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--fix-all', '--yes', '--no-backup', '--no-color', flag, str(report), str(repo)])
+        assert exc.value.code == 0
+        fix_out = capsys.readouterr().out
+        for run in runs:
+            assert run not in fix_out
+        assert pw not in app.read_text(encoding='utf-8')
+
+    def test_cli_stderr_warnings_mask_hidden_dir(self, tmp_path, monkeypatch, capsys):
+        pw = self._pw()
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        subdir = repo / pw
+        subdir.mkdir(parents=True)
+        extra = 'Hx7K' + 'q2Lm9Pz4Wr5'
+        app = subdir / 'app.py'
+        app.write_text(
+            f'DSN = "postgres://{tok}:{pw}@db.example.com/prod"\n'
+            f'api_key = "{extra}"\n'
+            f'print("{extra}")\n',
+            encoding='utf-8',
+        )
+        unreadable = subdir / 'unreadable.py'
+        unreadable.write_text('x = 1\n', encoding='utf-8')
+        runs = self._runs3(pw)
+
+        orig_scan = __import__('credactor.walker', fromlist=['scan_file']).scan_file
+
+        def flaky_scan(fp, **kw):
+            if Path(fp) == unreadable:
+                raise OSError('permission denied')
+            return orig_scan(fp, **kw)
+
+        monkeypatch.setattr('credactor.walker.scan_file', flaky_scan)
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--fix-all', '--yes', '--no-backup', '--no-color', str(repo)])
+        assert exc.value.code == 0
+        captured = capsys.readouterr()
+        assert 'value-global sweep' in captured.err
+        assert 'Error scanning' in captured.err
+        assert '[REDACTED]' in captured.err
+        for run in runs:
+            assert run not in captured.err
+            assert run not in captured.out
+
+    def test_cli_verbose_mask_fallback_masks_hidden_dir(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr('credactor.cli._is_terminal', lambda _stream: True)
+        pw = self._pw()
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        subdir = repo / pw
+        subdir.mkdir(parents=True)
+        app = subdir / 'app.py'
+        non_plain = 'K9!mL2' + '@vQ7#nR5'
+        app.write_text(
+            f'DSN = "postgres://{tok}:{pw}@db.example.com/prod"\napi_key = "{non_plain}"\n',
+            encoding='utf-8',
+        )
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda *_a: 'y')
+        with pytest.raises(SystemExit) as exc:
+            main(
+                [
+                    '--fix-all',
+                    '--yes',
+                    '--no-backup',
+                    '--no-color',
+                    '--replace-with',
+                    'mask',
+                    '--verbose',
+                    str(repo),
+                ]
+            )
+        assert exc.value.code == 0
+        err = capsys.readouterr().err
+        assert 'mask not applied' in err
+        assert '[REDACTED]' in err
+        for run in self._runs3(pw):
+            assert run not in err
+
+    def test_cli_verbose_dedup_severity_masks_hidden_dir(self, tmp_path, capsys):
+        pw = self._pw()
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        subdir = repo / pw
+        subdir.mkdir(parents=True)
+        app = subdir / 'app.py'
+        app.write_text(
+            f'DSN = "postgres://{tok}:{pw}@db.example.com/prod"\n',
+            encoding='utf-8',
+        )
+        flag, report = self._write_external_report(tmp_path, 'trufflehog', f'{pw}/app.py', app, pw)
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--no-color', '--verbose', flag, str(report), str(repo)])
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert 'Dedup raised severity' in err
+        assert '[REDACTED]' in err
+        for run in self._runs3(pw):
+            assert run not in err
+
+
+class TestMaskPromptStreamAndFlush:
+    """Prompts go to stderr when stdout is redirected, and type-ahead is flushed."""
+
+    def _repo(self, tmp_path: Path) -> tuple[Path, str]:
+        target_dir = tmp_path / 'repo'
+        target_dir.mkdir()
+        token = 'gh' + 'p_' + 'x9Kq2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2Ue4Io'
+        src = target_dir / 'app.py'
+        src.write_text(f'token = "{token}"\n', encoding='utf-8')
+        return src, token
+
+    @staticmethod
+    def _read_until(fd: int, marker: bytes, timeout: float = 10.0) -> tuple[bytes, bool]:
+        buf = bytearray()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                break
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if marker in buf:
+                return bytes(buf), True
+        return bytes(buf), marker in buf
+
+    @staticmethod
+    def _read_to_eof(fd: int, timeout: float = 10.0) -> bytes:
+        buf = bytearray()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                break
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    @staticmethod
+    def _drain_briefly(fd: int, delay: float = 0.15) -> bytes:
+        buf = bytearray()
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                break
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    @staticmethod
+    def _spawn_redirected_mask_pty(
+        target_dir: Path, out_file: Path, prefill: bytes
+    ) -> tuple[int, int]:
+        import pty
+
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        cmd = (
+            f'{shlex.quote(sys.executable)} -m credactor --fix-all '
+            f'--replace-with mask --no-backup {shlex.quote(str(target_dir))} '
+            f'> {shlex.quote(str(out_file))}'
+        )
+        pid, master_fd = pty.fork()
+        if pid == 0:
+            try:
+                os.environ['PYTHONPATH'] = repo_root
+                os.execvp('sh', ['sh', '-c', cmd])
+            except BaseException:
+                os._exit(127)
+        os.write(master_fd, prefill)
+        return pid, master_fd
+
+    @staticmethod
+    def _cleanup_pty(pid: int, master_fd: int) -> None:
+        with contextlib.suppress(OSError):
+            os.close(master_fd)
+        with contextlib.suppress(ChildProcessError):
+            waited, _ = os.waitpid(pid, os.WNOHANG)
+            if waited == 0:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, 9)
+                os.waitpid(pid, 0)
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX pty test')
+    def test_pty_redirected_stdout_discards_typeahead_and_aborts_on_n(self, tmp_path):
+        src, _ = self._repo(tmp_path)
+        before = src.read_bytes()
+        out_file = tmp_path / 'report.txt'
+        pid, master_fd = self._spawn_redirected_mask_pty(src.parent, out_file, b'y\ny\n')
+        try:
+            pty_out, found = self._read_until(
+                master_fd, b'Keep these fragments in the files? [y/N]: '
+            )
+            assert found, f'Mask prompt missing from pty stderr: {pty_out!r}'
+            pty_extra = self._drain_briefly(master_fd)
+            combined_so_far = pty_out + pty_extra
+            assert b'Proceed?' not in combined_so_far
+            assert b'Aborted' not in combined_so_far
+            assert os.waitpid(pid, os.WNOHANG) == (0, 0)
+
+            os.write(master_fd, b'n\n')
+            pty_rest = self._read_to_eof(master_fd)
+            _, status = os.waitpid(pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 1
+
+            full_pty = (combined_so_far + pty_rest).decode('utf-8', errors='replace')
+            assert 'WARNING: mask mode does not fully redact.' in full_pty
+            assert 'Keep these fragments in the files? [y/N]:' in full_pty
+            assert 'Aborted. No files were changed.' in full_pty
+
+            report_text = out_file.read_text(encoding='utf-8')
+            assert 'WARNING: mask mode does not fully redact.' not in report_text
+            assert 'Keep these fragments in the files? [y/N]:' not in report_text
+            assert src.read_bytes() == before
+        finally:
+            self._cleanup_pty(pid, master_fd)
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX pty test')
+    def test_pty_redirected_stdout_discards_typeahead_and_succeeds_on_yy(self, tmp_path):
+        src, token = self._repo(tmp_path)
+        out_file = tmp_path / 'report.txt'
+        pid, master_fd = self._spawn_redirected_mask_pty(src.parent, out_file, b'y\ny\n')
+        try:
+            pty_out, found_mask = self._read_until(
+                master_fd, b'Keep these fragments in the files? [y/N]: '
+            )
+            assert found_mask, f'Mask prompt missing from pty stderr: {pty_out!r}'
+            pty_extra = self._drain_briefly(master_fd)
+            assert b'Proceed?' not in (pty_out + pty_extra)
+            assert os.waitpid(pid, os.WNOHANG) == (0, 0)
+
+            os.write(master_fd, b'y\n')
+            pty_mid, found_proceed = self._read_until(master_fd, b'Proceed? [y/N]: ')
+            assert found_proceed, f'Proceed prompt missing from pty stderr: {pty_mid!r}'
+
+            os.write(master_fd, b'y\n')
+            pty_rest = self._read_to_eof(master_fd)
+            _, status = os.waitpid(pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0
+
+            full_pty = (pty_out + pty_extra + pty_mid + pty_rest).decode('utf-8', errors='replace')
+            assert 'WARNING: mask mode does not fully redact.' in full_pty
+            assert 'Keep these fragments in the files? [y/N]:' in full_pty
+            assert 'Proceed? [y/N]:' in full_pty
+
+            report_text = out_file.read_text(encoding='utf-8')
+            assert 'Summary:' in report_text
+            assert 'WARNING: mask mode does not fully redact.' not in report_text
+            assert 'Keep these fragments in the files? [y/N]:' not in report_text
+            assert 'Proceed? [y/N]:' not in report_text
+            assert token not in src.read_text(encoding='utf-8')
+        finally:
+            self._cleanup_pty(pid, master_fd)
+
+    def test_interactive_redirected_stdout_sends_prompts_to_stderr(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        src, token = self._repo(tmp_path)
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: False)
+        monkeypatch.setattr('builtins.input', lambda *_a: 'y')
+        with pytest.raises(SystemExit) as exc:
+            main(['--no-backup', str(src.parent)])
+        assert exc.value.code == 0
+        captured = capsys.readouterr()
+        assert 'INTERACTIVE REDACTION' in captured.err
+        assert 'Replace? [y/N]: ' in captured.err
+        assert '-> Replaced.' in captured.err
+        assert 'INTERACTIVE REDACTION' not in captured.out
+        assert 'Replace? [y/N]:' not in captured.out
+        assert 'Summary:' in captured.out
+        assert token not in src.read_text(encoding='utf-8')
+
+    @pytest.mark.parametrize('fmt', ['json', 'sarif'])
+    def test_non_text_fix_all_mask_stdout_is_valid_json(self, tmp_path, monkeypatch, capsys, fmt):
+        monkeypatch.setattr('credactor.cli._is_terminal', lambda _stream: True)
+        src, token = self._repo(tmp_path)
+        answers = iter(['y', 'y'])
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda *_a: next(answers))
+        with pytest.raises(SystemExit) as exc:
+            main(['-f', fmt, '--fix-all', '--replace-with', 'mask', '--no-backup', str(src.parent)])
+        assert exc.value.code == 0
+        captured = capsys.readouterr()
+        parsed = json.loads(captured.out)
+        assert isinstance(parsed, dict)
+        assert 'WARNING: mask mode does not fully redact.' in captured.err
+        assert 'Keep these fragments in the files? [y/N]:' in captured.err
+        assert 'Proceed? [y/N]:' in captured.err
+        assert token not in src.read_text(encoding='utf-8')
+
+
+class TestMaskPromptNeedsATerminal:
+    def test_mask_aborts_when_stdout_and_stderr_are_both_redirected(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        app = tmp_path / 'app.py'
+        app.write_text(f'token = "{tok}"\n', encoding='utf-8')
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda *a: 'y')
+        with pytest.raises(SystemExit) as exc:
+            main(['--fix-all', '--replace-with', 'mask', '--no-backup', str(tmp_path)])
+        assert exc.value.code == 1
+        assert app.read_text(encoding='utf-8') == f'token = "{tok}"\n'
+        assert 'stdout and stderr are both redirected' in capsys.readouterr().err
+
+
+class TestMultilineBlockCapCliOutput:
+    @pytest.mark.parametrize('fmt', ['json', 'sarif'])
+    def test_oversized_block_warns_on_stderr_with_valid_stdout(self, tmp_path, capsys, fmt):
+        rng = random.Random(2026)
+        hex_val = ''.join(rng.choice('0123456789abcdef') for _ in range(40))
+        filler = 'filler_line_marker_padding_00\n'
+        target = tmp_path / 'huge_block.py'
+        target.write_text(
+            'blob = """\n' + filler * 300 + f'{hex_val}\n' + '"""\n',
+            encoding='utf-8',
+        )
+        with pytest.raises(SystemExit) as exc:
+            main(['-f', fmt, '--ci', str(target)])
+        assert exc.value.code in (0, 1)
+        captured = capsys.readouterr()
+        parsed = json.loads(captured.out)
+        assert isinstance(parsed, dict)
+        if fmt == 'sarif':
+            assert 'runs' in parsed
+        else:
+            assert 'findings' in parsed
+        assert 'content past that limit was not scanned' not in captured.out
+        assert f'{target}:1:' in captured.err
+        assert str(_MAX_BLOCK_SIZE) in captured.err
+        assert 'content past that limit was not scanned' in captured.err
+        assert 'filler_line_marker' not in captured.err
+        assert hex_val not in captured.err
+
+
+class TestSuppressedBlockLinesAndUrlPasswordReports:
+    """CLI reports never leak suppressed block lines or short/delimited URL passwords."""
+
+    @staticmethod
+    def _hex_val(seed: int, length: int = 40) -> str:
+        rng = random.Random(seed)
+        return ''.join(rng.choice('0123456789abcdef') for _ in range(length))
+
+    @staticmethod
+    def _tok() -> str:
+        return 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+
+    @staticmethod
+    def _runs(text: str, width: int) -> list[str]:
+        return [text[i : i + width] for i in range(len(text) - width + 1)]
+
+    def test_suppressed_lines_in_triple_quoted_block_never_leak_in_reports(self, tmp_path, capsys):
+        inline_hex = self._hex_val(2026122201)
+        fileline_hex = self._hex_val(2026122202)
+        reported_a = self._hex_val(2026122203)
+        reported_b = self._hex_val(2026122204)
+        weak_pw = 'Maple' + 'Winter99!'
+
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        app = repo / 'blocks.py'
+        app.write_text(
+            'FIRST = """\n'
+            f'ignored_inline = {inline_hex}  # credactor:ignore\n'
+            f'ignored_fileline = {fileline_hex}\n'
+            f'password = "{weak_pw}"  # credactor:ignore\n'
+            f'reported_one = {reported_a}\n'
+            '"""\n'
+            'SECOND = """\n'
+            f'reported_two = {reported_b}\n'
+            '"""\n',
+            encoding='utf-8',
+        )
+        (repo / '.credactorignore').write_text('blocks.py:3\n', encoding='utf-8')
+
+        forbidden = [
+            *self._runs(inline_hex, 8),
+            *self._runs(fileline_hex, 8),
+            *self._runs(weak_pw, 6),
+        ]
+
+        for argv in (
+            ['--dry-run', '--no-color', '-v', str(repo)],
+            ['--ci', '--no-color', str(repo)],
+            ['--ci', '--format', 'json', str(repo)],
+            ['--ci', '--format', 'sarif', str(repo)],
+        ):
+            with pytest.raises(SystemExit) as exc:
+                main(argv)
+            assert exc.value.code == 1
+            cap = capsys.readouterr()
+            combined = cap.out + cap.err
+            for frag in forbidden:
+                assert frag not in combined
+            assert reported_a[:4] in cap.out
+            assert reported_b[:4] in cap.out
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--format', 'json', str(repo)])
+        assert exc.value.code == 1
+        parsed = json.loads(capsys.readouterr().out)
+        assert [f['line'] for f in parsed['findings']] == [5, 8]
+
+    @pytest.mark.parametrize(
+        ('line_template', 'host_marker'),
+        [
+            ('v = "{s3} https://{tok}:{s3}@github.com/r.git"\n', '@github.com'),
+            ('v = "{s3} redis://:{s3}@redis.internal/0?key={tok}"\n', '@redis.internal'),
+            ('v = "{s3} https://admin:{s3}@db.internal/x?key={tok}"\n', '@db.internal'),
+        ],
+    )
+    def test_short_url_password_cli_reports_review_and_fix_all(
+        self, tmp_path, monkeypatch, capsys, line_template, host_marker
+    ):
+        s3 = 'A' + 'b9'
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        app = repo / 'app.py'
+        app.write_text(line_template.format(s3=s3, tok=tok), encoding='utf-8')
+
+        for argv in (
+            ['--dry-run', '--no-color', str(repo)],
+            ['--ci', '--no-color', str(repo)],
+        ):
+            with pytest.raises(SystemExit) as exc:
+                main(argv)
+            assert exc.value.code == 1
+            cap = capsys.readouterr()
+            assert s3 not in cap.out + cap.err
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--format', 'json', str(repo)])
+        assert exc.value.code == 1
+        json_out = capsys.readouterr().out
+        assert s3 not in json_out
+        parsed_json = json.loads(json_out)
+        conn_items = [
+            f for f in parsed_json['findings'] if f['type'] == 'pattern:connection string'
+        ]
+        assert conn_items and all(item['value'] == '[REDACTED]' for item in conn_items)
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--format', 'sarif', str(repo)])
+        assert exc.value.code == 1
+        sarif_out = capsys.readouterr().out
+        assert s3 not in sarif_out
+        parsed_sarif = json.loads(sarif_out)
+        sarif_conn = [
+            r
+            for r in parsed_sarif['runs'][0]['results']
+            if r['ruleId'] == 'pattern-connection string'
+        ]
+        assert sarif_conn and all('([REDACTED])' in r['message']['text'] for r in sarif_conn)
+
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda *_a: 'n')
+        with pytest.raises(SystemExit) as exc:
+            main(['--no-color', '--no-backup', str(repo)])
+        assert exc.value.code == 1
+        review_cap = capsys.readouterr()
+        assert s3 not in review_cap.out + review_cap.err
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--fix-all', '--yes', '--no-backup', '--no-color', str(repo)])
+        assert exc.value.code == 0
+        fix_cap = capsys.readouterr()
+        assert s3 not in fix_cap.out + fix_cap.err
+        rewritten = app.read_text(encoding='utf-8')
+        assert tok not in rewritten
+        assert f':{s3}@' not in rewritten
+        assert f'admin:{s3}@' not in rewritten
+        assert host_marker in rewritten
+
+    @pytest.mark.parametrize(
+        'line_template',
+        [
+            'v = "{pw} https://{tok}:{pw}@github.com/r.git"\n',
+            'v = "{pw} https://admin:{pw}@db.internal/x?key={tok}"\n',
+        ],
+    )
+    def test_longer_delimited_url_password_masked_in_text_and_ci(
+        self, tmp_path, capsys, line_template
+    ):
+        pw = 'S4c' + 'r3t'
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        app = repo / 'app.py'
+        app.write_text(line_template.format(pw=pw, tok=tok), encoding='utf-8')
+        runs = self._runs(pw, 3)
+
+        for argv in (
+            ['--dry-run', '--no-color', str(repo)],
+            ['--ci', '--no-color', str(repo)],
+        ):
+            with pytest.raises(SystemExit) as exc:
+                main(argv)
+            assert exc.value.code == 1
+            cap = capsys.readouterr()
+            assert 'v = "[REDACTED]' in cap.out
+            for run in runs:
+                assert run not in cap.out + cap.err
+
+    def test_plain_word_url_password_does_not_mask_directory_path_in_cli(self, tmp_path, capsys):
+        word = 'pa' + 'ss'
+        shown = str(Path(word, 'config.py'))
+        tok = self._tok()
+        repo = tmp_path / 'repo'
+        sub = repo / word
+        sub.mkdir(parents=True)
+        app = sub / 'config.py'
+        app.write_text(f'v = "https://{tok}:{word}@github.com/r.git"\n', encoding='utf-8')
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--no-color', str(repo)])
+        assert exc.value.code == 1
+        assert shown in capsys.readouterr().out
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--format', 'json', str(repo)])
+        assert exc.value.code == 1
+        parsed_json = json.loads(capsys.readouterr().out)
+        assert all(item['file'] == shown for item in parsed_json['findings'])
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--format', 'sarif', str(repo)])
+        assert exc.value.code == 1
+        parsed_sarif = json.loads(capsys.readouterr().out)
+        uris = [
+            r['locations'][0]['physicalLocation']['artifactLocation']['uri']
+            for r in parsed_sarif['runs'][0]['results']
+        ]
+        assert uris and all(uri == shown for uri in uris)
+
+
+class TestMultilineAllowlistVerboseCli:
+    """CLI --verbose emits a single [SKIP] line for allowlisted multiline inner lines."""
+
+    @staticmethod
+    def _hex_secret(seed: int, length: int = 40) -> str:
+        rng = random.Random(seed)
+        return ''.join(rng.choice('0123456789abcdef') for _ in range(length))
+
+    @pytest.mark.parametrize(
+        ('filename', 'open_line', 'close_line'),
+        [
+            ('a.js', 'const cfg = `\n', '`;\n'),
+            ('a.py', 'cfg = """\n', '"""\n'),
+        ],
+    )
+    def test_verbose_json_dry_run_logs_inner_block_allowlist_skip_once(
+        self, tmp_path, capsys, filename, open_line, close_line
+    ):
+        suppressed_a = self._hex_secret(2026122301)
+        suppressed_b = self._hex_secret(2026122302)
+        active_hex = self._hex_secret(2026122303)
+        app = tmp_path / filename
+        app.write_text(
+            f'{open_line}{suppressed_a} {suppressed_b}\n{active_hex}\n{close_line}',
+            encoding='utf-8',
+        )
+        (tmp_path / '.credactorignore').write_text(f'{filename}:2\n', encoding='utf-8')
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--dry-run', '-f', 'json', '-v', str(tmp_path)])
+        assert exc.value.code == 1
+
+        captured = capsys.readouterr()
+        parsed = json.loads(captured.out)
+        assert [(item['file'], item['line']) for item in parsed['findings']] == [(filename, 3)]
+
+        expected_tail = f'{filename}:2 suppressed by allowlist (file:line)'
+        matching_lines = [line for line in captured.err.splitlines() if expected_tail in line]
+        assert len(matching_lines) == 1
+        assert '[SKIP]' in matching_lines[0]

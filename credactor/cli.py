@@ -5,16 +5,17 @@ CLI entry point using argparse.
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import sys
 import traceback
 from collections.abc import Callable
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, TextIO
 
 from . import __version__
 from ._log import configure as _configure_log
-from ._log import logger
+from ._log import defer_stderr, flush_stderr, logger, set_masker
 from .config import Config, ConfigError, apply_config_file, load_config_file
 from .masking import MASK_MAX_KEEP, MASK_TIERS
 from .redactor import fix_all, interactive_review
@@ -22,7 +23,13 @@ from .report import json_report, print_gitignore_skipped, print_report, sarif_re
 from .scanner import scan_file
 from .suppressions import AllowList
 from .types import Finding
-from .utils import group_by_file, sanitize_for_display
+from .utils import (
+    OutputMasker,
+    conn_string_passwords,
+    group_by_file,
+    hidden_values,
+    sanitize_for_display,
+)
 from .walker import (
     GitUnavailableError,
     scan_git_history,
@@ -140,8 +147,9 @@ def build_parser() -> argparse.ArgumentParser:
         '-y',
         action='store_true',
         dest='assume_yes',
-        help='skip the --fix-all confirmation prompt; required for '
-        'non-interactive use (a piped/CI run without a TTY otherwise aborts)',
+        help='skip the --fix-all confirmation prompt (does not skip the '
+        '--replace-with mask confirmation); required for non-interactive use '
+        '(a piped/CI run without a TTY otherwise aborts)',
     )
     mode.add_argument(
         '--staged',
@@ -323,6 +331,8 @@ def main(argv: list[str] | None = None) -> None:
         for line in traceback.format_exc().splitlines():
             print(sanitize_for_display(line), file=sys.stderr)
         _fatal('Unexpected error; please report it with the traceback above.')
+    finally:
+        set_masker(None)
 
 
 # ---------------------------------------------------------------------------
@@ -500,15 +510,57 @@ def _validate_mask_flags(args: argparse.Namespace, config: Config) -> None:
             '--keep-start 0 with --keep-end 0 keeps nothing. '
             'Drop --replace-with mask to use the sentinel.'
         )
-    if config.ci_mode or config.dry_run or config.staged_only or config.scan_history:
+    if (
+        config.ci_mode
+        or config.dry_run
+        or config.staged_only
+        or config.scan_history
+        or (config.output_format != 'text' and not config.fix_all)
+    ):
         logger.warning('--replace-with mask has no effect in a read-only run.')
+
+
+def _prompt_stream(config: Config) -> TextIO:
+    """Return stdout for interactive text runs on a TTY, stderr otherwise."""
+    if config.output_format == 'text' and sys.stdout is not None and sys.stdout.isatty():
+        return sys.stdout
+    return sys.stderr
+
+
+def _is_terminal(stream: TextIO | None) -> bool:
+    """Whether *stream* is open on a terminal."""
+    try:
+        return stream is not None and stream.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _flush_stdin() -> None:
+    """Discard buffered type-ahead from stdin before a safety prompt."""
+    if sys.stdin is None:
+        return
+    if sys.platform == 'win32':
+        try:
+            import msvcrt
+
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+        except (ImportError, OSError):
+            pass
+        return
+    try:
+        import termios
+
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except (ImportError, OSError, AttributeError, io.UnsupportedOperation):
+        pass
 
 
 def _confirm_mask(config: Config) -> None:
     """Show the mask-mode warning and require terminal confirmation (D13)."""
     if config.replace_mode != 'mask':
         return
-    out = sys.stdout if config.output_format == 'text' else sys.stderr
+    out = _prompt_stream(config)
     rows = [
         (
             f'{lo} characters or more'
@@ -546,7 +598,18 @@ def _confirm_mask(config: Config) -> None:
             file=out,
         )
         sys.exit(1)
+    if not _is_terminal(out):
+        # stdout and stderr both redirected: the warning above went to a file,
+        # so an answer typed now would be given without seeing it.
+        print(
+            '  Aborted: --replace-with mask shows its warning on the terminal, but '
+            'stdout and stderr are both redirected.',
+            file=out,
+        )
+        sys.exit(1)
     try:
+        out.flush()
+        _flush_stdin()
         print('  Keep these fragments in the files? [y/N]: ', end='', file=out, flush=True)
         answer = input().strip().lower()
     except (KeyboardInterrupt, EOFError):
@@ -637,9 +700,9 @@ def _handle_fix_all(
     findings: list[Finding], target: str, config: Config, allowlist: AllowList
 ) -> int:
     """Confirm with the user and run ``fix_all``. Returns unresolved count."""
-    # With -f json/sarif the report on stdout must stay a single parseable
-    # document, so every human-facing line here goes to stderr instead.
-    out = sys.stdout if config.output_format == 'text' else sys.stderr
+    # With -f json/sarif or redirected stdout the report on stdout must stay
+    # clean, so interactive prompts go to stderr instead.
+    out = _prompt_stream(config)
     by_file = group_by_file(findings)
     print(
         f'\n  --fix-all will modify {len(by_file)} file(s) with {len(findings)} replacement(s).',
@@ -870,6 +933,14 @@ def _ingest_external(
     return deduplicate_findings(findings)
 
 
+def _activate_log_masker(findings: list[Finding]) -> None:
+    """Install the stderr log masker from *findings* and flush buffered logs."""
+    if findings:
+        hidden = hidden_values(findings) | conn_string_passwords(findings)
+        set_masker(OutputMasker((f['full_value'] for f in findings), hidden))
+    flush_stderr()
+
+
 def _main_inner(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     config = _config_from_args(args)
@@ -972,9 +1043,11 @@ def _main_inner(argv: list[str] | None = None) -> None:
     allowlist = AllowList(target)
     _print_banner(target_resolved_path)
 
-    findings, errored_files, gitignore_skipped = _collect_findings(target, config, allowlist)
-    errored_files = allowlist.errored + errored_files  # SR-13: an unsafe .credactorignore
-    findings = _ingest_external(findings, target, config, allowlist)
+    with defer_stderr():
+        findings, errored_files, gitignore_skipped = _collect_findings(target, config, allowlist)
+        errored_files = allowlist.errored + errored_files  # SR-13: an unsafe .credactorignore
+        findings = _ingest_external(findings, target, config, allowlist)
+        _activate_log_masker(findings)
     _handle_errored_files(errored_files, config)
     if config.output_format == 'text':
         # SR-07: printed once the findings are final, so a skipped name that
@@ -984,6 +1057,7 @@ def _main_inner(argv: list[str] | None = None) -> None:
             target,
             no_color=config.no_color,
             values=[f['full_value'] for f in findings],
+            hidden=hidden_values(findings) | conn_string_passwords(findings),
         )
 
     _emit_report(findings, target, config)
@@ -1007,10 +1081,16 @@ def _main_inner(argv: list[str] | None = None) -> None:
     # per-finding prompts and rewrites files. Exit 1, not 2 — the findings
     # above were reported and remain unresolved, same as the EOF path.
     if sys.stdin is None or not sys.stdin.isatty():
-        logger.error(
-            'Interactive mode requires a TTY on stdin. Use --dry-run/--ci to '
-            'report, or --fix-all --yes to redact unattended.',
-        )
+        if config.replace_mode == 'mask':
+            logger.error(
+                'Interactive mode requires a TTY on stdin. Use --dry-run/--ci to '
+                'report; --replace-with mask needs a terminal and cannot run unattended.',
+            )
+        else:
+            logger.error(
+                'Interactive mode requires a TTY on stdin. Use --dry-run/--ci to '
+                'report, or --fix-all --yes to redact unattended.',
+            )
         sys.exit(1)
     _confirm_mask(config)
     unresolved = interactive_review(findings, target, config, allowlist)

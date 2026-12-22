@@ -3,10 +3,14 @@
 import errno
 import hashlib
 import io
+import json
 import os
 import random
+import re
 import shutil
 import stat
+import string
+import subprocess
 import sys
 import tempfile
 import time
@@ -26,6 +30,18 @@ from credactor.redactor import (
 )
 from credactor.scanner import scan_file
 from credactor.utils import preview
+from tests._straddle_samples import (
+    CAP_ALNUM,
+    CAP_ALNUM_DASH,
+    CAP_B64,
+    CAP_DIGITS,
+    CAP_HEX_LOWER,
+    CAP_UPPER_DIGITS,
+    DETERMINISTIC_STRADDLE_SAMPLES,
+    SPECIFIC_STRADDLE_CASES,
+    cap_rand,
+    place_at_column,
+)
 
 # Construct test credentials via concatenation so the tool doesn't self-redact
 _AWS_KEY = 'AKIA' + 'IOSFODNN7EXAMPLE'
@@ -1002,9 +1018,9 @@ class TestSummaryBackupFooter:
             os.path.dirname(p1),
             Config(no_backup=False, secure_delete=True),
         )
-        out = capsys.readouterr().out
-        assert 'Interrupted' in out
-        assert '.bak backups exist' not in out
+        captured = capsys.readouterr()
+        assert 'Interrupted' in captured.err
+        assert '.bak backups exist' not in captured.out + captured.err
         assert not os.path.exists(p1 + '.bak')
 
 
@@ -1081,9 +1097,9 @@ class TestInteractiveReview:
             assert _AWS_KEY not in f.read()  # 'y': applied before ^C
         with open(p3) as f:
             assert _AWS_KEY in f.read()  # interrupted finding untouched
-        out = capsys.readouterr().out
-        assert 'Interrupted' in out
-        assert 'replacement(s) already applied' in out
+        err = capsys.readouterr().err
+        assert 'Interrupted' in err
+        assert 'replacement(s) already applied' in err
 
     def test_invalid_answer_reprompts(self, make_file, monkeypatch, capsys):
         path = make_file('app.py', f'api_key = "{_AWS_KEY}"\n')
@@ -1093,7 +1109,7 @@ class TestInteractiveReview:
             [_mk_finding(path, _AWS_KEY)], os.path.dirname(path), self._cfg()
         )
         assert unresolved == 0
-        assert "Please enter 'y' or 'n'." in capsys.readouterr().out
+        assert "Please enter 'y' or 'n'." in capsys.readouterr().err
 
     def test_failed_replacement_counts_as_unresolved(self, make_file, monkeypatch, capsys):
         # full_value not on the line -> replace_single fails -> stays unresolved.
@@ -1102,7 +1118,7 @@ class TestInteractiveReview:
         monkeypatch.setattr('builtins.input', lambda *a: 'y')
         unresolved = interactive_review([stale], os.path.dirname(path), self._cfg())
         assert unresolved == 1
-        assert 'Replacement failed' in capsys.readouterr().out
+        assert 'Replacement failed' in capsys.readouterr().err
 
 
 class TestWritePathSafety:
@@ -2751,7 +2767,12 @@ class TestGuardPins:
         with open(path, 'rb') as fh:
             assert fh.read() == original
 
-    def test_interactive_prompt_masks_every_value(self, make_file, monkeypatch, capsys):
+    @pytest.mark.parametrize(
+        'stdout_is_tty', [True, False], ids=['stdout_tty', 'stdout_redirected']
+    )
+    def test_interactive_prompt_masks_every_value(
+        self, make_file, monkeypatch, capsys, stdout_is_tty
+    ):
         # PA-02: every prompt shows only the masked value, never the secret, on
         # either stream. The findings carry realistic raw and value_preview
         # fields (both hold the plaintext), and the fake input echoes its prompt
@@ -2772,13 +2793,23 @@ class TestGuardPins:
             return 'n'
 
         monkeypatch.setattr('builtins.input', fake_input)
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: stdout_is_tty)
         interactive_review(findings, os.path.dirname(path), Config(no_backup=True))
         captured = capsys.readouterr()
+        both = captured.out + captured.err
+        prompt_stream = captured.out if stdout_is_tty else captured.err
+        assert '\x1b' not in both
+        assert not [ln for ln in both.split('\n') if ln.lstrip().startswith('::') or '##[' in ln]
         for value in (_AWS_KEY, _PASSWORD):
-            assert value not in captured.out + captured.err
-            assert f'  Value    : {value[:4]}[REDACTED]\n' in captured.out
+            assert value not in both
+            assert f'  Value    : {value[:4]}[REDACTED]\n' in prompt_stream
 
-    def test_interactive_prompt_masks_a_secret_in_the_type(self, make_file, monkeypatch, capsys):
+    @pytest.mark.parametrize(
+        'stdout_is_tty', [True, False], ids=['stdout_tty', 'stdout_redirected']
+    )
+    def test_interactive_prompt_masks_a_secret_in_the_type(
+        self, make_file, monkeypatch, capsys, stdout_is_tty
+    ):
         # PA-04: an ingested type carries a report-controlled label, which can
         # hold a secret, this finding's or another one's.
         path = make_file('labels.py', f'api_key = "{_AWS_KEY}"\npassword = "{_PASSWORD}"\n')
@@ -2787,28 +2818,46 @@ class TestGuardPins:
             _mk_finding(path, _PASSWORD, f'external:gitleaks:rule-{_AWS_KEY}', line=2),
         ]
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: stdout_is_tty)
         interactive_review(findings, os.path.dirname(path), Config(no_backup=True))
-        out = capsys.readouterr().out
+        captured = capsys.readouterr()
+        both = captured.out + captured.err
+        prompt_stream = captured.out if stdout_is_tty else captured.err
+        assert '\x1b' not in both
+        assert not [ln for ln in both.split('\n') if ln.lstrip().startswith('::') or '##[' in ln]
         for value in (_AWS_KEY, _PASSWORD):
-            assert value not in out
-        assert f'  Type     : external:gitleaks:{_PASSWORD[:4]}[REDACTED]\n' in out
-        assert f'  Type     : external:gitleaks:rule-{_AWS_KEY[:4]}[REDACTED]\n' in out
+            assert value not in both
+        assert f'  Type     : external:gitleaks:{_PASSWORD[:4]}[REDACTED]\n' in prompt_stream
+        assert f'  Type     : external:gitleaks:rule-{_AWS_KEY[:4]}[REDACTED]\n' in prompt_stream
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='Windows file names cannot hold these')
-    def test_interactive_prompt_sanitizes_paths(self, tmp_path, monkeypatch, capsys):
+    @pytest.mark.parametrize(
+        'stdout_is_tty', [True, False], ids=['stdout_tty', 'stdout_redirected']
+    )
+    def test_interactive_prompt_sanitizes_paths(self, tmp_path, monkeypatch, capsys, stdout_is_tty):
         # SR-06: the prompt prints the path; a name can carry a line break and
         # a CI workflow command.
         path = tmp_path / 'x\n::error::y ##[warning]z.py'
         path.write_text(f'api_key = "{_AWS_KEY}"\n', encoding='utf-8')
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: stdout_is_tty)
         interactive_review(
             [_mk_finding(str(path), _AWS_KEY)], str(tmp_path), Config(no_backup=True)
         )
-        out = capsys.readouterr().out
-        assert '  [1/1]  x?::error::y #?[warning]z.py  --  line 1\n' in out
-        assert not [ln for ln in out.split('\n') if ln.lstrip().startswith('::') or '##[' in ln]
+        captured = capsys.readouterr()
+        both = captured.out + captured.err
+        prompt_stream = captured.out if stdout_is_tty else captured.err
+        assert _AWS_KEY not in both
+        assert '\x1b' not in both
+        assert not [ln for ln in both.split('\n') if ln.lstrip().startswith('::') or '##[' in ln]
+        assert '  [1/1]  x?::error::y #?[warning]z.py  --  line 1\n' in prompt_stream
 
-    def test_interactive_prompt_masks_a_secret_in_the_path(self, tmp_path, monkeypatch, capsys):
+    @pytest.mark.parametrize(
+        'stdout_is_tty', [True, False], ids=['stdout_tty', 'stdout_redirected']
+    )
+    def test_interactive_prompt_masks_a_secret_in_the_path(
+        self, tmp_path, monkeypatch, capsys, stdout_is_tty
+    ):
         # SR-07: a secret in a file or directory name is masked in the prompt.
         path = tmp_path / _AWS_KEY / 'app.py'
         path.parent.mkdir()
@@ -2818,14 +2867,23 @@ class TestGuardPins:
             _mk_finding(str(tmp_path / 'other.py'), _AWS_KEY),
         ]
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: stdout_is_tty)
         interactive_review(findings, str(tmp_path), Config(no_backup=True))
-        out = capsys.readouterr().out
-        assert _AWS_KEY not in out
-        assert f'  [1/2]  {os.path.join("AKIA[REDACTED]", "app.py")}  --  line 1\n' in out
+        captured = capsys.readouterr()
+        both = captured.out + captured.err
+        prompt_stream = captured.out if stdout_is_tty else captured.err
+        assert _AWS_KEY not in both
+        assert _PASSWORD not in both
+        assert '\x1b' not in both
+        assert not [ln for ln in both.split('\n') if ln.lstrip().startswith('::') or '##[' in ln]
+        assert f'  [1/2]  {os.path.join("AKIA[REDACTED]", "app.py")}  --  line 1\n' in prompt_stream
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='Windows file names cannot hold ESC')
+    @pytest.mark.parametrize(
+        'stdout_is_tty', [True, False], ids=['stdout_tty', 'stdout_redirected']
+    )
     def test_interactive_prompt_masks_a_value_split_by_an_escape(
-        self, tmp_path, monkeypatch, capsys
+        self, tmp_path, monkeypatch, capsys, stdout_is_tty
     ):
         # The escape is removed for display, which joins the two halves.
         path = tmp_path / (_AWS_KEY[:8] + '\x1b[0m' + _AWS_KEY[8:] + '.py')
@@ -2835,8 +2893,16 @@ class TestGuardPins:
             _mk_finding(str(tmp_path / 'other.py'), _AWS_KEY),
         ]
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: stdout_is_tty)
         interactive_review(findings, str(tmp_path), Config(no_backup=True))
-        assert _AWS_KEY not in capsys.readouterr().out
+        captured = capsys.readouterr()
+        both = captured.out + captured.err
+        prompt_stream = captured.out if stdout_is_tty else captured.err
+        assert _AWS_KEY not in both
+        assert _PASSWORD not in both
+        assert '\x1b' not in both
+        assert not [ln for ln in both.split('\n') if ln.lstrip().startswith('::') or '##[' in ln]
+        assert '  [1/2]  AKIA[REDACTED].py  --  line 1\n' in prompt_stream
 
     def test_nothing_under_git_is_rewritten_even_unmarked(self, tmp_path):
         # SR-16, for library callers that pass a finding in without the ingest
@@ -2865,6 +2931,7 @@ class TestGuardPins:
         finding = _mk_finding(path, _AWS_KEY)
         finding['refuse_reason'] = 'the path is inside .git'
         monkeypatch.setattr('builtins.input', lambda *a: pytest.fail('prompted'))
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         assert interactive_review([finding], os.path.dirname(path), Config(no_backup=True)) == 1
         out = capsys.readouterr().out
         assert '-- Not rewritten: the path is inside .git.' in out
@@ -2881,6 +2948,7 @@ class TestGuardPins:
         path = make_file('esc.xml', f'<add key="Password" value="{value}" />\n')
         finding = _mk_finding(path, value, 'xml-attr:\x1b[31mPassword')
         monkeypatch.setattr('builtins.input', lambda *a: 'n')
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         interactive_review([finding], os.path.dirname(path), Config(no_backup=True))
         assert '\x1b' not in capsys.readouterr().out
 
@@ -3030,6 +3098,7 @@ class TestMaskModeRedactor:
         cfg = Config(replace_mode='mask', mask_keep_start=2, mask_keep_end=3, no_backup=True)
         answers = iter(['y', 'n'])
         monkeypatch.setattr('builtins.input', lambda *_a: next(answers))
+        monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
         unresolved = interactive_review(findings, os.path.dirname(path), cfg)
         assert unresolved == 1
         out = capsys.readouterr()
@@ -3101,7 +3170,7 @@ class TestMaskModeRedactor:
         out = capsys.readouterr()
         assert (
             'Mask mode: 1 masked, 2 replaced with REDACTED_BY_CREDACTOR '
-            '(short or not a plain token).'
+            '(not maskable; see --verbose).'
         ) in out.out
         log_text = '\n'.join(r.getMessage() for r in credactor_caplog.records)
         assert 'mask not applied (not a plain token); sentinel used' in log_text
@@ -3147,6 +3216,183 @@ class TestMaskModeRedactor:
         assert len(actual_text) == len(expected_text)
         assert self._h(actual_text) == self._h(expected_text)
         assert (cfg.mask_masked, cfg.mask_fallback) == (0, 1)
+
+    def test_mask_summary_points_to_verbose_for_fallback_reasons(self, make_file, capsys):
+        val, _, _ = self._gh_token()
+        pw = 'S3cr3t' + 'P4ssW0rd'
+        conn = f'postgres://admin:{pw}@db.internal:5432/prod'
+        path = make_file('summary.py', f'a = "{val}"\ndsn = "{conn}"\n')
+        findings = [
+            _mk_finding(path, val, line=1),
+            _mk_finding(path, conn, 'pattern:connection string', line=2),
+        ]
+        cfg = Config(replace_mode='mask', no_backup=True)
+        unresolved = fix_all(findings, os.path.dirname(path), cfg)
+        assert unresolved == 0
+        out = capsys.readouterr()
+        assert (
+            'Mask mode: 1 masked, 1 replaced with REDACTED_BY_CREDACTOR '
+            '(not maskable; see --verbose).'
+        ) in out.out
+        assert '(short or not a plain token)' not in out.out
+
+    @pytest.mark.parametrize(
+        'case_id,url',
+        [
+            (
+                'slack_services',
+                'hooks.slack.com/services/' + 'T0A1B2C3D/B4E5F6G7H/' + 'kL8mN9pQ0rS1tU2vW3xY4zZ9',
+            ),
+            (
+                'slack_workflows',
+                'hooks.slack.com/workflows/'
+                + 'T0A1B2C3D/A9B8C7D6E/'
+                + '123456789012345678/'
+                + 'mN2pQ4rS6tU8vW0xY2zA7kJ3',
+            ),
+            (
+                'slack_triggers',
+                'hooks.slack.com/triggers/' + 'T0A1B2C3D/9876543210/' + 'qR3sT5uV7wX9yZ1aB3cD8mP6',
+            ),
+            (
+                'discord_default',
+                'discord.com/api/webhooks/'
+                + '123456789012345678/'
+                + 'aB1cD2eF3gH4iJ5kL6mN' * 3
+                + '7qW9',
+            ),
+            (
+                'discord_v10',
+                'discord.com/api/v10/webhooks/'
+                + '123456789012345678/'
+                + 'cD2eF3gH4iJ5kL6mN7pQ' * 3
+                + '8xR2',
+            ),
+            (
+                'discordapp',
+                'discordapp.com/api/webhooks/'
+                + '123456789012345678/'
+                + 'eF3gH4iJ5kL6mN7pQ8rS' * 3
+                + '9vK4',
+            ),
+            (
+                'discord_ptb',
+                'ptb.discord.com/api/webhooks/'
+                + '123456789012345678/'
+                + 'gH4iJ5kL6mN7pQ8rS9tU' * 3
+                + '5nM6',
+            ),
+            (
+                'discord_canary',
+                'canary.discord.com/api/webhooks/'
+                + '123456789012345678/'
+                + 'iJ5kL6mN7pQ8rS9tU0vW' * 3
+                + '3bH8',
+            ),
+        ],
+        ids=[
+            'slack_services',
+            'slack_workflows',
+            'slack_triggers',
+            'discord_default',
+            'discord_v10',
+            'discordapp',
+            'discord_ptb',
+            'discord_canary',
+        ],
+    )
+    def test_schemeless_webhook_urls_use_sentinel_and_sweep_clean(self, make_file, case_id, url):
+        tail = url[-4:]
+        path = make_file('hooks.py', f'hook = "{url}"\n# copy: {url}\n')
+        cfg = Config(replace_mode='mask', no_backup=True)
+        findings = scan_file(path, config=cfg)
+        line_one = [f for f in findings if f['line'] == 1]
+        assert len(line_one) == 1, f'{case_id}: expected 1 finding on line 1'
+        assert line_one[0]['full_value'] == url
+        # Passing only line 1 exercises both primary replacement and stray-copy sweep.
+        replaced, failed = batch_replace_in_file(path, line_one, cfg)
+        assert (replaced, failed) == (1, 0)
+        assert (cfg.mask_masked, cfg.mask_fallback) == (0, 1)
+        out = Path(path).read_text(encoding='utf-8')
+        assert out == 'hook = "REDACTED_BY_CREDACTOR"\n# copy: REDACTED_BY_CREDACTOR\n'
+        assert tail not in out, f'{case_id}: webhook tail leaked'
+        assert MASK_FILL not in out, f'{case_id}: partial mask written for webhook'
+        assert scan_file(path, config=cfg) == [], f'{case_id}: redacted file did not re-scan clean'
+
+    @pytest.mark.parametrize(
+        'case_id,filename,line_fmt,token',
+        [
+            (
+                'base64_slash_plus_eq',
+                'b64.py',
+                'secret_token = "{v}"\n',
+                'Qm9z' + '+7Kp/2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2U' + 'Iw8aBbC==',
+            ),
+            (
+                'azure_storage_key',
+                'azure.env',
+                'AZURE_CONN=DefaultEndpointsProtocol=https;AccountKey={v}\n',
+                'Ab12'
+                + '+Cd3/Ef45Gh67+Ij89/Kl01Mn23+Op45/Qr67St89'
+                + '+Uv01/Wx23Yz45+Ab67/Cd89Ef01+Gh23/Ij4'
+                + 'Lm8N'
+                + '==',
+            ),
+            (
+                'sendgrid',
+                'sg.py',
+                'key = "{v}"\n',
+                'SG.'
+                + 'aB1cD2eF3gH4iJ5kL6mN7o'
+                + '.'
+                + 'pQ8rS9tU0vW1xY2zA3bC4dE5fG6hI7jK8lM9nO0qR1s',
+            ),
+            (
+                'vault',
+                'vault.py',
+                'token = "{v}"\n',
+                'hvs.' + 'aB1cD2eF3gH4iJ5kL6' * 5,
+            ),
+            (
+                'terraform_cloud',
+                'tf.py',
+                'token = "{v}"\n',
+                'AbCd1234EfGh56' + '.atlasv1.' + 'aB1cD2eF3g' * 6,
+            ),
+            (
+                'stripe_webhook_secret',
+                'stripe.py',
+                'secret = "{v}"\n',
+                'whsec_' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV',
+            ),
+        ],
+        ids=[
+            'base64_slash_plus_eq',
+            'azure_storage_key',
+            'sendgrid',
+            'vault',
+            'terraform_cloud',
+            'stripe_webhook_secret',
+        ],
+    )
+    def test_maskable_tokens_still_mask_normally(
+        self, make_file, case_id, filename, line_fmt, token
+    ):
+        expected_mask, reason = partial_mask(token, 4, 4)
+        assert reason == '' and expected_mask is not None
+        path = make_file(filename, line_fmt.format(v=token))
+        cfg = Config(replace_mode='mask', no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1, f'{case_id}: expected 1 finding'
+        assert findings[0]['full_value'] == token
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+        assert (cfg.mask_masked, cfg.mask_fallback) == (1, 0)
+        out = Path(path).read_text(encoding='utf-8')
+        expected_out = line_fmt.format(v=expected_mask)
+        assert self._h(out) == self._h(expected_out), f'{case_id}: unexpected masked output'
+        assert 'REDACTED_BY_CREDACTOR' not in out
+        assert scan_file(path, config=cfg) == [], f'{case_id}: masked file did not re-scan clean'
 
 
 _VENDOR_ENV_CASES: dict[str, tuple[str, str]] = {
@@ -3856,6 +4102,66 @@ class TestTokenAsUrlUserName:
         assert tok not in after and ':a@' not in after
         assert after.endswith('/orders", pool=a, b=a, name="orders")\n')
 
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask', 'custom', 'env'])
+    def test_short_password_preserves_colon_and_at_across_modes(self, make_file, mode):
+        from credactor.report import json_report, print_report, sarif_report
+
+        tok = self._token('github')
+        path = make_file('a.py', f'B = "https://{tok}:xy@github.com/o/r.git"\n')
+        kwargs = {'no_backup': True, 'replace_mode': mode}
+        if mode == 'custom':
+            kwargs['custom_replacement'] = 'MYREPL'
+        cfg = Config(**kwargs)
+
+        findings = scan_file(path, config=cfg)
+        root = os.path.dirname(path)
+        buf = io.StringIO()
+        print_report(findings, root, no_color=True, stream=buf)
+        for out in (json_report(findings, root), sarif_report(findings, root), buf.getvalue()):
+            assert 'xy' not in out
+            assert ':x' not in out
+            assert 'x[REDACTED]' not in out
+            assert 'y[REDACTED]' not in out
+
+        assert fix_all(findings, root, cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        assert tok not in after and 'xy' not in after
+        compile(after, 'a.py', 'exec')
+
+        if mode == 'sentinel':
+            assert (
+                after
+                == 'B = "https://REDACTED_BY_CREDACTOR:REDACTED_BY_CREDACTOR@github.com/o/r.git"\n'
+            )
+        elif mode == 'mask':
+            assert (
+                after
+                == f'B = "https://ghp_....{tok[-4:]}:REDACTED_BY_CREDACTOR@github.com/o/r.git"\n'
+            )
+        elif mode == 'custom':
+            assert after == 'B = "https://MYREPL:MYREPL@github.com/o/r.git"\n'
+        elif mode == 'env':
+            assert ':REDACTED_BY_CREDACTOR@github.com/o/r.git' in after
+
+        rescan_cfg = Config(custom_replacement='MYREPL') if mode == 'custom' else Config()
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask', 'custom'])
+    def test_short_password_sweep_on_same_line_preserves_delimiters(self, make_file, mode):
+        tok = self._token('github')
+        path = make_file('a.py', f'B = "https://{tok}:xy@github.com/o/r.git"  # :xy@\n')
+        kwargs = {'no_backup': True, 'replace_mode': mode}
+        if mode == 'custom':
+            kwargs['custom_replacement'] = 'MYREPL'
+        cfg = Config(**kwargs)
+        findings = scan_file(path, config=cfg)
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        expected_pw = ':MYREPL@' if mode == 'custom' else ':REDACTED_BY_CREDACTOR@'
+        assert after.endswith(f'# {expected_pw}\n')
+        rescan_cfg = Config(custom_replacement='MYREPL') if mode == 'custom' else Config()
+        assert scan_file(path, config=rescan_cfg) == []
+
 
 class TestHiddenSpan:
     """The hidden-value check in report masking."""
@@ -3880,3 +4186,2104 @@ class TestHiddenSpan:
         assert _mask_span(text, None) == (
             '[REDACTED]' if len(text) <= 4 else text[:4] + '[REDACTED]'
         )
+
+
+def _vendor_end_guard_cases() -> dict[str, tuple[str, str, str]]:
+    """Return case_id -> (rule_label, public_prefix, synthetic_token)."""
+    rng = random.Random(2026)
+    alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    hex_lower = '0123456789abcdef'
+    b64 = alnum + '+/'
+    return {
+        'atlassian_overlong': (
+            'Atlassian API token',
+            'ATATT3',
+            'ATATT3' + _rand(rng, alnum + '_=-', 210),
+        ),
+        'atlassian_eq_hex': (
+            'Atlassian API token',
+            'ATATT3',
+            'ATATT3' + _rand(rng, alnum + '_=-', 186) + '===' + _rand(rng, hex_lower, 16),
+        ),
+        'atlassian_dot_tail': (
+            'Atlassian API token',
+            'ATATT3',
+            'ATATT3' + _rand(rng, alnum + '_=-', 186) + '.' + _rand(rng, alnum + '_-', 16),
+        ),
+        'terraform_overlong': (
+            'Terraform Cloud token',
+            '.atlasv1.',
+            _rand(rng, alnum, 14) + '.atlasv1.' + _rand(rng, alnum + '_=-', 90),
+        ),
+        'terraform_eq_tail': (
+            'Terraform Cloud token',
+            '.atlasv1.',
+            _rand(rng, alnum, 14)
+            + '.atlasv1.'
+            + _rand(rng, alnum + '_=-', 64)
+            + '=='
+            + _rand(rng, alnum, 12),
+        ),
+        'terraform_dot_tail': (
+            'Terraform Cloud token',
+            '.atlasv1.',
+            _rand(rng, alnum, 14)
+            + '.atlasv1.'
+            + _rand(rng, alnum + '_=-', 64)
+            + '.'
+            + _rand(rng, alnum + '_-', 12),
+        ),
+        'grafana_overlong': (
+            'Grafana token',
+            'glc_',
+            'glc_' + _rand(rng, b64, 424) + '==',
+        ),
+        'grafana_dash_tail': (
+            'Grafana token',
+            'glc_',
+            'glc_' + _rand(rng, b64, 48) + '-' + _rand(rng, alnum, 12),
+        ),
+        'grafana_dot_tail': (
+            'Grafana token',
+            'glc_',
+            'glc_' + _rand(rng, b64, 48) + '.' + _rand(rng, alnum, 12),
+        ),
+        'sentry_overlong': (
+            'Sentry auth token',
+            'sntrys_eyJ',
+            'sntrys_eyJ' + _rand(rng, alnum + '+/=_-', 525),
+        ),
+        'sentry_dot_tail': (
+            'Sentry auth token',
+            'sntrys_eyJ',
+            'sntrys_eyJ' + _rand(rng, alnum + '+/=_-', 80) + '.' + _rand(rng, alnum + '_-', 20),
+        ),
+        'pypi_overlong_dot_tail': (
+            'PyPI token',
+            'pypi-AgEIcHlwaS5vcmc',
+            'pypi-AgEIcHlwaS5vcmc'
+            + _rand(rng, alnum + '_-', 80)
+            + '.'
+            + _rand(rng, alnum + '_-', 16),
+        ),
+        'pypi_dash_dot_tail': (
+            'PyPI token',
+            'pypi-AgENdGVzdC5weXBpLm9yZw',
+            'pypi-AgENdGVzdC5weXBpLm9yZw'
+            + _rand(rng, alnum + '_-', 24)
+            + '-'
+            + _rand(rng, alnum, 8)
+            + '.'
+            + _rand(rng, alnum + '_-', 14),
+        ),
+    }
+
+
+_VENDOR_END_GUARD_CASES = _vendor_end_guard_cases()
+_MASK_OR_SENTINEL_RE = re.compile(
+    r'(?:[A-Za-z0-9_-]{0,4}\.{4}[A-Za-z0-9_-]{0,4}|REDACTED_BY_CREDACTOR)'
+)
+
+
+class TestVendorEndGuardRedaction:
+    """Overlong and tailed vendor tokens redact whole across all 4 replace modes."""
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    @pytest.mark.parametrize(
+        'case_id',
+        list(_VENDOR_END_GUARD_CASES),
+        ids=list(_VENDOR_END_GUARD_CASES),
+    )
+    def test_overlong_and_tailed_tokens_redacted_whole(self, make_file, case_id, mode):
+        label, public_prefix, token = _VENDOR_END_GUARD_CASES[case_id]
+        path = make_file('app.py', f'API_TOKEN = "{token}"\n')
+        cfg = (
+            Config(replace_mode='custom', custom_replacement='CUSTOM_REDACTED', no_backup=True)
+            if mode == 'custom'
+            else Config(replace_mode=mode, no_backup=True)
+        )
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1, f'{case_id} ({mode}): expected 1 finding, got {findings}'
+        assert findings[0]['type'] == f'pattern:{label}'
+        assert findings[0]['full_value'] == token
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+        after = Path(path).read_text(encoding='utf-8')
+        secret_body = token.split(public_prefix, 1)[1]
+        for idx in range(len(secret_body) - 4):
+            assert secret_body[idx : idx + 5] not in after, (
+                f'{case_id} ({mode}): 5-char run survived in {after!r}'
+            )
+        assert scan_file(path, config=cfg) == []
+        if mode == 'mask':
+            assert after.startswith('API_TOKEN = "') and after.endswith('"\n')
+            written = after.split('"', 2)[1]
+            assert _MASK_OR_SENTINEL_RE.fullmatch(written) is not None, (
+                f'{case_id}: unexpected mask output {written!r}'
+            )
+
+
+class TestTwilioPairsAndAuthTokenRedaction:
+    _HEX = '0123456789abcdef'
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    @classmethod
+    def _build_values(cls):
+        import random
+
+        rng = random.Random(20261216)
+        ac_sid = 'A' + 'C' + _rand(rng, cls._HEX, 32)
+        sk_sid = 'S' + 'K' + _rand(rng, cls._HEX, 32)
+        hex_secret = _rand(rng, cls._HEX, 32)
+        alnum_31 = _rand(rng, cls._ALNUM, 31)
+        alnum_32 = _rand(rng, cls._ALNUM, 32)
+        alnum_33 = _rand(rng, cls._ALNUM, 33)
+        dashed = _rand(rng, cls._ALNUM, 16) + '-' + _rand(rng, cls._ALNUM, 15)
+        pairs = [
+            f'{ac_sid}:{hex_secret}',
+            f'{sk_sid}:{alnum_31}',
+            f'{sk_sid}:{alnum_32}',
+            f'{sk_sid}:{alnum_33}',
+            f'{sk_sid}:{dashed}',
+        ]
+        return pairs, hex_secret
+
+    @staticmethod
+    def _config_for_mode(mode: str) -> Config:
+        if mode == 'custom':
+            return Config(
+                replace_mode='custom', custom_replacement='CUSTOM_REDACTED', no_backup=True
+            )
+        return Config(replace_mode=mode, no_backup=True)
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    @pytest.mark.parametrize(
+        'case_idx',
+        [0, 1, 2, 3, 4],
+        ids=['ac_hex32', 'sk_alnum31', 'sk_alnum32', 'sk_alnum33', 'sk_dashed'],
+    )
+    def test_twilio_pairs_redacted_cleanly_across_modes(self, make_file, case_idx, mode):
+        pairs, _ = self._build_values()
+        pair = pairs[case_idx]
+        sid, secret = pair.split(':', 1)
+        path = make_file('a.py', f'creds = "{pair}"\n')
+        cfg = self._config_for_mode(mode)
+        findings = scan_file(path, config=cfg)
+        assert [f['full_value'] for f in findings] == [pair]
+        assert batch_replace_in_file(path, findings, cfg) == (1, 0)
+        text = Path(path).read_text(encoding='utf-8')
+        assert sid not in text
+        assert secret not in text
+        assert secret[:8] not in text and secret[-8:] not in text
+        expected_by_mode = {
+            'sentinel': 'creds = "REDACTED_BY_CREDACTOR"\n',
+            'mask': 'creds = "REDACTED_BY_CREDACTOR"\n',
+            'custom': 'creds = "CUSTOM_REDACTED"\n',
+            'env': 'creds = os.environ["TWILIO_API_KEY"]\n',
+        }
+        assert text == expected_by_mode[mode]
+        assert scan_file(path, config=cfg) == []
+
+    @pytest.mark.parametrize(
+        ('filename', 'var_name', 'template', 'expected_env_line'),
+        [
+            (
+                '.env',
+                'TWILIO_AUTH_TOKEN',
+                'TWILIO_AUTH_TOKEN={tok}\n',
+                'TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN}\n',
+            ),
+            (
+                'config.yaml',
+                'twilio_auth_token',
+                'twilio_auth_token: {tok}\n',
+                'twilio_auth_token: ${TWILIO_AUTH_TOKEN}\n',
+            ),
+            (
+                'settings.py',
+                'TWILIO_AUTH_TOKEN',
+                'TWILIO_AUTH_TOKEN = "{tok}"\n',
+                'TWILIO_AUTH_TOKEN = os.environ["TWILIO_AUTH_TOKEN"]\n',
+            ),
+        ],
+        ids=['dotenv', 'yaml', 'python'],
+    )
+    def test_twilio_auth_token_reported_and_redacted_across_formats(
+        self, make_file, filename, var_name, template, expected_env_line
+    ):
+        _, auth_token = self._build_values()
+        path = make_file(filename, template.format(tok=auth_token))
+        cfg = Config(replace_mode='env', no_backup=True)
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        assert findings[0]['type'] == f'variable:{var_name}'
+        assert findings[0]['full_value'] == auth_token
+        assert batch_replace_in_file(path, findings, cfg) == (1, 0)
+        text = Path(path).read_text(encoding='utf-8')
+        assert auth_token not in text
+        assert text == expected_env_line
+        assert scan_file(path, config=cfg) == []
+
+
+class TestUrlPasswordRescanClean:
+    """A URL holding a password and a token re-scans clean after a fix, in every scheme and mode."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    @staticmethod
+    def _token() -> str:
+        rng = random.Random(42)
+        return 'gh' + 'p_' + _rand(rng, TestUrlPasswordRescanClean._ALNUM, 36)
+
+    @pytest.mark.parametrize(
+        'scheme',
+        ['postgres', 'mysql', 'redis', 'amqp', 'mongodb+srv', 'https'],
+    )
+    @pytest.mark.parametrize('var_name', ['U', 'DATABASE_URL', 'REDIS_URL'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    def test_all_schemes_vars_and_modes_rescan_clean(self, make_file, scheme, var_name, mode):
+        tok = self._token()
+        pw = 'xK9mL2vQ7nR5pT8w'
+        url = f'{scheme}://app:{pw}@db.example.com/app?token={tok}'
+        path = make_file('a.py', f'{var_name} = "{url}"\n')
+
+        kwargs = {'no_backup': True, 'replace_mode': mode}
+        if mode == 'custom':
+            kwargs['custom_replacement'] = 'MYREPL'
+        cfg = Config(**kwargs)
+
+        findings = scan_file(path, config=cfg)
+        assert findings
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        assert tok not in after
+        assert pw not in after
+        assert 'db.example.com' in after
+        if mode == 'mask':
+            assert pw[:4] not in after
+            assert pw[-4:] not in after
+            assert cfg.mask_fallback >= 1
+
+        rescan_cfg = Config(custom_replacement='MYREPL') if mode == 'custom' else Config()
+        assert scan_file(path, config=rescan_cfg) == []
+
+        # Second fix pass must be a byte-for-byte no-op.
+        findings2 = scan_file(path, config=cfg)
+        assert findings2 == []
+        assert fix_all(findings2, os.path.dirname(path), cfg) == 0
+        assert Path(path).read_text(encoding='utf-8') == after
+
+    def test_mask_mode_sweeps_stray_copy_on_same_line_with_sentinel(self, make_file):
+        tok = self._token()
+        pw = 'xK9mL2vQ7nR5pT8w'
+        line = f'DB = "postgres://app:{pw}@db1.example.com/app?token={tok}"  # {pw}\n'
+        path = make_file('a.py', line)
+        cfg = Config(no_backup=True, replace_mode='mask')
+        findings = scan_file(path, config=cfg)
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        assert pw not in after
+        assert pw[:4] not in after
+        assert pw[-4:] not in after
+        assert 'db1.example.com' in after
+        assert after.endswith('# REDACTED_BY_CREDACTOR\n')
+        assert scan_file(path, config=Config()) == []
+
+    @pytest.mark.parametrize('var_name', ['U', 'DATABASE_URL'])
+    def test_allowlisted_url_password_next_to_token_rescans_clean(self, tmp_path, var_name):
+        from credactor.suppressions import AllowList
+
+        tok = self._token()
+        pw = 'allowlistedPw99'
+        (tmp_path / '.credactorignore').write_text(f'value:{pw}\n', encoding='utf-8')
+        path = tmp_path / 'a.py'
+        path.write_text(
+            f'{var_name} = "postgres://app:{pw}@db.example.com/app?token={tok}"\n',
+            encoding='utf-8',
+        )
+        allow = AllowList(str(tmp_path))
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(path), config=cfg, allowlist=allow)
+        assert len(findings) == 1
+        assert findings[0]['full_value'] == tok
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        after = path.read_text(encoding='utf-8')
+        assert tok not in after
+        assert pw in after
+        assert scan_file(str(path), config=Config(), allowlist=allow) == []
+
+
+class TestHiddenUrlPartRedactorRegression:
+    """interactive_review and redactor warnings mask a hidden password."""
+
+    @staticmethod
+    def _pw() -> str:
+        return 'X9kL' + 'm2PqR7vT'
+
+    @staticmethod
+    def _runs3(text: str) -> list[str]:
+        return [text[i : i + 3] for i in range(len(text) - 2)]
+
+    def test_interactive_review_hides_prefix_and_near_start(self, tmp_path, monkeypatch, capsys):
+        pw = self._pw()
+        app = str(tmp_path / 'app.py')
+        findings = [
+            {
+                'file': app,
+                'line': 1,
+                'type': 'pattern:connection string',
+                'severity': 'high',
+                'full_value': pw,
+                'value_preview': pw,
+                'raw': f'url = "postgres://u:{pw}@db/app"',
+                'no_sweep': True,
+            },
+            {
+                'file': app,
+                'line': 2,
+                'type': 'variable:token',
+                'severity': 'high',
+                'full_value': f'{pw}_suffix1',
+                'value_preview': f'{pw}_suffix1',
+                'raw': f'token = "{pw}_suffix1"',
+            },
+            {
+                'file': app,
+                'line': 3,
+                'type': 'variable:other',
+                'severity': 'high',
+                'full_value': f'zz{pw}_suffix2',
+                'value_preview': f'zz{pw}_suffix2',
+                'raw': f'other = "zz{pw}_suffix2"',
+            },
+        ]
+        monkeypatch.setattr('builtins.input', lambda *_a: 'n')
+        interactive_review(findings, str(tmp_path), Config(no_backup=True))
+        captured = capsys.readouterr()
+        assert '[REDACTED]' in captured.err
+        combined = captured.out + captured.err
+        for run in self._runs3(pw):
+            assert run not in combined
+        assert f'zz{pw[:2]}' not in combined
+
+    def test_interactive_review_dedup_preserves_hidden(self, tmp_path, monkeypatch, capsys):
+        pw = self._pw()
+        app = str(tmp_path / 'app.py')
+        part = _mk_finding(app, pw, ftype='pattern:connection string', line=1)
+        part['no_sweep'] = True
+        dup = _mk_finding(app, pw, ftype='variable:DB_PASS', line=1)
+        monkeypatch.setattr('builtins.input', lambda *_a: 'n')
+        interactive_review([part, dup], str(tmp_path), Config(no_backup=True))
+        captured = capsys.readouterr()
+        assert '[REDACTED]' in captured.err
+        combined = captured.out + captured.err
+        for run in self._runs3(pw):
+            assert run not in combined
+
+    def test_fix_all_stderr_warnings_mask_hidden_dir(self, tmp_path, capsys):
+        from credactor._log import configure as _configure_log
+
+        pw = self._pw()
+        tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        subdir = tmp_path / pw
+        subdir.mkdir()
+        extra = 'Hx7K' + 'q2Lm9Pz4Wr5'
+        app = subdir / 'app.py'
+        app.write_text(
+            f'DSN = "postgres://{tok}:{pw}@db.example.com/prod"\n'
+            f'api_key = "{extra}"\n'
+            f'print("{extra}")\n',
+            encoding='utf-8',
+        )
+        # 1) Stray-copy sweep warning
+        cfg = Config(no_backup=True)
+        findings = scan_file(str(app), config=cfg)
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        err1 = capsys.readouterr().err
+        assert 'value-global sweep' in err1
+        assert '[REDACTED]/app.py' in err1 or f'[REDACTED]{os.sep}app.py' in err1
+        for run in self._runs3(pw):
+            assert run not in err1
+
+        # 2) --verbose mask fallback warning (a non-plain token gets the sentinel and a debug line)
+        _configure_log(verbose=True)
+        app2 = subdir / 'mask_fallback.py'
+        non_plain = 'a!b@c#d$e1'
+        app2.write_text(f'pw = "{pw}"\nkey = "{non_plain}"\n', encoding='utf-8')
+        f_mask = [
+            {
+                'file': str(app2),
+                'line': 1,
+                'type': 'pattern:connection string',
+                'severity': 'high',
+                'full_value': pw,
+                'value_preview': pw,
+                'raw': f'pw = "{pw}"',
+                'no_sweep': True,
+            },
+            {
+                'file': str(app2),
+                'line': 2,
+                'type': 'variable:key',
+                'severity': 'high',
+                'full_value': non_plain,
+                'value_preview': non_plain,
+                'raw': f'key = "{non_plain}"',
+            },
+        ]
+        cfg_mask = Config(no_backup=True, replace_mode='mask')
+        fix_all(f_mask, str(tmp_path), cfg_mask)
+        err2 = capsys.readouterr().err
+        assert 'mask not applied' in err2
+        assert '[REDACTED]' in err2
+        for run in self._runs3(pw):
+            assert run not in err2
+
+        # 3) Value no longer found warning
+        _configure_log(verbose=False)
+        fix_all(f_mask[:1], str(tmp_path), Config(no_backup=True))
+        err3 = capsys.readouterr().err
+        assert 'Value no longer found' in err3
+        assert '[REDACTED]' in err3
+        for run in self._runs3(pw):
+            assert run not in err3
+
+        # 4) Unreadable file warning during fix_all
+        ghost = subdir / 'missing.py'
+        f_ghost = [
+            {
+                'file': str(ghost),
+                'line': 1,
+                'type': 'pattern:connection string',
+                'severity': 'high',
+                'full_value': pw,
+                'value_preview': pw,
+                'raw': f'key = "{pw}"',
+                'no_sweep': True,
+            }
+        ]
+        fix_all(f_ghost, str(tmp_path), Config(no_backup=True))
+        err4 = capsys.readouterr().err
+        assert 'Cannot read' in err4
+        assert '[REDACTED]' in err4
+        for run in self._runs3(pw):
+            assert run not in err4
+
+
+class TestShellAndEnvSingleQuoteEnvMode:
+    """Env-mode replacements inside single quotes in shell and dotenv files."""
+
+    @staticmethod
+    def _build_tokens() -> dict[str, str]:
+        rng = random.Random(202604)
+        alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+        hexchars = '0123456789abcdef'
+        return {
+            'vault': 'hv' + 's.' + ''.join(rng.choices(alnum, k=96)),
+            'groq_sq': 'gs' + 'k_' + ''.join(rng.choices(alnum, k=52)),
+            'groq_dq': 'gs' + 'k_' + ''.join(rng.choices(alnum, k=52)),
+            'databricks': 'da' + 'pi' + ''.join(rng.choices(hexchars, k=32)),
+            'vercel': 'vc' + 'p_' + ''.join(rng.choices(alnum, k=56)),
+            'github': 'gh' + 'p_' + ''.join(rng.choices(alnum, k=36)),
+        }
+
+    @staticmethod
+    def _fixture_text(tokens: dict[str, str]) -> str:
+        return (
+            f"export SETTING='{tokens['vault']}'\n"
+            f"TOKEN='{tokens['groq_sq']}'\n"
+            f'SETTING2="{tokens["groq_dq"]}"\n'
+            f'SETTING3={tokens["databricks"]}\n'
+            f"SETTING4='{tokens['vercel']}'\n"
+            f"HEADER='Bearer {tokens['github']}'\n"
+        )
+
+    @staticmethod
+    def _expected_text() -> str:
+        return (
+            'export SETTING="${VAULT_TOKEN}"\n'
+            'TOKEN="${GROQ_API_KEY}"\n'
+            'SETTING2="${GROQ_API_KEY}"\n'
+            'SETTING3=${DATABRICKS_TOKEN}\n'
+            'SETTING4="${VERCEL_TOKEN}"\n'
+            "HEADER='Bearer REDACTED_BY_CREDACTOR'\n"
+        )
+
+    @pytest.mark.parametrize('filename', ['deploy.sh', 'setup.bash', '.env', '.env.local'])
+    def test_single_quoted_env_replacements_and_rescan(self, tmp_path, filename):
+        tokens = self._build_tokens()
+        path = tmp_path / filename
+        path.write_text(self._fixture_text(tokens), encoding='utf-8')
+
+        cfg = Config(no_backup=True, replace_mode='env')
+        findings = scan_file(str(path), config=cfg)
+        assert len(findings) == 6
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+
+        after = path.read_text(encoding='utf-8')
+        assert after == self._expected_text()
+        assert "'${" not in after
+        for secret in tokens.values():
+            assert secret not in after
+            for i in range(0, len(secret) - 7, 4):
+                assert secret[i : i + 8] not in after
+        assert scan_file(str(path), config=Config()) == []
+
+    # On Windows, bash can be the WSL launcher with no Linux installed.
+    @pytest.mark.skipif(
+        sys.platform == 'win32' or shutil.which('bash') is None, reason='bash not available'
+    )
+    def test_rewritten_shell_and_env_parse_and_expand_in_bash(self, tmp_path):
+        tokens = self._build_tokens()
+        sh_path = tmp_path / 'deploy.sh'
+        env_path = tmp_path / '.env'
+        sh_path.write_text(self._fixture_text(tokens), encoding='utf-8')
+        env_path.write_text(self._fixture_text(tokens), encoding='utf-8')
+
+        cfg = Config(no_backup=True, replace_mode='env')
+        for path in (sh_path, env_path):
+            findings = scan_file(str(path), config=cfg)
+            assert len(findings) == 6
+            assert fix_all(findings, str(tmp_path), cfg) == 0
+
+        for path in (sh_path, env_path):
+            syntax = subprocess.run(
+                ['bash', '-n', str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert syntax.returncode == 0, syntax.stderr
+
+        expanded = subprocess.run(
+            [
+                'bash',
+                '-c',
+                'VAULT_TOKEN=expanded_ok; source "$1"; printf "%s" "$SETTING"',
+                '_',
+                str(sh_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert expanded.returncode == 0, expanded.stderr
+        assert expanded.stdout == 'expanded_ok'
+
+    def test_quote_edge_cases_in_shell_env_mode(self, tmp_path):
+        tokens = self._build_tokens()
+        path = tmp_path / 'edge.sh'
+        path.write_text(
+            f"echo \\' ; SETTING='{tokens['vault']}'\n"
+            f"MSG=\"don't\" ; SETTING4='{tokens['vercel']}'\n"
+            f"NOTE='literal\\' ; TOKEN='{tokens['groq_sq']}'\n"
+            f'HDR="Bearer \'{tokens["github"]}\'"\n',
+            encoding='utf-8',
+        )
+
+        cfg = Config(no_backup=True, replace_mode='env')
+        findings = scan_file(str(path), config=cfg)
+        assert len(findings) == 4
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+
+        after = path.read_text(encoding='utf-8')
+        assert after == (
+            'echo \\\' ; SETTING="${VAULT_TOKEN}"\n'
+            'MSG="don\'t" ; SETTING4="${VERCEL_TOKEN}"\n'
+            'NOTE=\'literal\\\' ; TOKEN="${GROQ_API_KEY}"\n'
+            'HDR="Bearer \'${GITHUB_TOKEN}\'"\n'
+        )
+        assert scan_file(str(path), config=Config()) == []
+
+    def test_shell_and_env_file_matcher(self):
+        from credactor.redactor import _is_shell_or_env_file
+
+        for matched in (
+            'deploy.sh',
+            'DEPLOY.SH',
+            'init.bash',
+            'app.env',
+            '.env',
+            'env',
+            '.env.local',
+            '.env-production',
+            'config/.ENV.staging',
+        ):
+            assert _is_shell_or_env_file(matched)
+        for unmatched in ('config.yaml', 'app.py', 'settings.ini', 'dotenv.txt'):
+            assert not _is_shell_or_env_file(unmatched)
+
+    def test_non_shell_file_keeps_single_quoted_placeholder(self, tmp_path):
+        tokens = self._build_tokens()
+        path = tmp_path / 'config.yaml'
+        path.write_text(f"token: '{tokens['vault']}'\n", encoding='utf-8')
+
+        cfg = Config(no_backup=True, replace_mode='env')
+        findings = scan_file(str(path), config=cfg)
+        assert len(findings) == 1
+        assert fix_all(findings, str(tmp_path), cfg) == 0
+        assert path.read_text(encoding='utf-8') == "token: '${VAULT_TOKEN}'\n"
+
+
+class TestUserlessAndLongUrlRedaction:
+    """Userless connection strings and long URLs with query secrets redact cleanly
+    across all replace modes and re-scan empty."""
+
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    @staticmethod
+    def _token() -> str:
+        rng = random.Random(73)
+        return 'gh' + 'p_' + _rand(rng, TestUserlessAndLongUrlRedaction._ALNUM, 36)
+
+    @staticmethod
+    def _password() -> str:
+        return 'xK9mL2' + 'vQ7nR5pT8w'
+
+    @staticmethod
+    def _client_secret() -> str:
+        return 'Zt4Yw7' + 'Vu1Ts8Rq5Po2Nm9Lk6Jh3Gf0'
+
+    @staticmethod
+    def _cfg(mode: str) -> tuple[Config, Config]:
+        kwargs: dict[str, object] = {'no_backup': True, 'replace_mode': mode}
+        if mode == 'custom':
+            kwargs['custom_replacement'] = 'MYREPL'
+        cfg = Config(**kwargs)  # type: ignore[arg-type]
+        rescan_cfg = Config(custom_replacement='MYREPL') if mode == 'custom' else Config()
+        return cfg, rescan_cfg
+
+    @pytest.mark.parametrize(
+        'scheme',
+        ['postgres', 'mysql', 'redis', 'amqp', 'mongodb+srv', 'https'],
+    )
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    def test_userless_url_all_schemes_and_modes_rescan_clean(self, make_file, scheme, mode):
+        tok = self._token()
+        pw = self._password()
+        path = make_file(
+            'a.py',
+            f'U = "{scheme}://:{pw}@host.example.com:6379/app?key={tok}"\n',
+        )
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([pw, tok])
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        assert tok not in after
+        assert pw not in after
+        assert 'host.example.com' in after
+        expected_pw = 'MYREPL' if mode == 'custom' else 'REDACTED_BY_CREDACTOR'
+        assert f'{scheme}://:{expected_pw}@host.example.com:6379/app?key=' in after
+        for i in range(len(pw) - 2):
+            assert pw[i : i + 3] not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    def test_userless_url_password_repeated_earlier_keeps_colon_and_at(self, make_file, mode):
+        tok = self._token()
+        pw = self._password()
+        path = make_file(
+            'a.py',
+            f'note = "{pw}"; U = "redis://:{pw}@cache.example.com:6379/0?key={tok}"\n',
+        )
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([f':{pw}@', tok])
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        expected_pw = ':MYREPL@' if mode == 'custom' else ':REDACTED_BY_CREDACTOR@'
+        assert f'redis://{expected_pw}cache.example.com:6379/0?key=' in after
+        assert tok not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('weak_pw', ['secret', 'xy', 'admin1'])
+    @pytest.mark.parametrize('var_name', ['U', 'REDIS_URL'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    def test_userless_url_weak_password_with_token_rescans_clean(
+        self, make_file, weak_pw, var_name, mode
+    ):
+        tok = self._token()
+        path = make_file(
+            'a.py',
+            f'{var_name} = "redis://:{weak_pw}@cache.example.com:6379/0?key={tok}"\n',
+        )
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([f':{weak_pw}@', tok])
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        expected_pw = ':MYREPL@' if mode == 'custom' else ':REDACTED_BY_CREDACTOR@'
+        assert f'redis://{expected_pw}cache.example.com:6379/0?key=' in after
+        assert f':{weak_pw}@' not in after
+        assert tok not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('position', ['past_256', 'straddles_256'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'custom', 'mask'])
+    def test_long_token_url_client_secret_replaced_across_all_modes(
+        self, make_file, position, mode
+    ):
+        tok = self._token()
+        pw = self._password()
+        cs = self._client_secret()
+        prefix = f'https://svc:{pw}@api.example.com/v1?token={tok}&pad='
+        at_pos = prefix.index('@')
+        used_after_at = len(prefix) - (at_pos + 1)
+        if position == 'past_256':
+            pad_len = max(1, 270 - used_after_at)
+        else:
+            pad_len = max(1, 250 - used_after_at - len('&client_secret='))
+        url = f'{prefix}{"a" * pad_len}&client_secret={cs}'
+        val_offset = url.index(cs) - (at_pos + 1)
+        if position == 'past_256':
+            assert url.index('client_secret=') - (at_pos + 1) > 256
+        else:
+            assert val_offset < 256 < val_offset + len(cs)
+
+        path = make_file('a.py', f'ENDPOINT = "{url}"\n')
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([pw, tok, cs])
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        expected_part = 'MYREPL' if mode == 'custom' else 'REDACTED_BY_CREDACTOR'
+        assert tok not in after
+        assert pw not in after
+        assert cs not in after
+        assert f'&client_secret={expected_part}"' in after
+        for i in range(len(cs) - 2):
+            assert cs[i : i + 3] not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_digits_slash_postgres_password_redacted_all_modes_ci_clean(self, make_file, mode):
+        from credactor.cli import main
+
+        pw = '2024/' + 'aB3cD6eF' + '9gH2jK5m'
+        path = make_file('a.py', f'DB = "postgres://admin:{pw}@db.example.com/app"\n')
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        assert pw in findings[0]['full_value']
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        if mode == 'env':
+            assert after == 'DB = os.environ["CONNECTION_STRING"]\n'
+        elif mode == 'custom':
+            assert after == 'DB = "MYREPL"\n'
+        else:
+            assert after == 'DB = "REDACTED_BY_CREDACTOR"\n'
+        assert pw not in after
+        assert '2024/' not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+        ci_args = ['--ci', '--no-color']
+        if mode == 'custom':
+            ci_args.extend(['--replacement', 'MYREPL'])
+        ci_args.append(os.path.dirname(path))
+        with pytest.raises(SystemExit) as exc:
+            main(ci_args)
+        assert exc.value.code == 0
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_digits_slash_userless_redis_redacted_all_modes_ci_clean(self, make_file, mode):
+        from credactor.cli import main
+
+        pw = '7/' + 'xK9mL2vQ' + '7nR5pT8w'
+        tok = self._token()
+        path = make_file('a.py', f'U = "redis://:{pw}@host:6379/0?key={tok}"\n')
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert sorted(f['full_value'] for f in findings) == sorted([pw, tok])
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        expected_pw = 'MYREPL' if mode == 'custom' else 'REDACTED_BY_CREDACTOR'
+        assert f'redis://:{expected_pw}@host:6379/0?key=' in after
+        assert pw not in after
+        assert '7/' not in after
+        assert tok not in after
+        for i in range(len(pw) - 2):
+            assert pw[i : i + 3] not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+        ci_args = ['--ci', '--no-color']
+        if mode == 'custom':
+            ci_args.extend(['--replacement', 'MYREPL'])
+        ci_args.append(os.path.dirname(path))
+        with pytest.raises(SystemExit) as exc:
+            main(ci_args)
+        assert exc.value.code == 0
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_userless_dollar_prefixed_redis_password_redacted_all_modes(self, make_file, mode):
+        from credactor.cli import main
+
+        pw = '$' + 'Xk9mL2vQ' + '7nR5pT8w'
+        path = make_file('a.py', f'U = "redis://:{pw}@host:6379/0"\n')
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        assert pw in findings[0]['full_value']
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        assert pw not in after
+        for i in range(len(pw) - 2):
+            assert pw[i : i + 3] not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+        ci_args = ['--ci', '--no-color']
+        if mode == 'custom':
+            ci_args.extend(['--replacement', 'MYREPL'])
+        ci_args.append(os.path.dirname(path))
+        with pytest.raises(SystemExit) as exc:
+            main(ci_args)
+        assert exc.value.code == 0
+
+
+def _assert_no_secret_tail(after: str, token: str, start_col: int, mode: str) -> None:
+    """Verify the token and its straddling tail were completely removed."""
+    from credactor.scanner import _MAX_LINE_LENGTH
+
+    assert token not in after
+    tail = token[_MAX_LINE_LENGTH - start_col :]
+    if mode == 'mask':
+        core = token.rstrip('=')
+        mid = core[4:-4]
+        assert mid not in after
+        assert mid[len(mid) // 2 :] not in after
+        if len(tail) > 8:
+            assert tail[:-4] not in after
+    else:
+        assert tail not in after
+        assert token[len(token) // 2 :] not in after
+
+
+class TestLineCapStraddlingRedaction:
+    """Tokens straddling column 4096 replace cleanly across all replace modes."""
+
+    @staticmethod
+    def _cfg(mode: str) -> tuple[Config, Config]:
+        kwargs: dict[str, object] = {'no_backup': True, 'replace_mode': mode}
+        if mode == 'custom':
+            kwargs['custom_replacement'] = 'MYREPL'
+        cfg = Config(**kwargs)  # type: ignore[arg-type]
+        rescan_cfg = Config(custom_replacement='MYREPL') if mode == 'custom' else Config()
+        return cfg, rescan_cfg
+
+    @pytest.mark.parametrize(
+        ('label', 'inline_prefix', 'token'),
+        DETERMINISTIC_STRADDLE_SAMPLES,
+        ids=[row[0] for row in DETERMINISTIC_STRADDLE_SAMPLES],
+    )
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_every_deterministic_vendor_rule_straddling_cap_redacts_all_modes(
+        self, make_file, label, inline_prefix, token, mode
+    ):
+        from credactor.scanner import _MAX_LINE_LENGTH
+
+        start_col = _MAX_LINE_LENGTH - max(1, len(token) // 2)
+        assert start_col < _MAX_LINE_LENGTH < start_col + len(token)
+        path = make_file('straddle.py', place_at_column(start_col, inline_prefix, token))
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1, (label, mode, findings)
+        assert findings[0]['full_value'] == token
+
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+
+        after = Path(path).read_text(encoding='utf-8')
+        _assert_no_secret_tail(after, token, start_col, mode)
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize(
+        ('case_id', 'token', 'chars_before_cap'),
+        SPECIFIC_STRADDLE_CASES,
+        ids=[row[0] for row in SPECIFIC_STRADDLE_CASES],
+    )
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_specific_long_shapes_straddling_cap_redact_all_modes(
+        self, make_file, case_id, token, chars_before_cap, mode
+    ):
+        from credactor.scanner import _MAX_LINE_LENGTH
+
+        start_col = _MAX_LINE_LENGTH - chars_before_cap
+        assert start_col < _MAX_LINE_LENGTH < start_col + len(token)
+        path = make_file('long_shape.py', place_at_column(start_col, '', token))
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1, (case_id, mode, findings)
+        assert findings[0]['full_value'] == token
+
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+
+        after = Path(path).read_text(encoding='utf-8')
+        _assert_no_secret_tail(after, token, start_col, mode)
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_straddling_openai_in_triple_quoted_string_redacts_clean(self, make_file, mode):
+        from credactor.scanner import _MAX_LINE_LENGTH
+
+        rng = random.Random(2026121713)
+        token = 'sk-' + 'proj-' + cap_rand(rng, CAP_ALNUM, 100)
+        start_col = _MAX_LINE_LENGTH - 60
+        body_line = ' ' * start_col + token + '\n'
+        path = make_file('doc.py', f'DOC = """\n{body_line}"""\n')
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        assert findings[0]['full_value'] == token
+
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+
+        after = Path(path).read_text(encoding='utf-8')
+        _assert_no_secret_tail(after, token, start_col, mode)
+        assert scan_file(path, config=rescan_cfg) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_long_quoted_json_assignment_crossing_overlap_redacts_all_modes(self, make_file, mode):
+        from credactor.cli import main
+
+        rng = random.Random(2026121720)
+        secret = cap_rand(rng, CAP_B64, 1200)
+        line = '{"pad":"' + 'x' * 3990 + '","client_secret":"' + secret + '"}\n'
+        path = make_file('payload.json', line)
+        cfg, rescan_cfg = self._cfg(mode)
+        cfg.scan_json = True
+        rescan_cfg.scan_json = True
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        assert findings[0]['type'] == 'variable:client_secret'
+        assert findings[0]['full_value'] == secret
+
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        for i in range(0, len(secret) - 11, 12):
+            assert secret[i : i + 12] not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+        ci_args = ['--ci', '--no-color', '--scan-json']
+        if mode == 'custom':
+            ci_args.extend(['--replacement', 'MYREPL'])
+        ci_args.append(os.path.dirname(path))
+        with pytest.raises(SystemExit) as exc:
+            main(ci_args)
+        assert exc.value.code == 0
+
+    def test_long_quoted_json_assignment_cli_fix_all_and_ci(self, make_file):
+        from credactor.cli import main
+
+        rng = random.Random(2026121722)
+        secret = cap_rand(rng, CAP_B64, 1200)
+        line = '{"pad":"' + 'x' * 3990 + '","client_secret":"' + secret + '"}\n'
+        path = make_file('payload.json', line)
+        root = os.path.dirname(path)
+
+        with pytest.raises(SystemExit) as exc:
+            main(['--fix-all', '--yes', '--no-backup', '--no-color', '--scan-json', root])
+        assert exc.value.code == 0
+
+        after = Path(path).read_text(encoding='utf-8')
+        for i in range(0, len(secret) - 11, 12):
+            assert secret[i : i + 12] not in after
+
+        with pytest.raises(SystemExit) as ci_exc:
+            main(['--ci', '--no-color', '--scan-json', root])
+        assert ci_exc.value.code == 0
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
+    def test_long_jwt_with_second_dot_past_overlap_redacts_all_modes(self, make_file, mode):
+        from credactor.cli import main
+
+        rng = random.Random(2026121721)
+        jwt = (
+            'eyJ'
+            + cap_rand(rng, CAP_ALNUM_DASH, 50)
+            + '.'
+            + cap_rand(rng, CAP_ALNUM_DASH, 1150)
+            + '.'
+            + cap_rand(rng, CAP_ALNUM_DASH, 400)
+        )
+        start_col = 4000
+        path = make_file('auth.py', place_at_column(start_col, '', jwt))
+        cfg, rescan_cfg = self._cfg(mode)
+
+        findings = scan_file(path, config=cfg)
+        assert len(findings) == 1
+        assert findings[0]['type'] == 'pattern:JWT token'
+        assert findings[0]['full_value'] == jwt
+
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        _assert_no_secret_tail(after, jwt, start_col, mode)
+        for i in range(0, len(jwt) - 11, 12):
+            assert jwt[i : i + 12] not in after
+        assert scan_file(path, config=rescan_cfg) == []
+
+        ci_args = ['--ci', '--no-color']
+        if mode == 'custom':
+            ci_args.extend(['--replacement', 'MYREPL'])
+        ci_args.append(os.path.dirname(path))
+        with pytest.raises(SystemExit) as exc:
+            main(ci_args)
+        assert exc.value.code == 0
+
+
+class TestIngestedSubspanResolution:
+    """Ingested findings whose span sits inside a replaced native match on the
+    same line resolve without false stale-report warnings or leftover secrets."""
+
+    _HEX = '0123456789abcdef'
+    _ALNUM = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+    @classmethod
+    def _twilio_pair(cls, seed: int = 101) -> tuple[str, str, str]:
+        rng = random.Random(seed)
+        sid = 'S' + 'K' + _rand(rng, cls._HEX, 32)
+        secret = _rand(rng, cls._ALNUM, 32)
+        return sid, secret, f'{sid}:{secret}'
+
+    @staticmethod
+    def _not_found_warnings(caplog) -> list[str]:
+        return [
+            r.getMessage() for r in caplog.records if 'Reported value not found' in r.getMessage()
+        ]
+
+    @pytest.mark.parametrize('order', ['native_first', 'external_first'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_native_pair_and_ingested_sid_same_line(self, make_file, credactor_caplog, order, mode):
+        sid, secret, pair = self._twilio_pair(101)
+        path = make_file('twilio.py', f'TWILIO_CRED = "{pair}"\n')
+        native = _mk_finding(path, pair, ftype='pattern:Twilio API key', line=1)
+        external = _mk_finding(path, sid, ftype='external:gitleaks:twilio-api-key', line=1)
+        findings = [native, external] if order == 'native_first' else [external, native]
+
+        cfg = Config(no_backup=True, replace_mode=mode)
+        unresolved = fix_all(findings, os.path.dirname(path), cfg)
+
+        assert unresolved == 0
+        assert self._not_found_warnings(credactor_caplog) == []
+        after = Path(path).read_text(encoding='utf-8')
+        assert sid not in after
+        assert secret not in after
+        for i in range(len(secret) - 2):
+            assert secret[i : i + 3] not in after
+        assert after == 'TWILIO_CRED = "REDACTED_BY_CREDACTOR"\n'
+        if mode == 'mask':
+            assert cfg.mask_masked == 0
+            assert cfg.mask_fallback == 1
+        assert scan_file(path, config=Config()) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_cli_gitleaks_twilio_subspan_exits_zero(
+        self, tmp_path, monkeypatch, credactor_caplog, capsys, mode
+    ):
+        from credactor.cli import main
+
+        sid, secret, pair = self._twilio_pair(102)
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        src = repo / 'app.py'
+        src.write_text(f'TWILIO_CRED = "{pair}"\n', encoding='utf-8')
+
+        report = tmp_path / 'gitleaks.json'
+        report.write_text(
+            json.dumps(
+                [
+                    {
+                        'RuleID': 'twilio-api-key',
+                        'File': 'app.py',
+                        'StartLine': 1,
+                        'Secret': sid,
+                        'Match': sid,
+                    }
+                ]
+            ),
+            encoding='utf-8',
+        )
+
+        argv = ['--fix-all', '--yes', '--no-backup', '--from-gitleaks', str(report)]
+        if mode == 'mask':
+            argv += ['--replace-with', 'mask']
+            monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+            monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
+            monkeypatch.setattr('builtins.input', lambda *_a: 'y')
+        argv.append(str(repo))
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(argv)
+
+        assert exc_info.value.code == 0
+        err = capsys.readouterr().err
+        assert 'Reported value not found' not in err
+        assert self._not_found_warnings(credactor_caplog) == []
+        after = src.read_text(encoding='utf-8')
+        assert sid not in after
+        assert secret not in after
+        for i in range(len(secret) - 2):
+            assert secret[i : i + 3] not in after
+        assert scan_file(str(src), config=Config()) == []
+
+    @pytest.mark.parametrize('layout', ['pair_first', 'sid_first'])
+    @pytest.mark.parametrize('order', ['native_first', 'external_first'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_same_line_with_pair_and_standalone_sid_removes_both(
+        self, make_file, credactor_caplog, layout, order, mode
+    ):
+        sid, secret, pair = self._twilio_pair(103)
+        if layout == 'pair_first':
+            line = f'pair = "{pair}"; backup = "{sid}"\n'
+        else:
+            line = f'backup = "{sid}"; pair = "{pair}"\n'
+        path = make_file('both.py', line)
+        native = _mk_finding(path, pair, ftype='pattern:Twilio API key', line=1)
+        external = _mk_finding(path, sid, ftype='external:gitleaks:twilio-api-key', line=1)
+        findings = [native, external] if order == 'native_first' else [external, native]
+
+        cfg = Config(no_backup=True, replace_mode=mode)
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+
+        assert replaced == 2
+        assert failed == 0
+        assert self._not_found_warnings(credactor_caplog) == []
+        after = Path(path).read_text(encoding='utf-8')
+        assert sid not in after
+        assert secret not in after
+        for i in range(len(secret) - 2):
+            assert secret[i : i + 3] not in after
+        if mode == 'sentinel':
+            for i in range(len(sid) - 2):
+                assert sid[i : i + 3] not in after
+        assert scan_file(path, config=Config()) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_stray_copy_of_ingested_subspan_on_other_line_is_swept(
+        self, make_file, credactor_caplog, mode
+    ):
+        sid, secret, pair = self._twilio_pair(104)
+        path = make_file(
+            'stray.py',
+            f'TWILIO_CRED = "{pair}"\nBACKUP_SID = "{sid}"\n',
+        )
+        findings = [
+            _mk_finding(path, pair, ftype='pattern:Twilio API key', line=1),
+            _mk_finding(path, sid, ftype='external:gitleaks:twilio-api-key', line=1),
+        ]
+
+        cfg = Config(no_backup=True, replace_mode=mode)
+        unresolved = fix_all(findings, os.path.dirname(path), cfg)
+
+        assert unresolved == 0
+        assert self._not_found_warnings(credactor_caplog) == []
+        after = Path(path).read_text(encoding='utf-8')
+        assert sid not in after
+        assert secret not in after
+        assert scan_file(path, config=Config()) == []
+
+    def test_stale_ingested_finding_not_in_line_still_warns_and_fails(
+        self, make_file, credactor_caplog
+    ):
+        _, _, pair = self._twilio_pair(105)
+        stale_sid, _, _ = self._twilio_pair(205)
+        path = make_file('stale.py', f'TWILIO_CRED = "{pair}"\n')
+        findings = [
+            _mk_finding(path, pair, ftype='pattern:Twilio API key', line=1),
+            _mk_finding(path, stale_sid, ftype='external:gitleaks:twilio-api-key', line=1),
+        ]
+
+        cfg = Config(no_backup=True)
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+
+        assert replaced == 1
+        assert failed == 1
+        assert len(self._not_found_warnings(credactor_caplog)) == 1
+
+    def test_stale_ingested_finding_outside_replaced_native_span_still_warns_and_fails(
+        self, make_file, credactor_caplog
+    ):
+        _, _, pair = self._twilio_pair(106)
+        other_sid, _, _ = self._twilio_pair(206)
+        path = make_file('outside.py', f'TWILIO_CRED = "{pair}"; OTHER = "{other_sid}"\n')
+        findings = [
+            _mk_finding(path, pair, ftype='pattern:Twilio API key', line=1),
+            _mk_finding(path, other_sid, ftype='external:gitleaks:twilio-api-key', line=1),
+            _mk_finding(path, other_sid, ftype='external:gitleaks:twilio-api-key', line=1),
+        ]
+
+        cfg = Config(no_backup=True)
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+
+        assert replaced == 2
+        assert failed == 1
+        assert len(self._not_found_warnings(credactor_caplog)) == 1
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_word_embedded_copy_after_native_replacement_is_refused(
+        self, make_file, credactor_caplog, mode
+    ):
+        sid, secret, pair = self._twilio_pair(107)
+        path = make_file('embedded.py', f'TW = "{pair}"  # see x{sid}\n')
+        findings = [
+            _mk_finding(path, pair, ftype='pattern:Twilio API key', line=1),
+            _mk_finding(path, sid, ftype='external:gitleaks:twilio-api-key', line=1),
+        ]
+
+        cfg = Config(no_backup=True, replace_mode=mode)
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+
+        assert (replaced, failed) == (1, 1)
+        warnings = [r.getMessage() for r in credactor_caplog.records]
+        assert any('appears only inside a longer word' in msg for msg in warnings)
+        after = Path(path).read_text(encoding='utf-8')
+        assert secret not in after
+        assert f'# see x{sid}\n' in after
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_cli_word_embedded_copy_after_native_replacement_exits_one(
+        self, tmp_path, monkeypatch, credactor_caplog, capsys, mode
+    ):
+        from credactor.cli import main
+
+        sid, secret, pair = self._twilio_pair(108)
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        src = repo / 'app.py'
+        src.write_text(f'TW = "{pair}"  # see x{sid}\n', encoding='utf-8')
+
+        report = tmp_path / 'gitleaks.json'
+        report.write_text(
+            json.dumps(
+                [
+                    {
+                        'RuleID': 'twilio-api-key',
+                        'File': 'app.py',
+                        'StartLine': 1,
+                        'Secret': sid,
+                        'Match': sid,
+                    }
+                ]
+            ),
+            encoding='utf-8',
+        )
+
+        argv = ['--fix-all', '--yes', '--no-backup', '--from-gitleaks', str(report)]
+        if mode == 'mask':
+            argv += ['--replace-with', 'mask']
+            monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+            monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
+            monkeypatch.setattr(sys.stderr, 'isatty', lambda: True)
+            monkeypatch.setattr('builtins.input', lambda *_a: 'y')
+        argv.append(str(repo))
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(argv)
+
+        assert exc_info.value.code == 1
+        err = capsys.readouterr().err
+        warnings = [r.getMessage() for r in credactor_caplog.records]
+        assert 'appears only inside a longer word' in err or any(
+            'appears only inside a longer word' in msg for msg in warnings
+        )
+        after = src.read_text(encoding='utf-8')
+        assert secret not in after
+        assert f'# see x{sid}\n' in after
+
+    @pytest.mark.parametrize('order', ['native_first', 'external_first'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_wider_external_covering_narrower_native_resolves_cleanly(
+        self, make_file, credactor_caplog, order, mode
+    ):
+        rng = random.Random(109)
+        gh_tok = 'gh' + 'p_' + _rand(rng, self._ALNUM, 36)
+        wider = f'prefix_{gh_tok}_suffix'
+        path = make_file('wider.py', f'TOKEN = "{wider}"\n')
+        native = _mk_finding(path, gh_tok, ftype='pattern:GitHub token', line=1)
+        external = _mk_finding(path, wider, ftype='external:gitleaks:generic-api-key', line=1)
+        findings = [native, external] if order == 'native_first' else [external, native]
+
+        cfg = Config(no_backup=True, replace_mode=mode)
+        unresolved = fix_all(findings, os.path.dirname(path), cfg)
+
+        assert unresolved == 0
+        warnings = [r.getMessage() for r in credactor_caplog.records]
+        assert not any('Value no longer found' in msg for msg in warnings)
+        assert self._not_found_warnings(credactor_caplog) == []
+        after = Path(path).read_text(encoding='utf-8')
+        assert gh_tok not in after
+        assert wider not in after
+        assert scan_file(path, config=Config()) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'mask'])
+    def test_cli_wider_external_covering_narrower_native_exits_zero(
+        self, tmp_path, monkeypatch, credactor_caplog, capsys, mode
+    ):
+        from credactor.cli import main
+
+        rng = random.Random(110)
+        gh_tok = 'gh' + 'p_' + _rand(rng, self._ALNUM, 36)
+        wider = f'prefix:{gh_tok}:suffix'
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        src = repo / 'app.py'
+        src.write_text(f'TOKEN = "{wider}"\n', encoding='utf-8')
+
+        report = tmp_path / 'gitleaks.json'
+        report.write_text(
+            json.dumps(
+                [
+                    {
+                        'RuleID': 'generic-api-key',
+                        'File': 'app.py',
+                        'StartLine': 1,
+                        'Secret': wider,
+                        'Match': wider,
+                    }
+                ]
+            ),
+            encoding='utf-8',
+        )
+
+        argv = ['--fix-all', '--yes', '--no-backup', '--from-gitleaks', str(report)]
+        if mode == 'mask':
+            argv += ['--replace-with', 'mask']
+            monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+            monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
+            monkeypatch.setattr(sys.stderr, 'isatty', lambda: True)
+            monkeypatch.setattr('builtins.input', lambda *_a: 'y')
+        argv.append(str(repo))
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(argv)
+
+        assert exc_info.value.code == 0
+        err = capsys.readouterr().err
+        warnings = [r.getMessage() for r in credactor_caplog.records]
+        assert 'Value no longer found' not in err
+        assert 'Reported value not found' not in err
+        assert not any('Value no longer found' in msg for msg in warnings)
+        assert self._not_found_warnings(credactor_caplog) == []
+        after = src.read_text(encoding='utf-8')
+        assert gh_tok not in after
+        assert wider not in after
+        assert scan_file(str(src), config=Config()) == []
+
+
+class TestBacktickQuotedRedaction:
+    """Backtick-quoted literals in Go and JS keep their backticks after redaction."""
+
+    @staticmethod
+    def _synthetic_tokens(seed: int) -> tuple[str, str]:
+        rng = random.Random(seed)
+        alphabet = string.ascii_letters + string.digits
+        plain = ''.join(rng.choice(alphabet) for _ in range(30))
+        ghp = 'gh' + 'p_' + ''.join(rng.choice(alphabet) for _ in range(36))
+        return plain, ghp
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'mask', 'env'])
+    def test_go_and_js_backtick_assignments_keep_backticks_and_valid_syntax(
+        self, make_file, credactor_caplog, mode
+    ):
+        plain, ghp = self._synthetic_tokens(2026121803)
+        go_path = make_file(
+            'main.go',
+            f'package main\n\nvar apiToken = `{plain}`\nvar ghKey = `{ghp}`\n',
+        )
+        js_path = make_file(
+            'app.js',
+            f'const apiToken = `{plain}`;\nconst ghKey = `{ghp}`;\n',
+        )
+        root = os.path.dirname(go_path)
+
+        findings = scan_file(go_path, config=Config(no_color=True)) + scan_file(
+            js_path, config=Config(no_color=True)
+        )
+        assert len(findings) == 4
+        assert all('`' not in f['full_value'] for f in findings)
+
+        if mode == 'custom':
+            cfg = Config(
+                no_backup=True,
+                replace_mode='custom',
+                custom_replacement='REPLACE_CUSTOM',
+            )
+        else:
+            cfg = Config(no_backup=True, replace_mode=mode)
+
+        unresolved = fix_all(findings, root, cfg)
+        assert unresolved == 0
+
+        go_after = Path(go_path).read_text(encoding='utf-8')
+        js_after = Path(js_path).read_text(encoding='utf-8')
+        assert plain not in go_after and ghp not in go_after
+        assert plain not in js_after and ghp not in js_after
+
+        if mode in ('sentinel', 'env'):
+            expected_plain = 'REDACTED_BY_CREDACTOR'
+            expected_ghp = 'REDACTED_BY_CREDACTOR'
+        elif mode == 'custom':
+            expected_plain = 'REPLACE_CUSTOM'
+            expected_ghp = 'REPLACE_CUSTOM'
+        else:
+            assert (cfg.mask_masked, cfg.mask_fallback) == (4, 0)
+            assert not any('mask not applied' in r.getMessage() for r in credactor_caplog.records)
+            plain_mask, _ = partial_mask(plain)
+            ghp_mask, _ = partial_mask(ghp)
+            assert plain_mask == f'{plain[:4]}{MASK_FILL}{plain[-4:]}'
+            assert ghp_mask == f'{ghp[:4]}{MASK_FILL}{ghp[-4:]}'
+            expected_plain = plain_mask
+            expected_ghp = ghp_mask
+
+        assert go_after == (
+            f'package main\n\nvar apiToken = `{expected_plain}`\nvar ghKey = `{expected_ghp}`\n'
+        )
+        assert js_after == (
+            f'const apiToken = `{expected_plain}`;\nconst ghKey = `{expected_ghp}`;\n'
+        )
+
+        rescan_cfg = (
+            Config(no_color=True, custom_replacement='REPLACE_CUSTOM')
+            if mode == 'custom'
+            else Config(no_color=True)
+        )
+        assert scan_file(go_path, config=rescan_cfg) == []
+        assert scan_file(js_path, config=rescan_cfg) == []
+
+        if shutil.which('gofmt'):
+            go_proc = subprocess.run(
+                ['gofmt', '-e', go_path], capture_output=True, text=True, check=False
+            )
+            assert go_proc.returncode == 0, go_proc.stderr
+            assert go_proc.stderr == ''
+        if shutil.which('node'):
+            js_proc = subprocess.run(
+                ['node', '--check', js_path], capture_output=True, text=True, check=False
+            )
+            assert js_proc.returncode == 0, js_proc.stderr
+            assert js_proc.stderr == ''
+
+    @pytest.mark.parametrize('quote', ['"', "'"])
+    def test_quoted_secret_containing_backtick_redacted_whole(self, make_file, quote):
+        val = 'abc' + '`' + 'def123456'
+        path = make_file('cfg.py', f'password = {quote}{val}{quote}\n')
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [val]
+
+        cfg = Config(no_backup=True, replace_mode='sentinel')
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        assert after == f'password = {quote}REDACTED_BY_CREDACTOR{quote}\n'
+        assert scan_file(path, config=Config(no_color=True)) == []
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'custom', 'mask', 'env'])
+    def test_multiline_backtick_literal_keeps_both_backticks_and_ci_clean(self, make_file, mode):
+        from credactor.cli import main
+
+        plain, _ = self._synthetic_tokens(2026121807)
+        go_path = make_file('multi.go', f'package main\n\nvar apiToken = `{plain}\nmore text\n`\n')
+        js_path = make_file('multi.js', f'const apiToken = `{plain}\nmore text\n`;\n')
+        root = os.path.dirname(go_path)
+
+        findings = scan_file(go_path, config=Config(no_color=True)) + scan_file(
+            js_path, config=Config(no_color=True)
+        )
+        assert [f['full_value'] for f in findings] == [plain, plain]
+        assert all('`' not in f['full_value'] for f in findings)
+
+        if mode == 'custom':
+            cfg = Config(
+                no_backup=True,
+                replace_mode='custom',
+                custom_replacement='REPLACE_CUSTOM',
+            )
+        else:
+            cfg = Config(no_backup=True, replace_mode=mode)
+
+        assert fix_all(findings, root, cfg) == 0
+
+        if mode in ('sentinel', 'env'):
+            expected = 'REDACTED_BY_CREDACTOR'
+        elif mode == 'custom':
+            expected = 'REPLACE_CUSTOM'
+        else:
+            expected, _ = partial_mask(plain)
+            assert expected == f'{plain[:4]}{MASK_FILL}{plain[-4:]}'
+
+        go_after = Path(go_path).read_text(encoding='utf-8')
+        js_after = Path(js_path).read_text(encoding='utf-8')
+        assert go_after == f'package main\n\nvar apiToken = `{expected}\nmore text\n`\n'
+        assert js_after == f'const apiToken = `{expected}\nmore text\n`;\n'
+        assert go_after.count('`') == 2
+        assert js_after.count('`') == 2
+
+        if shutil.which('gofmt'):
+            go_proc = subprocess.run(
+                ['gofmt', '-e', go_path], capture_output=True, text=True, check=False
+            )
+            assert go_proc.returncode == 0, go_proc.stderr
+            assert go_proc.stderr == ''
+        if shutil.which('node'):
+            js_proc = subprocess.run(
+                ['node', '--check', js_path], capture_output=True, text=True, check=False
+            )
+            assert js_proc.returncode == 0, js_proc.stderr
+            assert js_proc.stderr == ''
+
+        ci_args = ['--ci', '--no-color']
+        if mode == 'custom':
+            ci_args.extend(['--replacement', 'REPLACE_CUSTOM'])
+        ci_args.append(root)
+        with pytest.raises(SystemExit) as exc:
+            main(ci_args)
+        assert exc.value.code == 0
+
+    def test_unquoted_env_value_with_internal_backtick_redacted_whole(self, make_file):
+        val = 'abc' + '`' + 'def1234567890'
+        path = make_file('.env', f'API_KEY={val}\n')
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [val]
+
+        cfg = Config(no_backup=True, replace_mode='sentinel')
+        assert fix_all(findings, os.path.dirname(path), cfg) == 0
+        after = Path(path).read_text(encoding='utf-8')
+        assert after == 'API_KEY=REDACTED_BY_CREDACTOR\n'
+        assert scan_file(path, config=Config(no_color=True)) == []
+
+
+def _multiline_vendor_redaction_samples() -> list[tuple[str, str, str]]:
+    """Build synthetic (case_id, expected_label, token) for block redaction tests."""
+    rng = random.Random(2026121911)
+    return [
+        (
+            'vault_hvs',
+            'Vault token',
+            'hv' + 's.' + cap_rand(rng, CAP_ALNUM_DASH, 100),
+        ),
+        (
+            'vault_hvb',
+            'Vault token',
+            'hv' + 'b.' + cap_rand(rng, CAP_ALNUM_DASH, 100),
+        ),
+        (
+            'terraform_cloud',
+            'Terraform Cloud token',
+            cap_rand(rng, CAP_ALNUM, 14) + '.atlas' + 'v1.' + cap_rand(rng, CAP_ALNUM_DASH, 72),
+        ),
+        (
+            'slack_workflow_webhook',
+            'Slack webhook URL',
+            'https://'
+            + 'hooks.slack.com/workflows/'
+            + 'T'
+            + cap_rand(rng, CAP_UPPER_DIGITS, 8)
+            + '/A'
+            + cap_rand(rng, CAP_UPPER_DIGITS, 8)
+            + '/'
+            + cap_rand(rng, CAP_DIGITS, 10)
+            + '/'
+            + cap_rand(rng, CAP_ALNUM, 36),
+        ),
+        (
+            'discord_webhook',
+            'Discord webhook URL',
+            'https://'
+            + 'discord.com/api/webhooks/'
+            + cap_rand(rng, CAP_DIGITS, 18)
+            + '/'
+            + cap_rand(rng, CAP_ALNUM_DASH, 68),
+        ),
+        (
+            'postman_pmak',
+            'Postman API key',
+            'PM'
+            + 'AK-'
+            + cap_rand(rng, CAP_HEX_LOWER, 24)
+            + '-'
+            + cap_rand(rng, CAP_HEX_LOWER, 34),
+        ),
+    ]
+
+
+_MULTILINE_VENDOR_REDACT_SAMPLES = _multiline_vendor_redaction_samples()
+
+
+def _wrap_block_text(style: str, body: str) -> tuple[str, str]:
+    if style == 'py_triple':
+        return 'doc.py', f'DOC = """\n{body}"""\n'
+    return 'doc.js', f'const DOC = `\n{body}`;\n'
+
+
+class TestMultilineVendorSpanRedaction:
+    """Multiline vendor tokens redact cleanly without duplicate heuristic failures."""
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    @pytest.mark.parametrize(
+        ('case_id', 'expected_label', 'token'),
+        _MULTILINE_VENDOR_REDACT_SAMPLES,
+        ids=[row[0] for row in _MULTILINE_VENDOR_REDACT_SAMPLES],
+    )
+    def test_long_line_vendor_token_redacts_cleanly(
+        self, make_file, style, case_id, expected_label, token
+    ):
+        from credactor.scanner import _MAX_LINE_LENGTH
+
+        pad = ' ' * (_MAX_LINE_LENGTH + 50)
+        filename, content = _wrap_block_text(style, f'{pad}{token}\n')
+        path = make_file(filename, content)
+
+        findings = scan_file(path, config=Config(no_color=True))
+        assert len(findings) == 1, (case_id, style, findings)
+        assert findings[0]['type'] == f'multiline:{expected_label}'
+        assert findings[0]['full_value'] == token
+
+        cfg = Config(no_backup=True, replace_mode='sentinel')
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+
+        after = Path(path).read_text(encoding='utf-8')
+        assert token not in after
+        assert token[-16:] not in after
+        assert scan_file(path, config=Config(no_color=True)) == []
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    def test_duplicate_long_line_vault_tokens_swept_with_zero_failures(self, make_file, style):
+        from credactor.scanner import _MAX_LINE_LENGTH
+
+        rng = random.Random(2026121912)
+        token = 'hv' + 's.' + cap_rand(rng, CAP_ALNUM_DASH, 100)
+        pad = ' ' * (_MAX_LINE_LENGTH + 50)
+        filename, content = _wrap_block_text(style, f'{pad}{token} {token}\n')
+        path = make_file(filename, content)
+
+        findings = scan_file(path, config=Config(no_color=True))
+        assert len(findings) == 1
+        assert findings[0]['type'] == 'multiline:Vault token'
+        assert findings[0]['full_value'] == token
+
+        cfg = Config(no_backup=True, replace_mode='sentinel')
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (1, 0)
+
+        after = Path(path).read_text(encoding='utf-8')
+        assert token not in after
+        assert token[-16:] not in after
+        assert after.count('REDACTED_BY_CREDACTOR') == 2
+        assert scan_file(path, config=Config(no_color=True)) == []
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    @pytest.mark.parametrize(
+        ('case_id', 'expected_label', 'token'),
+        _MULTILINE_VENDOR_REDACT_SAMPLES,
+        ids=[row[0] for row in _MULTILINE_VENDOR_REDACT_SAMPLES],
+    )
+    def test_short_line_vendor_block_fix_all_exits_zero(
+        self, tmp_path, style, case_id, expected_label, token
+    ):
+        from credactor.cli import main
+
+        repo = tmp_path / f'{style}_{case_id}'
+        repo.mkdir()
+        filename, content = _wrap_block_text(style, f'  {token}\n')
+        src = repo / filename
+        src.write_text(content, encoding='utf-8')
+
+        findings = scan_file(str(src), config=Config(no_color=True))
+        assert len(findings) == 1, (case_id, style, findings)
+        assert findings[0]['type'].endswith(f':{expected_label}')
+        assert findings[0]['full_value'] == token
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(['--fix-all', '--yes', '--no-backup', str(repo)])
+
+        assert exc_info.value.code == 0
+        after = src.read_text(encoding='utf-8')
+        assert token not in after
+        assert token[-16:] not in after
+        assert scan_file(str(src), config=Config(no_color=True)) == []
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    @pytest.mark.parametrize('layout', ['other_line', 'same_long_line'])
+    @pytest.mark.parametrize('vendor_kind', ['vault', 'slack', 'postman'])
+    @pytest.mark.parametrize('heuristic_kind', ['hex40', 'b64_64'])
+    def test_separate_heuristic_secret_in_same_block_still_replaced(
+        self, make_file, style, layout, vendor_kind, heuristic_kind
+    ):
+        from credactor.scanner import _MAX_LINE_LENGTH
+
+        rng = random.Random(2026121913)
+        if vendor_kind == 'vault':
+            vendor_tok = 'hv' + 's.' + cap_rand(rng, CAP_ALNUM_DASH, 100)
+        elif vendor_kind == 'slack':
+            vendor_tok = (
+                'https://'
+                + 'hooks.slack.com/workflows/'
+                + 'T'
+                + cap_rand(rng, CAP_UPPER_DIGITS, 8)
+                + '/A'
+                + cap_rand(rng, CAP_UPPER_DIGITS, 8)
+                + '/'
+                + cap_rand(rng, CAP_DIGITS, 10)
+                + '/'
+                + cap_rand(rng, CAP_ALNUM, 36)
+            )
+        else:
+            vendor_tok = (
+                'PM'
+                + 'AK-'
+                + cap_rand(rng, CAP_HEX_LOWER, 24)
+                + '-'
+                + cap_rand(rng, CAP_HEX_LOWER, 34)
+            )
+        extra = (
+            cap_rand(rng, CAP_HEX_LOWER, 40)
+            if heuristic_kind == 'hex40'
+            else cap_rand(rng, CAP_ALNUM, 64)
+        )
+        pad = ' ' * (_MAX_LINE_LENGTH + 50)
+        if layout == 'other_line':
+            body = f'{pad}{vendor_tok}\n{extra}\n'
+        else:
+            body = f'{pad}{vendor_tok} {extra}\n'
+        filename, content = _wrap_block_text(style, body)
+        path = make_file(filename, content)
+
+        findings = scan_file(path, config=Config(no_color=True))
+        assert sorted(f['full_value'] for f in findings) == sorted([vendor_tok, extra])
+
+        cfg = Config(no_backup=True, replace_mode='sentinel')
+        replaced, failed = batch_replace_in_file(path, findings, cfg)
+        assert (replaced, failed) == (2, 0)
+
+        after = Path(path).read_text(encoding='utf-8')
+        assert vendor_tok not in after
+        assert extra not in after
+        assert scan_file(path, config=Config(no_color=True)) == []
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    @pytest.mark.parametrize('line_kind', ['short', 'long'])
+    @pytest.mark.parametrize(
+        'case_kind',
+        ['discord_slack', 'vault_slash_path', 'terraform_plus_extra'],
+    )
+    def test_overlapping_heuristic_suffix_fix_all_replaces_once(
+        self, tmp_path, capsys, style, line_kind, case_kind
+    ):
+        from credactor.cli import main
+        from credactor.scanner import _MAX_LINE_LENGTH
+
+        rng = random.Random(2026121914)
+        if case_kind == 'discord_slack':
+            token = (
+                'https://'
+                + 'discord.com/api/webhooks/'
+                + cap_rand(rng, CAP_DIGITS, 18)
+                + '/'
+                + cap_rand(rng, CAP_ALNUM_DASH, 68)
+            )
+            line_text = f'{token}/slack'
+            expected_label = 'Discord webhook URL'
+        elif case_kind == 'vault_slash_path':
+            token = 'hv' + 's.' + cap_rand(rng, CAP_ALNUM, 95)
+            line_text = f'{token}/path'
+            expected_label = 'Vault token'
+        else:
+            token = cap_rand(rng, CAP_ALNUM, 14) + '.atlas' + 'v1.' + cap_rand(rng, CAP_ALNUM, 67)
+            line_text = f'{token}+extra'
+            expected_label = 'Terraform Cloud token'
+
+        repo = tmp_path / f'{style}_{line_kind}_{case_kind}'
+        repo.mkdir()
+        pad = '  ' if line_kind == 'short' else ' ' * (_MAX_LINE_LENGTH + 50)
+        filename, content = _wrap_block_text(style, f'{pad}{line_text}\n')
+        src = repo / filename
+        src.write_text(content, encoding='utf-8')
+
+        findings = scan_file(str(src), config=Config(no_color=True))
+        assert len(findings) == 1, (style, line_kind, case_kind, findings)
+        assert findings[0]['type'].endswith(f':{expected_label}')
+        assert findings[0]['full_value'] == token
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(['--fix-all', '--yes', '--no-backup', '--no-color', str(repo)])
+
+        assert exc_info.value.code == 0
+        out = capsys.readouterr().out
+        assert '1 replaced' in out and '0 failed' in out
+        after = src.read_text(encoding='utf-8')
+        assert token not in after
+        assert token[-16:] not in after
+        assert scan_file(str(src), config=Config(no_color=True)) == []
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    @pytest.mark.parametrize('line_kind', ['short', 'long'])
+    def test_residual_secret_adjacent_to_vendor_span_fix_all_replaces_both(
+        self, tmp_path, capsys, style, line_kind
+    ):
+        from credactor.cli import main
+        from credactor.scanner import _MAX_LINE_LENGTH
+
+        rng = random.Random(2026121915)
+        vault_tok = 'hv' + 's.' + cap_rand(rng, CAP_ALNUM, 95)
+        residual = cap_rand(rng, CAP_ALNUM, 64)
+        repo = tmp_path / f'{style}_{line_kind}_residual'
+        repo.mkdir()
+        pad = '  ' if line_kind == 'short' else ' ' * (_MAX_LINE_LENGTH + 50)
+        filename, content = _wrap_block_text(style, f'{pad}{vault_tok}/{residual}\n')
+        src = repo / filename
+        src.write_text(content, encoding='utf-8')
+
+        findings = scan_file(str(src), config=Config(no_color=True))
+        assert len(findings) == 2, (style, line_kind, findings)
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(['--fix-all', '--yes', '--no-backup', '--no-color', str(repo)])
+
+        assert exc_info.value.code == 0
+        out = capsys.readouterr().out
+        assert '2 replaced' in out and '0 failed' in out
+        after = src.read_text(encoding='utf-8')
+        assert vault_tok not in after
+        assert vault_tok[4:] not in after
+        assert residual not in after
+        assert scan_file(str(src), config=Config(no_color=True)) == []
+
+    @pytest.mark.parametrize('style', ['py_triple', 'js_template'])
+    @pytest.mark.parametrize('line_kind', ['short', 'long'])
+    def test_standalone_copy_of_vendor_body_fix_all_replaces_both_lines(
+        self, tmp_path, capsys, style, line_kind
+    ):
+        from credactor.cli import main
+        from credactor.scanner import _MAX_LINE_LENGTH
+
+        rng = random.Random(2026121916)
+        body_part = cap_rand(rng, CAP_ALNUM, 95)
+        vault_tok = 'hv' + 's.' + body_part
+        repo = tmp_path / f'{style}_{line_kind}_standalone'
+        repo.mkdir()
+        if line_kind == 'short':
+            body = f'  {vault_tok}\n  {body_part}\n'
+        else:
+            pad = ' ' * (_MAX_LINE_LENGTH + 50)
+            comment = '# ' if style == 'py_triple' else '// '
+            body = f'{pad}{vault_tok}\n{comment}{body_part}\n'
+        filename, content = _wrap_block_text(style, body)
+        src = repo / filename
+        src.write_text(content, encoding='utf-8')
+
+        findings = scan_file(str(src), config=Config(no_color=True))
+        assert len(findings) == 2, (style, line_kind, findings)
+        assert {f['full_value']: f['line'] for f in findings} == {vault_tok: 2, body_part: 3}
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(['--fix-all', '--yes', '--no-backup', '--no-color', str(repo)])
+
+        assert exc_info.value.code == 0
+        out = capsys.readouterr().out
+        assert '2 replaced' in out and '0 failed' in out
+        after = src.read_text(encoding='utf-8')
+        assert vault_tok not in after
+        assert body_part not in after
+        assert scan_file(str(src), config=Config(no_color=True)) == []
+
+
+def _backtick_hex_secret(seed: int) -> str:
+    rng = random.Random(seed)
+    return ''.join(rng.choice('0123456789abcdef') for _ in range(64))
+
+
+class TestBacktickTemplateLiteralRedaction:
+    """Template literals following stray backticks are detected and redacted."""
+
+    @pytest.mark.parametrize(
+        ('case_id', 'seed', 'filename', 'template'),
+        [
+            (
+                'line_comment_lone_backtick',
+                2026122101,
+                'app.js',
+                '// a lone ` in a comment\nconst cfg = `\n{secret}\n`;\n',
+            ),
+            (
+                'double_quote_triple_backtick',
+                2026122102,
+                'app.js',
+                'const help = "use ``` to fence code";\nconst cfg = `\n{secret}\n`;\n',
+            ),
+            (
+                'block_comment_lone_backtick',
+                2026122103,
+                'app.js',
+                '/* lone ` inside block comment */\nconst cfg = `\n{secret}\n`;\n',
+            ),
+            (
+                'single_quote_backtick_char',
+                2026122104,
+                'app.js',
+                "const ch = '`';\nconst cfg = `\n{secret}\n`;\n",
+            ),
+            (
+                'escaped_backtick_in_template',
+                2026122105,
+                'app.js',
+                'const tpl = `prefix \\` still inside\n{secret}\n`;\n',
+            ),
+            (
+                'matched_backticks_in_comment_control',
+                2026122106,
+                'app.js',
+                '// the `name` field\nconst cfg = `\n{secret}\n`;\n',
+            ),
+            (
+                'js_private_class_field',
+                2026122107,
+                'client.js',
+                'class Client {{\n'
+                '  #secret;\n'
+                '  init() {{\n'
+                '    this.#secret = `\n{secret}\n`;\n'
+                '  }}\n'
+                '}}\n',
+            ),
+            (
+                'js_regex_with_single_quote',
+                2026122108,
+                'regex.js',
+                "const re = /'/; const tpl = `\n{secret}\n`;\n",
+            ),
+            (
+                'go_raw_string_trailing_backslash',
+                2026122109,
+                'main.go',
+                'package main\nvar a = `foo\\`\nvar b = `\n{secret}\n`\n',
+            ),
+            (
+                'jsx_apostrophe_same_line_template',
+                2026122110,
+                'app.jsx',
+                "<p>don't say `it's\n{secret}\n`</p>\n",
+            ),
+            (
+                'jsx_apostrophe_braced_template_with_quote',
+                2026122111,
+                'app.jsx',
+                "<p>don't</p> {{`prefix 'tag'\n{secret}\n`}}\n",
+            ),
+            (
+                'jsx_apostrophe_multiline_template',
+                2026122112,
+                'app.jsx',
+                "<p>don't panic</p>\nconst cfg = `\n{secret}\n`;\n",
+            ),
+            (
+                'js_regex_quote_replace_same_line_template',
+                2026122113,
+                'app.js',
+                "const s = raw.replace(/'/g, '') + `prefix 'tag'\n{secret}\n`;\n",
+            ),
+            (
+                'js_regex_quote_replace_next_line_template',
+                2026122114,
+                'app.js',
+                "const s = raw.replace(/'/g, '');\nconst cfg = `\n{secret}\n`;\n",
+            ),
+            (
+                'js_regex_backtick_test_before_template',
+                2026122115,
+                'app.js',
+                'if (/`/.test(s)) {{}}\nconst cfg = `\n{secret}\n`;\n',
+            ),
+            (
+                'js_regex_backtick_bracketing_template',
+                2026122116,
+                'app.js',
+                'if (/`/.test(a)) {{}}\nconst cfg = `\n{secret}\n`;\nif (/`/.test(b)) {{}}\n',
+            ),
+            (
+                'markdown_fence_in_string_before_template',
+                2026122117,
+                'app.js',
+                'const fence = "```";\nconst cfg = `\n{secret}\n`;\n',
+            ),
+            (
+                'markdown_fence_lang_in_string_before_template',
+                2026122118,
+                'app.js',
+                'const fence = "```js";\nconst cfg = `\n{secret}\n`;\n',
+            ),
+        ],
+        ids=[
+            'line_comment_lone_backtick',
+            'double_quote_triple_backtick',
+            'block_comment_lone_backtick',
+            'single_quote_backtick_char',
+            'escaped_backtick_in_template',
+            'matched_backticks_in_comment_control',
+            'js_private_class_field',
+            'js_regex_with_single_quote',
+            'go_raw_string_trailing_backslash',
+            'jsx_apostrophe_same_line_template',
+            'jsx_apostrophe_braced_template_with_quote',
+            'jsx_apostrophe_multiline_template',
+            'js_regex_quote_replace_same_line_template',
+            'js_regex_quote_replace_next_line_template',
+            'js_regex_backtick_test_before_template',
+            'js_regex_backtick_bracketing_template',
+            'markdown_fence_in_string_before_template',
+            'markdown_fence_lang_in_string_before_template',
+        ],
+    )
+    def test_fix_all_and_ci_clean_template_secret(
+        self, tmp_path, capsys, case_id, seed, filename, template
+    ):
+        from credactor.cli import main
+
+        secret = _backtick_hex_secret(seed)
+        repo = tmp_path / case_id
+        repo.mkdir()
+        src = repo / filename
+        src.write_text(template.format(secret=secret), encoding='utf-8')
+
+        findings = scan_file(str(src), config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [secret]
+
+        with pytest.raises(SystemExit) as ci_before:
+            main(['--ci', str(repo)])
+        assert ci_before.value.code == 1
+        capsys.readouterr()
+
+        with pytest.raises(SystemExit) as fix_exc:
+            main(['--fix-all', '--yes', '--no-backup', str(repo)])
+        assert fix_exc.value.code == 0
+        out = capsys.readouterr().out
+        assert '0 failed' in out
+
+        after = src.read_text(encoding='utf-8')
+        assert secret not in after
+        assert secret[:16] not in after
+        assert secret[-16:] not in after
+
+        with pytest.raises(SystemExit) as ci_after:
+            main(['--ci', str(repo)])
+        assert ci_after.value.code == 0

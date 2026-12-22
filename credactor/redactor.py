@@ -17,7 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from ._log import logger
+from ._log import logger, use_log_masker
 from .config import DEFAULT_REPLACEMENT, Config
 from .masking import mask_spans, partial_mask
 from .patterns import VALUE_PATTERN_ENV_NAMES, _hash_keyed, _known_format
@@ -25,6 +25,8 @@ from .suppressions import AllowList, has_inline_suppression
 from .types import Finding
 from .utils import (
     OutputMasker,
+    _Hidden,
+    conn_string_passwords,
     detect_encoding,
     group_by_file,
     hidden_values,
@@ -73,6 +75,8 @@ def _make_replacement(
         # (os.environ[...], process.env[...], ...) replace the quoted literal.
         return ref, not ref.startswith('${')
     if config.replace_mode == 'mask':
+        if finding.get('no_sweep'):
+            return DEFAULT_REPLACEMENT, False
         mask, _ = partial_mask(
             finding['full_value'],
             config.mask_keep_start,
@@ -234,6 +238,68 @@ def _inside_literal(line: str, pos: int) -> bool:
     return bool(open_quote)
 
 
+def _is_shell_or_env_file(filepath: str) -> bool:
+    """Whether *filepath* is a shell script or dotenv file."""
+    path = Path(filepath)
+    if path.suffix.lower() in ('.sh', '.bash', '.env'):
+        return True
+    name = path.name.lower()
+    return name in ('.env', 'env') or name.startswith(('.env.', '.env-'))
+
+
+def _single_quote_span(line: str, pos: int) -> tuple[int, int] | None:
+    """Return the enclosing ``(start, end)`` indices of a closed single-quoted
+    region containing *pos* on *line*, or None.
+
+    Scans left-to-right using POSIX shell quoting rules: backslashes escape the
+    next character outside single quotes and inside double quotes, while inside
+    single quotes every character until the closing ``'`` is literal.
+    """
+    state = ''
+    sq_start = -1
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if state == "'":
+            if ch == "'":
+                if sq_start < pos < i:
+                    return (sq_start, i)
+                state = ''
+            i += 1
+            continue
+        if ch == '\\':
+            i += 2
+            continue
+        if state == '"':
+            if ch == '"':
+                state = ''
+        elif ch == "'":
+            state = "'"
+            sq_start = i
+        elif ch == '"':
+            state = '"'
+        i += 1
+    return None
+
+
+def _replace_env_in_shell(original: str, value: str, replacement: str, at: int) -> str:
+    """Insert an env placeholder into a shell or dotenv line.
+
+    POSIX single quotes suppress ``${VAR}`` expansion, so a standalone
+    single-quoted secret is rewritten with double quotes around the placeholder.
+    A secret embedded inside a larger single-quoted string uses the sentinel so
+    surrounding literal text keeps its single-quoted semantics.
+    """
+    span = _single_quote_span(original, at)
+    if span is None:
+        return original[:at] + replacement + original[at + len(value) :]
+    qs, qe = span
+    if qs == at - 1 and qe == at + len(value):
+        return original[:qs] + '"' + replacement + '"' + original[qe + 1 :]
+    return original[:at] + DEFAULT_REPLACEMENT + original[at + len(value) :]
+
+
 def _value_position(line: str, finding: Finding) -> int | None:
     """Where on *line* the finding's value is replaced, or None.
 
@@ -276,6 +342,25 @@ def _is_key_block(text: str) -> bool:
     upper = text.upper()
     begin = upper.find('-----BEGIN')
     return begin >= 0 and 'PRIVATE KEY' in upper and upper.find('-----END', begin) > begin
+
+
+def _format_url_part_replacement(finding: Finding, value: str, replacement: str) -> str:
+    """Keep the ':' before and the '@' after a URL password when the
+    finding includes them."""
+    if (
+        finding['type'] == 'pattern:connection string'
+        and finding.get('no_sweep')
+        and value.startswith(':')
+        and '@' in value
+    ):
+        # The password itself can start with ':' or hold an '@'.
+        password = finding.get('url_password')
+        if value == password:
+            return replacement
+        if password and value.startswith(':' + password):
+            return ':' + replacement + value[1 + len(password) :]
+        return ':' + replacement + value[value.index('@') :]
+    return replacement
 
 
 def _replace_one(
@@ -333,7 +418,14 @@ def _replace_one(
         replacement, takes_quotes = DEFAULT_REPLACEMENT, False
     if takes_quotes:
         new_line = _replace_quoted(original, value, replacement, at)
+    elif (
+        config.replace_mode == 'env'
+        and replacement.startswith('${')
+        and _is_shell_or_env_file(filepath)
+    ):
+        new_line = _replace_env_in_shell(original, value, replacement, at)
     else:
+        replacement = _format_url_part_replacement(finding, value, replacement)
         new_line = original[:at] + replacement + original[at + len(value) :]
     if idx not in marker_lines:
         marker_lines[idx] = _holds_key_marker(original)
@@ -350,12 +442,16 @@ def _replace_one(
         return 'refused'
     lines[idx] = new_line
     if config.replace_mode == 'mask':
-        mask, reason = partial_mask(value, config.mask_keep_start, config.mask_keep_end)
-        if mask is not None:
-            config.mask_masked += 1
-        else:
+        if finding.get('no_sweep'):
             config.mask_fallback += 1
-            logger.debug('%s:%d mask not applied (%s); sentinel used', filepath, lineno, reason)
+            logger.debug('%s:%d mask not applied (URL part); sentinel used', filepath, lineno)
+        else:
+            mask, reason = partial_mask(value, config.mask_keep_start, config.mask_keep_end)
+            if mask is not None:
+                config.mask_masked += 1
+            else:
+                config.mask_fallback += 1
+                logger.debug('%s:%d mask not applied (%s); sentinel used', filepath, lineno, reason)
     return 'replaced'
 
 
@@ -850,9 +946,18 @@ def _sweep_stray_copies(
     # only on its own line, where a second copy of the same URL can sit. A
     # file-wide sweep of it could hit an ordinary word in the code.
     line_values: dict[int, set[str]] = {}
+    url_part_by_line: dict[tuple[int, str], Finding] = {}
     for f in file_findings:
-        if f['full_value'] and f.get('no_sweep'):
-            line_values.setdefault(f['line'], set()).add(f['full_value'])
+        val = f['full_value']
+        if val and f.get('no_sweep'):
+            line_values.setdefault(f['line'], set()).add(val)
+            if (
+                val not in values
+                and f['type'] == 'pattern:connection string'
+                and val.startswith(':')
+                and '@' in val
+            ):
+                url_part_by_line.setdefault((f['line'], val), f)
     if not values and not line_values:
         return _SweepCounts()
 
@@ -879,10 +984,15 @@ def _sweep_stray_copies(
     # SR-21: only a value the shape heuristics alone recognise can be a hash
     # output; a known-format token is a credential under any key.
     exemptable = {v: not _known_format(v) for v in every}
+    no_sweep_only = {v for vs in line_values.values() for v in vs} - values
     stray_for: dict[str, str] | None = (
         {
-            v: partial_mask(v, config.mask_keep_start, config.mask_keep_end)[0]
-            or DEFAULT_REPLACEMENT
+            v: (
+                DEFAULT_REPLACEMENT
+                if v in no_sweep_only
+                else partial_mask(v, config.mask_keep_start, config.mask_keep_end)[0]
+                or DEFAULT_REPLACEMENT
+            )
             for v in every
         }
         if config.replace_mode == 'mask'
@@ -933,10 +1043,12 @@ def _sweep_stray_copies(
                 # as the scanner keeps it.
                 hashed.append(idx + 1)
                 continue
-            parts += (
-                line[pos : match.start()],
-                stray_for[match.group(0)] if stray_for is not None else stray,
-            )
+            m_val = match.group(0)
+            repl = stray_for[m_val] if stray_for is not None else stray
+            url_part = url_part_by_line.get((idx + 1, m_val))
+            if url_part is not None:
+                repl = _format_url_part_replacement(url_part, m_val, repl)
+            parts += (line[pos : match.start()], repl)
             pos = match.end()
             n += 1
         if not n:
@@ -1140,6 +1252,35 @@ def batch_replace_in_file(
     return counts
 
 
+def _covered_by_replaced_span(
+    lines: list[str],
+    orig_lines: dict[int, str],
+    replaced_spans: dict[int, list[tuple[int, int]]],
+    finding: Finding,
+    idx: int,
+) -> bool:
+    """Return True when *finding* is gone from *lines[idx]* because its
+    original span lay inside a wider finding already replaced on that line."""
+    if idx < 0 or idx >= len(lines):
+        return False
+    spans = replaced_spans.get(idx)
+    if not spans:
+        return False
+    if finding['full_value'] in lines[idx]:
+        return False
+    orig_line = orig_lines.get(idx)
+    if orig_line is None:
+        return False
+    # The value is already off the line, so a match inside a longer word counts.
+    orig_at = orig_line.find(finding['full_value'])
+    if orig_at < 0:
+        return False
+    orig_end = orig_at + len(finding['full_value'])
+    return any(
+        ns <= orig_at and orig_end <= ne and (ns < orig_at or orig_end < ne) for ns, ne in spans
+    )
+
+
 def _apply_findings(
     lines: list[str],
     file_findings: list[Finding],
@@ -1158,13 +1299,34 @@ def _apply_findings(
     replaced_values: set[str] = set()
     refused_values: set[str] = set()
     marker_lines: dict[int, bool] = {}
+    orig_lines: dict[int, str] = {}
+    replaced_spans: dict[int, list[tuple[int, int]]] = {}
 
-    for finding in sorted(file_findings, key=lambda f: f['line'], reverse=True):
+    ordered = sorted(
+        file_findings,
+        key=lambda f: (f['line'], len(f['full_value']), not f['type'].startswith('external:')),
+        reverse=True,
+    )
+    for finding in ordered:
+        idx = finding['line'] - 1
+        if 0 <= idx < len(lines) and idx not in orig_lines:
+            orig_lines[idx] = lines[idx]
+        if _covered_by_replaced_span(lines, orig_lines, replaced_spans, finding, idx):
+            replaced += 1
+            replaced_values.add(finding['full_value'])
+            replaced_lines.add(finding['line'])
+            continue
         outcome = _replace_one(lines, finding, config, filepath, marker_lines)
         if outcome == 'replaced':
             replaced += 1
             replaced_values.add(finding['full_value'])
             replaced_lines.add(finding['line'])
+            if idx in orig_lines:
+                orig_s = _value_position(orig_lines[idx], finding)
+                if orig_s is not None:
+                    replaced_spans.setdefault(idx, []).append(
+                        (orig_s, orig_s + len(finding['full_value']))
+                    )
             continue
         failed += 1
         failed_lines.add(finding['line'])
@@ -1230,6 +1392,16 @@ def interactive_review(
 
     Returns the number of unresolved findings (for exit-code use).
     """
+    with use_log_masker(findings):
+        return _interactive_review_inner(findings, root, config, allowlist)
+
+
+def _interactive_review_inner(
+    findings: list[Finding],
+    root: str,
+    config: Config,
+    allowlist: AllowList | None = None,
+) -> int:
     root_path = Path(root).resolve()
 
     # Two same-value findings on one line cannot be adjudicated separately —
@@ -1246,8 +1418,13 @@ def interactive_review(
         elif not f.get('no_sweep') and deduped[seen[key]].get('no_sweep'):
             # The value is also a finding of its own (an assignment of the
             # password next to the URL). Keep that one: its type names the env
-            # var, and its value is swept from the whole file.
-            deduped[seen[key]] = f
+            # var, and its value is swept from the whole file, while keeping
+            # it hidden in reports.
+            prev = deduped[seen[key]]
+            merged: Finding = {**f, 'hidden': True}
+            if prev.get('url_password'):
+                merged['url_password'] = prev['url_password']
+            deduped[seen[key]] = merged
     findings = deduped
 
     total = len(findings)
@@ -1303,53 +1480,66 @@ def interactive_review(
             f'and {config.mask_keep_end} trailing characters kept)'
         )
 
-    print(f'{"=" * 70}')
-    print(f'  INTERACTIVE REDACTION  --  {total} credential(s) found')
-    print(f"  Answer y to replace each value with '{replacement_desc}', n (or Enter) to skip.")
-    print(f'{"=" * 70}\n')
+    out = sys.stdout if (sys.stdout is not None and sys.stdout.isatty()) else sys.stderr
+
+    print(f'{"=" * 70}', file=out)
+    print(f'  INTERACTIVE REDACTION  --  {total} credential(s) found', file=out)
+    print(
+        f"  Answer y to replace each value with '{replacement_desc}', n (or Enter) to skip.",
+        file=out,
+    )
+    print(f'{"=" * 70}\n', file=out)
 
     # PA-04, SR-07: the type (an ingested one holds a report's label) and the
     # path can hold a secret.
     hidden = hidden_values(findings)
-    masker = OutputMasker((f['full_value'] for f in findings), hidden)
+    hidden_idx: _Hidden | tuple[()] = _Hidden(hidden) if hidden else ()
+    masker = OutputMasker(
+        (f['full_value'] for f in findings), hidden | conn_string_passwords(findings)
+    )
 
     for i, finding in enumerate(findings, 1):
         rel = relativize(finding['file'], root_path)
 
-        masked = mask_value(finding['full_value'], hidden)
+        masked = mask_value(finding['full_value'], hidden_idx)
 
         safe_rel = masker.show_name(rel)
         safe_type = masker.show_name(finding['type'])
         safe_masked = sanitize_for_display(masked)
 
-        print(f'  [{i}/{total}]  {safe_rel}  --  line {finding["line"]}')
-        print(f'  Type     : {safe_type}')
-        print(f'  Severity : {finding.get("severity", "medium")}')
-        print(f'  Value    : {safe_masked}')
-        print()
+        print(f'  [{i}/{total}]  {safe_rel}  --  line {finding["line"]}', file=out)
+        print(f'  Type     : {safe_type}', file=out)
+        print(f'  Severity : {finding.get("severity", "medium")}', file=out)
+        print(f'  Value    : {safe_masked}', file=out)
+        print(file=out)
 
         # SR-16: nothing to ask about a finding that must not be rewritten.
         if finding.get('refuse_reason'):
-            print(f'  -- Not rewritten: {sanitize_for_display(finding["refuse_reason"])}.\n')
+            print(
+                f'  -- Not rewritten: {sanitize_for_display(finding["refuse_reason"])}.\n',
+                file=out,
+            )
             skipped += 1
             continue
 
         while True:
             try:
-                answer = input('  Replace? [y/N]: ').strip().lower()
+                print('  Replace? [y/N]: ', end='', file=out, flush=True)
+                answer = input().strip().lower()
             except (KeyboardInterrupt, EOFError):
                 # Completes the already-approved adjudications only: pending
                 # and skipped findings' lines are preserved by construction.
                 unwritten = _run_final_sweeps()
                 print(
                     f'\n\n  Interrupted — {replaced} replacement(s) already '
-                    f'applied. No further changes will be made.'
+                    f'applied. No further changes will be made.',
+                    file=out,
                 )
                 if replaced and not config.no_backup and not config.secure_delete:
                     # Same invariant as the summary footer: under
                     # --secure-delete each .bak was wiped after its
                     # replacement, so there is nothing to point at.
-                    print('  .bak backups exist for modified files.')
+                    print('  .bak backups exist for modified files.', file=out)
                 _print_summary(replaced, skipped, total, config)
                 return total - replaced + unwritten
 
@@ -1367,19 +1557,19 @@ def interactive_review(
                 )
                 if ok:
                     backed_up_files.add(fpath)
-                    print('  -> Replaced.\n')
+                    print('  -> Replaced.\n', file=out)
                     replaced += 1
                     approved_by_file.setdefault(fpath, []).append(finding)
                 else:
-                    print('  -> Replacement failed -- skipping.\n')
+                    print('  -> Replacement failed -- skipping.\n', file=out)
                     skipped += 1
                 break
             elif answer in ('n', 'no', ''):
-                print('  -- Skipped.\n')
+                print('  -- Skipped.\n', file=out)
                 skipped += 1
                 break
             else:
-                print("  Please enter 'y' or 'n'.")
+                print("  Please enter 'y' or 'n'.", file=out)
 
     unwritten = _run_final_sweeps()
     _print_summary(replaced, skipped, total, config)
@@ -1396,6 +1586,16 @@ def fix_all(
 
     Returns the number of unresolved findings.
     """
+    with use_log_masker(findings):
+        return _fix_all_inner(findings, root, config, allowlist)
+
+
+def _fix_all_inner(
+    findings: list[Finding],
+    root: str,
+    config: Config,
+    allowlist: AllowList | None = None,
+) -> int:
     # Group by file for batch replacement
     by_file = group_by_file(findings)
 
@@ -1448,7 +1648,7 @@ def _print_summary(
         if config.replace_mode == 'mask':
             print(
                 f'  Mask mode: {config.mask_masked} masked, {config.mask_fallback} replaced with '
-                f'{DEFAULT_REPLACEMENT} (short or not a plain token).',
+                f'{DEFAULT_REPLACEMENT} (not maskable; see --verbose).',
                 file=out,
             )
             print(

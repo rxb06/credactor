@@ -15,11 +15,12 @@ import stat
 from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 from ._log import logger
 
 if TYPE_CHECKING:
-    from collections.abc import Container, Iterable, Mapping
+    from collections.abc import Iterable, Mapping
 
     from .types import Finding
 
@@ -242,15 +243,100 @@ def mask_secret(value: str, *, visible: int = 4) -> str:
     return value[:visible] + '[REDACTED]'
 
 
+_CONN_PW_RE = re.compile(r'://[^:@/\s]*:(?P<password>[^@\s]+(?:@[^@/?#\s"\'`]{0,256}(?=@))*)@')
+
+
+# How many of a hidden value's last characters are indexed one length at a time.
+_TAIL_LEN = 32
+
+
+class _HiddenParts:
+    """Finds values that are a piece of a hidden value, or begin with its last
+    characters (two or more, since one can match by chance)."""
+
+    def __init__(self, parts: set[str]) -> None:
+        self._text = '\0'.join(parts)
+        self._tails = {p[-n:] for p in parts for n in range(2, min(len(p), _TAIL_LEN + 1))}
+
+    def cover(self, value: str) -> bool:
+        """Whether showing the start of *value* would show part of one."""
+        if value in self._text:
+            return True
+        if len(value) > _TAIL_LEN and value[: _TAIL_LEN + 1] in self._text:
+            return True
+        return any(value[:n] in self._tails for n in range(2, min(len(value), _TAIL_LEN + 1)))
+
+
+def _same_file_key(path: object, seen: dict[object, str]) -> str:
+    """One key for every spelling of a file: a link to it, or another case of
+    its name on a file system that ignores case."""
+    if path not in seen:
+        seen[path] = os.path.realpath(str(path)).casefold()
+    return seen[path]
+
+
 def hidden_values(findings: Iterable[Mapping[str, Any]]) -> frozenset[str]:
     """The values reports show no character of: parts cut out of a URL
-    (``no_sweep``). Their first characters can be most of a short password."""
-    return frozenset(f['full_value'] for f in findings if f.get('no_sweep') and f['full_value'])
+    (``no_sweep``) or merged from one (``hidden``). Their first characters can
+    be most of a short password. An external report can name a later piece of
+    such a part, as written or percent-decoded, so its value is hidden too. The
+    whole file is compared, since a report can give an old line or none."""
+    out: set[str] = set()
+    by_file: dict[str, set[str]] = {}
+    seen: dict[object, str] = {}
+    external: list[Mapping[str, Any]] = []
+    for f in findings:
+        val = f['full_value']
+        if not val:
+            continue
+        if f.get('no_sweep') or f.get('hidden'):
+            new = {val}
+            pw = f.get('url_password')
+            if isinstance(pw, str) and pw:
+                new.add(pw)
+            out |= new
+            parts = by_file.setdefault(_same_file_key(f.get('file'), seen), set())
+            parts |= new | {unquote(v) for v in new if '%' in v}
+        elif str(f.get('type', '')).startswith('external:'):
+            external.append(f)
+    if by_file:
+        index = {key: _HiddenParts(parts) for key, parts in by_file.items()}
+        for f in external:
+            known = index.get(_same_file_key(f.get('file'), seen))
+            if known is not None and known.cover(f['full_value']):
+                out.add(f['full_value'])
+    return frozenset(out)
 
 
-def mask_value(value: str, hidden: Container[str] = ()) -> str:
-    """``mask_secret(value)``, or no character of it when it is in *hidden*."""
-    return '[REDACTED]' if value in hidden else mask_secret(value)
+def conn_string_passwords(findings: Iterable[Mapping[str, Any]]) -> frozenset[str]:
+    """Bare passwords extracted from token-free connection-string findings."""
+    out: set[str] = set()
+    for f in findings:
+        if (
+            f.get('type') not in ('pattern:connection string', 'multiline:connection string')
+            or f.get('no_sweep')
+            or f.get('hidden')
+        ):
+            continue
+        val = f.get('full_value')
+        if not isinstance(val, str) or not val:
+            continue
+        m = _CONN_PW_RE.search(val)
+        if m is not None:
+            pw = m.group('password')
+            if pw:
+                out.add(pw)
+    return frozenset(out)
+
+
+def mask_value(value: str, hidden: _Hidden | Iterable[str] = ()) -> str:
+    """``mask_secret(value)``, or no character of it when a hidden value
+    begins among the characters ``mask_secret`` would show."""
+    if isinstance(hidden, _Hidden):
+        return _mask_span(value, hidden)
+    if not hidden:
+        return mask_secret(value)
+    return _mask_span(value, _Hidden(hidden))
 
 
 class _Hidden:
@@ -543,7 +629,8 @@ def _distinctive(value: str) -> bool:
 
 def name_secrets(values: Iterable[str], hidden: Iterable[str] = ()) -> KnownSecrets:
     """The known values that may mask a path or a type (see ``OutputMasker``)."""
-    return KnownSecrets((v for v in values if _distinctive(v)), hidden)
+    hide = frozenset(hidden)
+    return KnownSecrets((v for v in set(values) | hide if _distinctive(v)), hide)
 
 
 # An escape sequence left unfinished at the very end of a text, as a cut can
@@ -661,9 +748,9 @@ class OutputMasker:
     """
 
     def __init__(self, values: Iterable[str], hidden: Iterable[str] = ()) -> None:
-        every = set(values)
         # Values shown with no character (see ``hidden_values``).
         hide = frozenset(hidden)
+        every = set(values) | hide
         # A source line may have been cut before it got here (the scanner
         # keeps 4,096 characters), so a value cut off at its end is masked.
         self._lines = _Displayed(every, hidden=hide, mask_tail=True)

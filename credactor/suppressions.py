@@ -13,6 +13,8 @@ from ._log import logger
 from .patterns import SCAN_EXTENSIONS, SUPPRESS_RE
 from .utils import ignore_file_lines, read_aux_file, resolve_path
 
+_HISTORY_COMMIT_RE = re.compile(r' \(commit [0-9a-f]{7,40}\)$')
+
 
 def has_inline_suppression(line: str) -> bool:
     """Return True if the line contains a ``credactor:ignore`` comment."""
@@ -130,6 +132,11 @@ class AllowList:
         cached = self._rel_cache.get(filepath)
         if cached is not None:
             return cached
+        if _HISTORY_COMMIT_RE.search(filepath):
+            stripped = _HISTORY_COMMIT_RE.sub('', filepath)
+            rel = Path(stripped).as_posix() if stripped else ''
+            self._rel_cache[filepath] = rel
+            return rel
         try:
             # T29f: resolve_path, so a symlink loop does not raise
             rel = resolve_path(filepath).relative_to(self._root).as_posix()

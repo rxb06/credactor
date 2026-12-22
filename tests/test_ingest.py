@@ -4263,15 +4263,29 @@ def test_unresolvable_path_is_counted_invalid(tmp_path, error):
 
 
 class TestDedupKeepsFileWideSweep:
-    def test_external_duplicate_replaces_native_part(self):
-        part = _make_finding(severity='critical')
+    def test_external_duplicate_replaces_native_part_with_hidden(self):
+        # The external finding names the value on its own, so it is swept from
+        # the whole file; it stays hidden in reports like the part it replaces.
+        part = _make_finding(ftype='pattern:connection string', severity='high')
         part['no_sweep'] = True
-        external = _make_finding(severity='high')
+        external = _make_finding(severity='critical')
         result = deduplicate_findings([part, external])
         assert len(result) == 1
         assert 'no_sweep' not in result[0]
+        assert result[0]['hidden'] is True
         assert result[0]['type'] == external['type']
         assert result[0]['severity'] == 'critical'
+
+    def test_native_duplicate_replaces_native_part_with_hidden(self):
+        part = _make_finding(ftype='pattern:connection string', severity='critical')
+        part['no_sweep'] = True
+        native = _make_finding(ftype='variable:DB_PASS', severity='high')
+        result = deduplicate_findings([part, native])
+        assert len(result) == 1
+        assert 'no_sweep' not in result[0]
+        assert result[0]['type'] == native['type']
+        assert result[0]['severity'] == 'critical'
+        assert result[0]['hidden'] is True
         assert part['no_sweep'] is True
 
     def test_two_parts_stay_no_sweep(self):
@@ -4279,3 +4293,224 @@ class TestDedupKeepsFileWideSweep:
         a['no_sweep'] = True
         result = deduplicate_findings([a, a.copy()])
         assert result[0]['no_sweep'] is True
+
+
+class TestHiddenUrlPartIngestRegression:
+    """An external finding of a hidden URL password keeps it hidden."""
+
+    @staticmethod
+    def _pw() -> str:
+        return 'X9kL' + 'm2PqR7vT'
+
+    @staticmethod
+    def _runs3(text: str) -> list[str]:
+        return [text[i : i + 3] for i in range(len(text) - 2)]
+
+    @pytest.mark.parametrize('scanner', ['gitleaks', 'trufflehog', 'betterleaks'])
+    def test_external_duplicate_keeps_url_pw_hidden(self, tmp_path, scanner, monkeypatch, capsys):
+        from credactor.config import Config
+        from credactor.redactor import fix_all, interactive_review
+        from credactor.scanner import scan_file
+        from credactor.utils import hidden_values
+
+        pw = self._pw()
+        tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        app = repo / 'app.py'
+        app.write_text(
+            f'DSN = "postgres://{tok}:{pw}@db.example.com/prod"\n',
+            encoding='utf-8',
+        )
+
+        native = scan_file(str(app))
+        assert any(f['full_value'] == pw and f.get('no_sweep') for f in native)
+
+        if scanner == 'gitleaks':
+            report = _write_report(
+                tmp_path,
+                [
+                    _make_gitleaks_finding(
+                        File='app.py',
+                        StartLine=1,
+                        EndLine=1,
+                        Secret=pw,
+                        Match=pw,
+                        RuleID='generic-api-key',
+                    )
+                ],
+            )
+            ext = ingest_gitleaks(str(report), str(repo))
+        elif scanner == 'trufflehog':
+            report = _write_ndjson(
+                tmp_path,
+                [
+                    _make_trufflehog_finding(
+                        Raw=pw,
+                        DetectorName='Generic',
+                        SourceMetadata={
+                            'Data': {'Filesystem': {'file': str(app), 'line': 1}},
+                        },
+                    )
+                ],
+            )
+            ext = ingest_trufflehog(str(report), str(repo))
+        else:
+            report = _write_betterleaks_report(
+                tmp_path,
+                [
+                    _make_betterleaks_finding(
+                        Attributes={
+                            'path': 'app.py',
+                            'resource': 'fs.content',
+                            'confidence': 'high',
+                        },
+                        StartLine=1,
+                        EndLine=1,
+                        Secret=pw,
+                        Match=pw,
+                        RuleID='generic-api-key',
+                    )
+                ],
+            )
+            ext = ingest_betterleaks(str(report), str(repo))
+
+        assert len(ext) == 1
+        merged = deduplicate_findings(native + ext)
+        assert pw in hidden_values(merged)
+
+        runs = self._runs3(pw)
+        buf = io.StringIO()
+        print_report(merged, str(repo), no_color=True, stream=buf)
+        text_out = buf.getvalue()
+        json_out = json_report(merged, str(repo))
+        sarif_out = sarif_report(merged, str(repo))
+
+        monkeypatch.setattr('builtins.input', lambda *_a: 'n')
+        interactive_review(merged, str(repo), Config(no_backup=True))
+        review_out = capsys.readouterr().out
+
+        for out in (text_out, json_out, sarif_out, review_out):
+            for run in runs:
+                assert run not in out
+
+        cfg = Config(no_backup=True)
+        assert fix_all(merged, str(repo), cfg) == 0
+        after = app.read_text(encoding='utf-8')
+        assert pw not in after
+
+    def test_native_duplicate_replaces_no_sweep_but_preserves_hidden(self):
+        pw = self._pw()
+        part = _make_finding(
+            full_value=pw,
+            ftype='pattern:connection string',
+            severity='high',
+        )
+        part['no_sweep'] = True
+        native = _make_finding(
+            full_value=pw,
+            ftype='variable:DB_PASS',
+            severity='high',
+        )
+        result = deduplicate_findings([part, native])
+        assert len(result) == 1
+        assert 'no_sweep' not in result[0]
+        assert result[0].get('hidden') is True
+
+    def test_dedup_raised_severity_masks_hidden_path(self, tmp_path, credactor_caplog):
+        pw = self._pw()
+        path = str(tmp_path / pw / 'app.py')
+        part = _make_finding(
+            file=path,
+            line=1,
+            full_value=pw,
+            ftype='pattern:connection string',
+            severity='high',
+        )
+        part['no_sweep'] = True
+        ext = _make_finding(
+            file=path,
+            line=1,
+            full_value=pw,
+            ftype='external:trufflehog:Generic',
+            severity='critical',
+        )
+        with credactor_caplog.at_level(logging.INFO, logger='credactor'):
+            deduplicate_findings([part, ext])
+        msgs = [
+            r.getMessage() for r in credactor_caplog.records if 'Dedup raised severity' in r.message
+        ]
+        assert len(msgs) == 1
+        for run in self._runs3(pw):
+            assert run not in msgs[0]
+        assert '[REDACTED]' in msgs[0]
+
+
+class TestExternalPieceOfUrlPassword:
+    """A report that names only a later piece of a hidden URL password."""
+
+    def test_piece_stays_hidden_and_counts_as_resolved(self, tmp_path):
+        from credactor.config import Config
+        from credactor.redactor import fix_all
+        from credactor.scanner import scan_file
+
+        pw = 'X9kL' + 'm2PqR7vT'
+        tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        app = repo / 'app.py'
+        app.write_text(f'U = "https://admin:{pw}@h.example.com/?key={tok}"\n', encoding='utf-8')
+        report = _write_report(
+            tmp_path,
+            [_make_gitleaks_finding(File='app.py', StartLine=1, Secret=pw[2:], Match=pw[2:])],
+        )
+        ext = ingest_gitleaks(str(report), str(repo))
+        assert len(ext) == 1
+        merged = deduplicate_findings(scan_file(str(app)) + ext)
+
+        buf = io.StringIO()
+        print_report(merged, str(repo), no_color=True, stream=buf)
+        outputs = (buf.getvalue(), json_report(merged, str(repo)), sarif_report(merged, str(repo)))
+        for out in outputs:
+            assert not any(pw[i : i + 3] in out for i in range(len(pw) - 2))
+
+        assert fix_all(merged, str(repo), Config(no_backup=True)) == 0
+        assert pw[2:] not in app.read_text(encoding='utf-8')
+
+
+class TestExternalDuplicateOfUrlPasswordIsSwept:
+    def test_copy_elsewhere_in_file_is_cleared_and_hidden(self, tmp_path, capsys):
+        from credactor.config import Config
+        from credactor.redactor import fix_all
+        from credactor.scanner import scan_file
+
+        pw = 'X9kL' + 'm2PqR7vTz4Wq'
+        tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        app = repo / 'app.py'
+        app.write_text(
+            f'DB = "postgres://admin:{pw}@db.example.com/app?key={tok}"\nBACKUP = "{pw}"\n',
+            encoding='utf-8',
+        )
+        report = _write_report(
+            tmp_path,
+            [
+                _make_gitleaks_finding(
+                    File='app.py',
+                    StartLine=1,
+                    EndLine=1,
+                    Secret=pw,
+                    Match=pw,
+                    RuleID='generic-api-key',
+                )
+            ],
+        )
+        findings = deduplicate_findings(
+            scan_file(str(app)) + ingest_gitleaks(str(report), str(repo))
+        )
+        unresolved = fix_all(findings, str(repo), Config(no_backup=True))
+        out = capsys.readouterr()
+        assert unresolved == 0
+        assert pw not in app.read_text(encoding='utf-8')
+        assert pw[:4] not in out.out + out.err

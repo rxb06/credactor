@@ -180,7 +180,7 @@ CRED_VAR_PATTERNS = re.compile(
     # prefix (which demands a _/- separator — okapi_key stays unmatched).
     # The old standalone `apikey` alternative is subsumed.
     r'(?:\w+[_\-])?api[_\-]?key|api[_\-]?token|'
-    r'auth[_\-]?token|access[_\-]?token|bearer[_\-]?token|'
+    r'(?:\w+[_\-])?(?:o?auth|access|bearer|refresh|bot)[_\-]?token|'
     r'client[_\-]?secret|secret[_\-]?key|app[_\-]?secret|'
     r'(?:\w+[_\-])?secret(?:[_\-]\w+)?|'
     r'private[_\-]?key|signing[_\-]?key|'
@@ -194,7 +194,7 @@ CRED_VAR_PATTERNS = re.compile(
     r'mongo[_\-]?(?:uri|url|password)|redis[_\-]?(?:url|password)|'
     r'database[_\-]?url|db[_\-]?(?:url|uri)|db[_\-]?conn(?:ection)?(?:[_\-]?string)?|'
     r'smtp[_\-]?password|mail[_\-]?password|'
-    r'webhook[_\-]?secret|bot[_\-]?token|'
+    r'webhook[_\-]?secret|'
     r'consumer[_\-]?key|consumer[_\-]?secret|'
     # bare `token` last: a literal alternative only — \b cannot match after
     # '_' or inside camelCase, so snake/camel compounds (csrf_token,
@@ -204,7 +204,7 @@ CRED_VAR_PATTERNS = re.compile(
     # session-token / id-token are genuine secrets (fail-closed), at the
     # accepted cost that kebab cursors (next-page-token:) with high-entropy
     # values flag too — suppressible via the usual mechanisms; see tests.
-    r'refresh[_\-]?token|oauth[_\-]?token|token'
+    r'token'
     r')\b',
     re.IGNORECASE,
 )
@@ -245,20 +245,38 @@ _GITLAB_RE = re.compile(
     rf'|\b(?:gldt|glrt|glft|glsoat|glffct|glimt|glagent|gloas|glcbt|glptt)-[0-9A-Za-z_-]{{20,70}}{_END}'
 )
 _NPM_RE = re.compile(r'\bnpm_[0-9a-zA-Z]{36}\b')
-_PYPI_RE = re.compile(r'\bpypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[0-9A-Za-z_-]{16,}')
+_PYPI_RE = re.compile(
+    rf'\bpypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[0-9A-Za-z_-]{{16,}}(?:\.[0-9A-Za-z_-]+)*{_END}'
+)
 
 # #17 – Connection strings with embedded credentials (scheme://user:pass@host)
-_CONN_STRING_RE = re.compile(
-    # S4: bounded runs (no unbounded '+') keep matching linear, not O(n^2), on
-    # adversarial input — the credential parts of a real URL are short.
-    r'[a-zA-Z][a-zA-Z0-9+.-]{0,30}://[^:@\s]{1,256}:[^@\s]{1,256}@[^\s"\']{3,256}'
+_CONN_START = (
+    # S4: bounded userinfo runs keep matching linear on adversarial input while
+    # the host/path/query tail stays unbounded so long URLs match whole. The
+    # user name may be empty (redis://:pw@host) and cannot hold '/'. The
+    # password can, since generated passwords often do, and may even start with
+    # digits followed by '/' unless that path runs into a query, fragment, or
+    # '@scope' (host:8080/path?email=a@b and host:443/@scope are not credentials).
+    r'[a-zA-Z][a-zA-Z0-9+.-]{0,30}://[^:@/\s]{0,256}:'
+    r'(?!\d{1,5}/(?:[^@\s]*[?#]|@))[^@\s]{1,256}@'
 )
-# The user:password part of a _CONN_STRING_RE match, same character classes.
-_CONN_USERINFO_RE = re.compile(r'://(?P<userinfo>[^:@\s]{1,256}:(?P<password>[^@\s]{1,256}))@')
+_CONN_STRING_RE = re.compile(_CONN_START + r'[^\s"\']{3,}')
+# Its start alone, to look for the next URL without reading to the end each time.
+_CONN_START_RE = re.compile(_CONN_START)
+# The user:password part of a _CONN_STRING_RE match, same character classes. A
+# password written with a raw '@' runs to the last '@' before the path.
+_CONN_USERINFO_RE = re.compile(
+    r'://(?P<userinfo>[^:@/\s]{0,256}:'
+    r'(?P<password>(?!\d{1,5}/(?:[^@\s]*[?#]|@))[^@\s]{1,256}'
+    r'(?:@[^@/?#\s"\'`]{0,256}(?=@))*))@'
+)
+# What can stand between two URLs written without a space, at the end of the
+# first one.
+_URL_JOIN_RE = re.compile(r'(?:[,;|\\]|\)\(|<br ?/?>)+\Z')
 # A key=value query or fragment parameter of a connection-string URL. The value
 # stops at a backslash or bracket, which a URL would carry percent-encoded.
 _URL_PARAM_RE = re.compile(
-    r'[?&;#](?P<key>[A-Za-z0-9_.-]{1,64})=(?P<value>[^&;#\s"\'`<>()\\\[\]{}]{1,256})'
+    r'[?&;#](?P<key>[A-Za-z0-9_.-]{1,64})=(?P<value>[^&;#\s"\'`<>()\\\[\]{}]+)'
 )
 
 # #18 – PEM private key header. T29d: PKCS#8 ENCRYPTED and PGP armoured keys too.
@@ -275,7 +293,7 @@ _OPENAI_RE = re.compile(
 _ANTHROPIC_RE = re.compile(rf'\bsk-ant-(?:api03|admin01)-[A-Za-z0-9_-]{{93}}AA{_END}')
 _HUGGINGFACE_RE = re.compile(r'\b(?:hf|api_org)_[A-Za-z]{34}\b')
 _GROQ_RE = re.compile(r'\bgsk_[A-Za-z0-9]{52}\b')
-_ATLASSIAN_RE = re.compile(r'\bATATT3[A-Za-z0-9_=-]{186}')
+_ATLASSIAN_RE = re.compile(r'\bATATT3[A-Za-z0-9_=-]{186,}(?:\.[A-Za-z0-9_=-]+)*(?![A-Za-z0-9_=-])')
 _DOCKERHUB_RE = re.compile(rf'\bdckr_(?:pat_[A-Za-z0-9_-]{{27}}|oat_[A-Za-z0-9_-]{{32}}){_END}')
 _DIGITALOCEAN_RE = re.compile(r'\bdo[opr]_v1_[a-f0-9]{64}\b')
 _AZURE_AD_RE = re.compile(
@@ -286,7 +304,9 @@ _VERCEL_RE = re.compile(rf'\bvc[parik]_[A-Za-z0-9_-]{{56}}{_END}')
 _CLOUDFLARE_RE = re.compile(r'\bcf[ua]t_[A-Za-z0-9]{40}[a-f0-9]{8}\b')
 _DATABRICKS_RE = re.compile(r'\bdapi[a-f0-9]{32}(?:-\d)?\b')
 _VAULT_RE = re.compile(rf'\bhv[sb]\.[A-Za-z0-9_-]{{90,300}}{_END}')
-_TERRAFORM_CLOUD_RE = re.compile(r'\b[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{60,70}')
+_TERRAFORM_CLOUD_RE = re.compile(
+    r'\b[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{60,}(?:\.[A-Za-z0-9_=-]+)*(?![A-Za-z0-9_=-])'
+)
 # Webhook URLs match whole, scheme included when present, so env mode can
 # swap the full URL for one variable. The path must end where the match ends:
 # a match that stopped inside a longer path would leave the rest of the secret
@@ -299,12 +319,27 @@ _DISCORD_WEBHOOK_RE = re.compile(
     r'(?:\bhttps?://)?(?:\b(?:canary|ptb)\.)?\bdiscord(?:app)?\.com/api/(?:v\d{1,2}/)?'
     rf'webhooks/\d{{17,20}}/[A-Za-z0-9_-]{{60,100}}{_END}'
 )
+
+
+def is_webhook_url(value: str) -> bool:
+    """Return True when *value* is a Slack or Discord webhook URL."""
+    return (
+        _SLACK_WEBHOOK_RE.fullmatch(value) is not None
+        or _DISCORD_WEBHOOK_RE.fullmatch(value) is not None
+    )
+
+
 # The token also appears in Bot API URLs, glued to the path: .../bot<id>:AA...
+# A longer word ending in "bot" counts too: the shape alone is specific enough.
 _TELEGRAM_RE = re.compile(rf'(?:(?<=bot)|\b)\d{{8,10}}:AA[A-Za-z0-9_-]{{33}}{_END}')
 _SENDGRID_RE = re.compile(rf'\bSG\.[A-Za-z0-9_-]{{22}}\.[A-Za-z0-9_-]{{43}}{_END}')
-# SK... is the key SID. Take the secret too when it follows as SID:secret, so
-# the secret is not left in clear next to a redacted SID.
-_TWILIO_RE = re.compile(r'\bSK[0-9a-f]{32}(?::[A-Za-z0-9]{32})?\b')
+# SK... is the key SID and AC... is the account SID. Take the secret too when
+# it follows as SID:secret, so the secret is not left in clear next to a
+# redacted SID.
+_TWILIO_RE = re.compile(
+    rf'\bSK[0-9a-f]{{32}}(?::[A-Za-z0-9_-]+)?{_END}'
+    rf'|\bAC[0-9a-f]{{32}}:[0-9a-fA-F]{{32,}}{_END}'
+)
 _STRIPE_WEBHOOK_RE = re.compile(r'\bwhsec_[A-Za-z0-9]{32,64}\b')
 _SQUARE_RE = re.compile(rf'\b(?:sq0atp|sq0csp)-[A-Za-z0-9_-]{{22,43}}{_END}')
 # EAAA is a weak prefix: base64 of zero-padded binary data (fonts) often
@@ -313,10 +348,12 @@ _SQUARE_RE = re.compile(rf'\b(?:sq0atp|sq0csp)-[A-Za-z0-9_-]{{22,43}}{_END}')
 # base64, so it may precede the token (SQUARE_TOKEN=EAAA...).
 _SQUARE_EAAA_RE = re.compile(r'(?<![A-Za-z0-9+/_-])EAAA[A-Za-z0-9_-]{60}(?![A-Za-z0-9+/=_-])')
 _SHOPIFY_RE = re.compile(r'\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b')
-_SENTRY_RE = re.compile(r'\bsntryu_[a-f0-9]{64}\b|\bsntrys_eyJ[A-Za-z0-9+/=_-]{60,500}')
+_SENTRY_RE = re.compile(
+    r'\bsntryu_[a-f0-9]{64}\b|\bsntrys_eyJ[A-Za-z0-9+/=_-]{60,}(?:\.[A-Za-z0-9+/=_-]+)*(?![A-Za-z0-9+/=_-])'
+)
 _NEW_RELIC_RE = re.compile(r'\bNR(?:AK-[A-Za-z0-9]{27}|II-[A-Za-z0-9-]{32}|JS-[a-f0-9]{19})\b')
 _GRAFANA_RE = re.compile(
-    r'\bglsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}\b|\bglc_[A-Za-z0-9+/]{32,400}={0,3}'
+    r'\bglsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}\b|\bglc_[A-Za-z0-9+/=_-]{32,}(?:\.[A-Za-z0-9+/=_-]+)*(?![A-Za-z0-9+/=_-])'
 )
 _POSTMAN_RE = re.compile(r'\bPMAK-[a-f0-9]{24}-[a-f0-9]{34}\b')
 _NOTION_RE = re.compile(r'\bntn_[0-9]{11}[A-Za-z0-9]{35}\b')
@@ -535,7 +572,7 @@ VALUE_PATTERNS: list[ValuePattern] = [
         'Twilio API key',
         0.0,
         'critical',
-        keywords=('SK',),
+        keywords=('SK', 'AC'),
         env_name='TWILIO_API_KEY',
     ),
     ValuePattern(
@@ -661,10 +698,11 @@ ASSIGNMENT_RE = re.compile(
         ["']?                          # optional closing quote around key name
         \s*(?::=|[:=])\s*              # assignment, dict colon, or Go := (M4)
         (?:
-            (?P<q>["'])                # opening quote
+            (?P<q>["'`])               # opening quote or backtick
             (?P<val_q>(?:(?!(?P=q)).)+)  # value: everything up to matching quote
             (?P=q)                     # closing quote
         |
+            `?                         # unclosed multiline backtick opening
             (?P<val_u>
                 \$\{[A-Za-z_][A-Za-z0-9_]*\}   # complete ${POSIX_NAME}: keep the
                                                # closing brace so the safe-value
@@ -673,7 +711,7 @@ ASSIGNMENT_RE = re.compile(
                                                # must keep arriving unclosed (the
                                                # fallback can be a real secret)
             |
-                [^\s#;,\]}"']+         # unquoted: stop at whitespace/comment/delimiters/quotes
+                [^\s#;,\]}"'`][^\s#;,\]}"']*   # unquoted: keep internal backticks
             )
         )
     """,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 
+from .patterns import is_webhook_url
 from .utils import entropy
 
 MASK_FILL = '....'
@@ -50,7 +51,7 @@ def partial_mask(value: str, keep_start: int = 4, keep_end: int = 4) -> tuple[st
     """Return ``(mask, '')`` for a maskable token, or ``(None, reason)``."""
     if not (0 <= keep_start <= MASK_MAX_KEEP and 0 <= keep_end <= MASK_MAX_KEEP):
         raise ValueError('keep_start and keep_end must be between 0 and 4')
-    if not _MASKABLE_RE.fullmatch(value):
+    if not _MASKABLE_RE.fullmatch(value) or is_webhook_url(value):
         return None, NOT_A_TOKEN
     core = value.rstrip('=')
     cap = _tier_keep(len(core))
