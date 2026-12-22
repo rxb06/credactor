@@ -4446,6 +4446,38 @@ class TestHiddenUrlPartIngestRegression:
         assert '[REDACTED]' in msgs[0]
 
 
+class TestExternalPieceOfUrlPassword:
+    """A report that names only a later piece of a hidden URL password."""
+
+    def test_piece_stays_hidden_and_counts_as_resolved(self, tmp_path):
+        from credactor.config import Config
+        from credactor.redactor import fix_all
+        from credactor.scanner import scan_file
+
+        pw = 'X9kL' + 'm2PqR7vT'
+        tok = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        app = repo / 'app.py'
+        app.write_text(f'U = "https://admin:{pw}@h.example.com/?key={tok}"\n', encoding='utf-8')
+        report = _write_report(
+            tmp_path,
+            [_make_gitleaks_finding(File='app.py', StartLine=1, Secret=pw[2:], Match=pw[2:])],
+        )
+        ext = ingest_gitleaks(str(report), str(repo))
+        assert len(ext) == 1
+        merged = deduplicate_findings(scan_file(str(app)) + ext)
+
+        buf = io.StringIO()
+        print_report(merged, str(repo), no_color=True, stream=buf)
+        outputs = (buf.getvalue(), json_report(merged, str(repo)), sarif_report(merged, str(repo)))
+        for out in outputs:
+            assert not any(pw[i : i + 3] in out for i in range(len(pw) - 2))
+
+        assert fix_all(merged, str(repo), Config(no_backup=True)) == 0
+        assert pw[2:] not in app.read_text(encoding='utf-8')
+
+
 class TestExternalDuplicateOfUrlPasswordIsSwept:
     def test_copy_elsewhere_in_file_is_cleared_and_hidden(self, tmp_path, capsys):
         from credactor.config import Config

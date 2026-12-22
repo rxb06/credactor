@@ -129,6 +129,7 @@ _VENDOR_PLACEHOLDER_SEGMENTS: frozenset[str] = _VENDOR_PLACEHOLDER_MARKERS | {
     'pass',
     'pwd',
     'me',
+    'with',
     'this',
     'my',
     'test',

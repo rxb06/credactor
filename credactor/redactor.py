@@ -1265,8 +1265,9 @@ def _covered_by_replaced_span(
     orig_line = orig_lines.get(idx)
     if orig_line is None:
         return False
-    orig_at = _value_position(orig_line, finding)
-    if orig_at is None:
+    # The value is already off the line, so a match inside a longer word counts.
+    orig_at = orig_line.find(finding['full_value'])
+    if orig_at < 0:
         return False
     orig_end = orig_at + len(finding['full_value'])
     return any(

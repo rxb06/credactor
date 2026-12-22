@@ -112,6 +112,20 @@ class TestHiddenMasking:
         ]
         assert hidden_values(findings) == frozenset({'pw1', 'pw2'})
 
+    def test_hidden_values_includes_an_external_piece_of_a_part_on_the_same_line(self):
+        pw = 'X9kL' + 'm2PqR7vT'
+        part = {'file': 'a', 'line': 1, 'type': 'pattern:connection string', 'full_value': pw}
+        part['no_sweep'] = True
+
+        def external(value, line=1):
+            return {'file': 'a', 'line': line, 'type': 'external:gitleaks:x', 'full_value': value}
+
+        inner, tail = pw[2:], pw[-5:] + '@db.example.com'
+        assert hidden_values([external(inner), part, external(tail)]) == {pw, inner, tail}
+        assert hidden_values([part, external(inner, line=2)]) == {pw}
+        # One shared character is chance, not a piece of the password.
+        assert hidden_values([part, external(pw[-1] + 'zzQ8wN4e')]) == {pw}
+
     def test_hidden_values_reads_explicit_url_password_field(self):
         findings = [
             {

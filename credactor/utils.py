@@ -245,18 +245,37 @@ def mask_secret(value: str, *, visible: int = 4) -> str:
 _CONN_PW_RE = re.compile(r'://[^:@/\s]*:(?P<password>[^@\s]+)@')
 
 
+def _starts_inside(value: str, hidden: str) -> bool:
+    """Whether *value* is a piece of *hidden*, or begins with its last
+    characters (two or more, since one can match by chance)."""
+    return value in hidden or any(value.startswith(hidden[-n:]) for n in range(2, len(hidden)))
+
+
 def hidden_values(findings: Iterable[Mapping[str, Any]]) -> frozenset[str]:
     """The values reports show no character of: parts cut out of a URL
     (``no_sweep``) or merged from one (``hidden``). Their first characters can
-    be most of a short password."""
+    be most of a short password. An external report can name a later piece of
+    such a part, so its value is hidden too when it is on the same line."""
     out: set[str] = set()
+    by_line: dict[tuple[Any, Any], set[str]] = {}
+    external: list[Mapping[str, Any]] = []
     for f in findings:
         val = f['full_value']
-        if (f.get('no_sweep') or f.get('hidden')) and val:
-            out.add(val)
+        if not val:
+            continue
+        if f.get('no_sweep') or f.get('hidden'):
+            parts = by_line.setdefault((f.get('file'), f.get('line')), set())
+            parts.add(val)
             pw = f.get('url_password')
             if isinstance(pw, str) and pw:
-                out.add(pw)
+                parts.add(pw)
+            out |= parts
+        elif str(f.get('type', '')).startswith('external:'):
+            external.append(f)
+    for f in external:
+        parts = by_line.get((f.get('file'), f.get('line')), set())
+        if any(_starts_inside(f['full_value'], part) for part in parts):
+            out.add(f['full_value'])
     return frozenset(out)
 
 
