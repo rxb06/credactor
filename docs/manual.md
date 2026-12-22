@@ -348,6 +348,12 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   skipped and an approved finding, the approval releases the line for the
   sweep of *approved* values (disclosed by the `[WARN]`); the skipped
   finding's own value is never cleared.
+- **A password cut out of a URL is swept only on its own line.** When a URL
+  also holds a provider token, its password is replaced on that line and not in
+  the rest of the file, where the same text can be an ordinary word. A
+  connection string without a token is replaced whole, and the sweep looks for
+  copies of the whole string, not of the password. Search the file for other
+  copies of a URL password after a fix.
 - **The sweep never rewrites a suppressed line.** A line carrying
   `credactor:ignore`, or one named by a `.credactorignore` `file:line` entry,
   is left as it is by the sweep, in `--fix-all` and in interactive review, even
@@ -405,8 +411,9 @@ Properties and rules:
   tier limits and asks `Keep these fragments in the files? [y/N]:` at a
   terminal. `--yes` does not answer or skip this prompt, and there is no flag,
   config key, or environment variable that does. Without a terminal, the run
-  aborts with exit **1**. Prompts, mask warnings and the `Aborted:` line go
-  to stderr when stdout is redirected, buffered input is flushed before reading the mask answer, and
+  aborts with exit **1**. Prompts, the `--fix-all` banner, the `--no-backup`
+  warning and the `Aborted:` line go to stderr when stdout is redirected (in
+  every mode), buffered input is flushed before reading the mask answer, and
   mask mode aborts unless the prompt stream is a terminal. Mask mode cannot run
   unattended in a script or pipeline.
 - **Fixed windows and deterministic output.** The mask depends only on the
@@ -599,7 +606,7 @@ never appears (verified: masked in JSON and SARIF).
 
 A secret found in the run is also masked where it appears in a path, in every
 format (the `Scanning:` line on stderr is printed before the scan and shows the
-target as you typed it): the text report adds a note under the `FILE:` line, and the SARIF
+full path of the target, unmasked): the text report adds a note under the `FILE:` line, and the SARIF
 message says the same. Paths and types are masked only with values of at
 least 8 characters that are not a plain number or a plain word (letters in
 one case, or capitalised), so a password that is also a word does not change
@@ -799,9 +806,12 @@ locations. Verified: each of the following yields 0 findings:
   Doppler, 1Password `op://`), property access (`self.config.password`), function
   calls/defs (`get_secret()`, `def get_password(password="default")`), and
   Terraform refs (`var.password`, `local.secret`, `module.db.password`, `data.*`).
-  In `.sh` and `.bash` files, a value in backticks is treated as a command
-  substitution and is not reported as an assignment value, while a secret inside
-  the command or elsewhere on the line is still reported.
+  A shell command in backticks is not reported as an assignment value, while a
+  secret inside the command or elsewhere on the line still is. In every file
+  type except JavaScript, TypeScript and Go, where backticks quote a string,
+  text with a space in it counts as a command. In `.sh` and `.bash` files one
+  word counts as well, unless the line is a comment. A first word that mixes
+  capitals, small letters and digits is never taken for a command.
 - **Hashes, not secrets:** three cases. (1) A credential-named variable whose
   name ends in `_hash`, `_hashed`, `_digest`, `_checksum`, `_fingerprint`, or
   `_hmac` (e.g. `secret_hash`). Two further suffixes, `_encrypted` and

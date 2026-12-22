@@ -73,7 +73,11 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   `--replace-with mask`), not swept from the rest of the file unless it is
   also reported on its own, and the rest of the URL is kept. Placeholders such
   as `${VAR}`, `{pw}` or `****` are left. `$NAME` and `{{name}}` are left only
-  when the name does not look like a secret.
+  when the name does not look like a secret. A password that holds an `@` is
+  taken up to the last `@` before the path.
+- **URLs joined without a space.** In a list such as
+  `amqp://u:pw@host1,amqp://u:pw@host2`, each URL is now a finding of its own,
+  so one with a placeholder password does not hide the next.
 - **Secrets in triple-quoted and template strings are reported at their own
   line.** A secret only the block scan finds (a bare value on a line inside
   the string, or one past the 4,096-character line limit) was reported at the
@@ -123,8 +127,12 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 - **Text report.** A finding in a multi-line string shows only its own line,
   not the lines around it. A URL password repeated elsewhere on the reported
   line is masked too.
-- **Interactive review with redirected output.** The prompts go to stderr when
+- **Prompts with redirected output.** The interactive prompts, the `--fix-all`
+  banner, the `--no-backup` warning and the `Aborted:` line go to stderr when
   stdout is redirected, so they no longer end up in the output file.
+- **Shell commands in backticks.** A command such as
+  ``PASSWORD=`get-secret` `` in a `.sh` or `.bash` file is no longer reported
+  as a secret. A value in backticks in a shell comment still is.
 - **Ingested findings inside a wider one.** When the wider finding is
   replaced, the one inside it counts as resolved instead of failed.
 
