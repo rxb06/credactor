@@ -25,7 +25,7 @@ If you use [pre-commit](https://pre-commit.com), add this to `.pre-commit-config
 ```yaml
 repos:
   - repo: https://github.com/rxb06/credactor
-    rev: v2.7.5  # pin to a release tag
+    rev: v2.8.0  # pin to a release tag
     hooks:
       - id: credactor
 ```
@@ -68,7 +68,7 @@ The published action wraps the steps below, so a workflow does not have to write
 its own install and argument plumbing:
 
 ```yaml
-- uses: rxb06/credactor@v2.7.5
+- uses: rxb06/credactor@v2.8.0
 ```
 
 It is a composite action: it installs Credactor from PyPI, runs it, writes a job
@@ -84,7 +84,7 @@ permissions:
 
 steps:
   - uses: actions/checkout@v7
-  - uses: rxb06/credactor@v2.7.5
+  - uses: rxb06/credactor@v2.8.0
     with:
       format: sarif
       upload-sarif: true
@@ -98,7 +98,7 @@ Gating on a combined native and Gitleaks result:
   run: gitleaks dir . -f json -r gitleaks.json
   continue-on-error: true
 
-- uses: rxb06/credactor@v2.7.5
+- uses: rxb06/credactor@v2.8.0
   with:
     from-gitleaks: gitleaks.json
 ```
@@ -141,11 +141,11 @@ environment with Credactor on the PATH. Pin the version so a new release cannot
 change the gate under you:
 
 ```bash
-pip install credactor==2.7.5
+pip install credactor==2.8.0
 credactor --ci .
 ```
 
-With uv, `uvx credactor@2.7.5 --ci .` installs and runs it in one step.
+With uv, `uvx credactor@2.8.0 --ci .` installs and runs it in one step.
 
 ### GitHub Actions
 
@@ -196,7 +196,7 @@ Use `--verbose` in CI to log suppressed findings for audit trails.
 credential-scan:
   image: python:3.12-slim
   script:
-    - pip install credactor==2.7.5
+    - pip install credactor==2.8.0
     - credactor --ci --format json . > credential-report.json
   artifacts:
     when: always

@@ -180,7 +180,7 @@ With the pre-commit framework, use the published hook:
 ```yaml
 repos:
   - repo: https://github.com/rxb06/credactor
-    rev: v2.7.5
+    rev: v2.8.0
     hooks:
       - id: credactor
 ```
@@ -236,7 +236,7 @@ it never rewrites the checkout, and it fails the step on findings or errors:
 ```yaml
 steps:
   - uses: actions/checkout@v7
-  - uses: rxb06/credactor@v2.7.5
+  - uses: rxb06/credactor@v2.8.0
 ```
 
 See [ci_integration.md](ci_integration.md) for every Action input and output,

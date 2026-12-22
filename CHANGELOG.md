@@ -12,6 +12,8 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-22
+
 ### Added
 
 - **Partial mask replacement mode (`--replace-with mask`, #33).** Rewrites plain
@@ -946,6 +948,7 @@ superseded. Resolvers will only select **2.3.3** (the last release supporting
 Python 3.10 — see the versioning note above) or **2.4.0+**; yanked versions
 remain installable solely via exact `==` pins.
 
+[2.8.0]: https://github.com/rxb06/credactor/compare/v2.7.5...v2.8.0
 [2.7.5]: https://github.com/rxb06/credactor/compare/v2.7.4...v2.7.5
 [2.7.4]: https://github.com/rxb06/credactor/compare/v2.7.2...v2.7.4
 [2.7.2]: https://github.com/rxb06/credactor/compare/v2.6.0...v2.7.2
