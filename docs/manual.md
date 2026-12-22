@@ -80,8 +80,9 @@ default rule sets.
 ### Entropy model
 
 - **Deterministic matches have no entropy floor.** Provider prefixes and PEM
-  blocks flag regardless of randomness, so a *format-valid placeholder also flags*
-  (suppress via `.credactorignore`). Verified: a `ghp_…` token is found even with
+  blocks flag regardless of randomness, so most *format-valid example keys also
+  flag* (suppress via `.credactorignore`). The exception is a token whose whole
+  body is placeholder words (`your-token-here`) or a run of `x`. Verified: a `ghp_…` token is found even with
   `entropy_threshold = 6.0`. These are also scanned **inside comments**, so a
   commented-out live-shaped key is still caught. Slack and Discord webhook URLs
   are deterministic too, so they are scanned with no entropy floor and found
@@ -121,7 +122,8 @@ Exactly one *behaviour* applies per run; the precedence/forcing rules are in
 `Replace? [y/N]`. `y` redacts that finding (creating a `.bak`), `n`/Enter skips.
 Requires a TTY once there are findings to prompt for: piped stdin is then
 rejected with exit 1, while a clean tree still reports and exits 0 (use `--dry-run`/`--ci`
-to report, or `--fix-all --yes` to redact unattended). Git Bash/mintty on
+to report, or `--fix-all --yes` to redact unattended; mask mode cannot run
+unattended). Git Bash/mintty on
 Windows is seen as a pipe by native Python; run `winpty credactor …` there.
 Exit code is **1** if any finding is left unresolved, and **0** if all are
 resolved or none were found.
@@ -273,6 +275,10 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
 
 - **`--replacement` works in `sentinel` mode too**: it overrides the sentinel
   string (verified: `--replacement JUSTREPL` → `api_key = "JUSTREPL"`).
+- **Re-scan with the same `--replacement`.** A URL whose password was replaced
+  by your own string is reported again by a plain `--ci`, which cannot know the
+  string. Pass the same `--replacement`, or set `replacement` in
+  `.credactor.toml`.
 - **Env-mode variable naming derives from the finding**, not always the variable
   name: a *variable* finding `api_key = …` → `os.environ["API_KEY"]`; a *pattern*
   finding (a `ghp_…` token) → `os.environ["GITHUB_TOKEN"]`. Vendor pattern
@@ -399,8 +405,8 @@ Properties and rules:
   tier limits and asks `Keep these fragments in the files? [y/N]:` at a
   terminal. `--yes` does not answer or skip this prompt, and there is no flag,
   config key, or environment variable that does. Without a terminal, the run
-  aborts with exit **1**. Prompts and mask warnings go to stderr when stdout
-  is redirected, buffered input is flushed before reading the mask answer, and
+  aborts with exit **1**. Prompts, mask warnings and the `Aborted:` line go
+  to stderr when stdout is redirected, buffered input is flushed before reading the mask answer, and
   mask mode aborts unless the prompt stream is a terminal. Mask mode cannot run
   unattended in a script or pipeline.
 - **Fixed windows and deterministic output.** The mask depends only on the
@@ -592,7 +598,8 @@ Machine-readable. Verified top-level keys: `findings`, `count`; each finding:
 never appears (verified: masked in JSON and SARIF).
 
 A secret found in the run is also masked where it appears in a path, in every
-format: the text report adds a note under the `FILE:` line, and the SARIF
+format (the `Scanning:` line on stderr is printed before the scan and shows the
+target as you typed it): the text report adds a note under the `FILE:` line, and the SARIF
 message says the same. Paths and types are masked only with values of at
 least 8 characters that are not a plain number or a plain word (letters in
 one case, or capitalised), so a password that is also a word does not change
@@ -843,7 +850,8 @@ locations. Verified: each of the following yields 0 findings:
 
 > Point Credactor **directly** at a skipped file or directory and it is scanned
 > anyway (verified), by the same rule that lets a named single file bypass the
-> extension list.
+> extension list. The 50 MB cap still applies: a larger file is not scanned even
+> when named.
 
 ---
 
@@ -1306,8 +1314,8 @@ detail; these are the behaviours most likely to surprise.)
 - **Square `EAAA…` tokens need context.** The rule runs only when the line
   (or multi-line string) mentions Square or `Bearer` (any of `Bearer`,
   `bearer`, `BEARER`), because base64 of binary data often contains `EAAA`. An
-  unquoted assignment under an unrelated name such as `PAY_TOKEN=EAAA…` in a
-  `.env` file is not reported at all, so a Square `EAAA…` token without
+  unquoted value under an unrelated name, such as `PAY_TOKEN=EAAA…` in a `.env`
+  file or `pay_token: EAAA…` in YAML, is not reported at all, so a Square `EAAA…` token without
   `Square` or `Bearer` context may be missed unless the variable name or
   quoting triggers another rule.
 - **URL passwords next to a provider token.** When a credentialed URL also

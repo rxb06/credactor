@@ -92,7 +92,7 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   reported.
 - **Provider tokens containing a placeholder word.** A real token was ignored
   when one of its segments was a word such as `todo` or `change`. It is now
-  ignored only when the whole token body is a placeholder.
+  ignored only when the whole token body is placeholder words or a run of `x`.
 - **Missed secrets in multi-line strings.** A secret inside the string was
   missed when the opening line had a finding of its own, or when a stray
   backtick in an earlier comment, string or regex came before a JavaScript or
@@ -105,8 +105,9 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   (`redis://:password@host`) are now reported. A port and path followed by an
   `@` (`host:8080/path?email=a@b.com`, `host:443/@scope`) no longer is.
 - **Redacted URLs re-scan clean.** A URL whose password is already the
-  sentinel, your `--replacement` value or `${VAR}` is no longer reported
-  again, so `--ci` passes after `--fix-all`.
+  sentinel or `${VAR}` is no longer reported again, so `--ci` passes after
+  `--fix-all`. The same holds for your own `--replacement` value when the
+  re-scan gets the same `--replacement` or has it in `.credactor.toml`.
 - **`--replace-with env` in shell and `.env` files.** The placeholder was
   written inside single quotes, where the shell does not expand it. A
   single-quoted secret now becomes `"${VAR}"`, and one inside a longer

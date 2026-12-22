@@ -38,7 +38,7 @@ Credactor reports some false positives. Common sources:
 
 - High-entropy strings that are not credentials (UUIDs, encoded data, internal IDs, git commit SHAs)
 - Variable names matching credential patterns with non-secret values
-- Format-valid placeholders and example keys (e.g. the canonical AWS `AKIA…EXAMPLE` documentation value), which deterministic provider patterns flag regardless of entropy
+- Format-valid placeholders and example keys (e.g. the canonical AWS `AKIA…EXAMPLE` documentation value), which deterministic provider patterns flag regardless of entropy (a token made only of placeholder words or a run of `x` is ignored)
 - IDE-generated files and build artefacts with hash-like content
 
 Always run `--dry-run` first and review findings before redacting. Use `.credactorignore`, inline `# credactor:ignore` comments, or `.credactor.toml` to suppress known false positives.
