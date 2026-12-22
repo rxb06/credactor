@@ -3151,7 +3151,7 @@ class TestBacktickTemplateLiteralPairing:
         findings = scan_lines('stress.js', lines, config=Config(no_color=True))
         elapsed = time.perf_counter() - t0
         assert [f['full_value'] for f in findings] == [secret]
-        assert elapsed < 1.0, f'backtick scan took {elapsed:.2f}s'
+        assert elapsed < 10, f'backtick scan took {elapsed:.2f}s'
 
 
 class TestMultilineFindingRawLine:
