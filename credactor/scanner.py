@@ -8,6 +8,7 @@ Addresses: #3 (inline suppression in scan), #10 (multi-line awareness),
 
 from __future__ import annotations
 
+import bisect
 import re
 import stat
 from collections.abc import Callable, Iterator
@@ -17,12 +18,14 @@ from ._log import logger
 from .config import DEFAULT_REPLACEMENT, ENTROPY_DEFAULT, MIN_LEN_DEFAULT, Config
 from .masking import is_partial_mask, is_scanned_partial_mask
 from .patterns import (
+    _CONN_START_RE,
     _CONN_STRING_RE,
     _CONN_USERINFO_RE,
     _HEURISTIC_VALUE_LABELS,
     _KEYWORD_GATE,
     _PEM_KEY_RE,
     _UNGATED_PATTERNS,
+    _URL_JOIN_RE,
     _URL_PARAM_RE,
     ASSIGNMENT_RE,
     CRED_VAR_PATTERNS,
@@ -244,6 +247,8 @@ _JS_REGEX_KEYWORDS = frozenset(
 _ENV_VAR_NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 
 _SHELL_EXTS = frozenset({'.sh', '.bash'})
+# Languages where backticks quote a string.
+_BACKTICK_STRING_EXTS = _BACKTICK_ESCAPE_EXTS | {'.go'}
 _COMMIT_SUFFIX_RE = re.compile(r' \(commit [0-9a-f]{7,40}\)\Z')
 
 
@@ -251,6 +256,30 @@ def _is_shell_file(filepath: str) -> bool:
     """Return True when *filepath* has a shell script extension."""
     clean = _COMMIT_SUFFIX_RE.sub('', filepath)
     return Path(clean).suffix.lower() in _SHELL_EXTS
+
+
+def _looks_generated(word: str) -> bool:
+    """Whether *word* mixes capitals, small letters and digits, as a password
+    does and a variable or command name seldom does."""
+    return (
+        any(c.isupper() for c in word)
+        and any(c.islower() for c in word)
+        and any(c.isdigit() for c in word)
+    )
+
+
+def _is_backtick_command(value: str, line: str, filepath: str) -> bool:
+    """Whether *value*, found in backticks on *line*, is a shell command and not
+    a secret. Shell also runs inside YAML, .env and other files, where text with
+    a space in it is read as a command. One word counts as a command only in a
+    shell script and outside a comment."""
+    ext = Path(_COMMIT_SUFFIX_RE.sub('', filepath)).suffix.lower()
+    words = value.split()
+    if ext in _BACKTICK_STRING_EXTS or not words:
+        return False
+    if not words[0].startswith(('/', './', '~', '$')) and _looks_generated(words[0]):
+        return False
+    return len(words) > 1 or (_is_shell_file(filepath) and not line.lstrip().startswith('#'))
 
 
 def _strip_vendor_prefix(val: str, keywords: tuple[str, ...]) -> str:
@@ -549,6 +578,7 @@ def _evaluate_value_pattern_match(
     safe_set: set[str],
     accept_part: Callable[..., bool],
     logged_allowlist_lines: set[int] | None = None,
+    raw: str | None = None,
 ) -> list[tuple[int, int, Finding]]:
     """Validate one VALUE_PATTERNS match and return zero or more candidate spans."""
     # High-entropy / hex credential value detectors: apply path/slash
@@ -562,9 +592,35 @@ def _evaluate_value_pattern_match(
             logger.debug('%s:%d suppressed by hash context', filepath, lineno)
             return []
 
-    raw = _finding_raw(full_line, m_end, capped=capped)
+    if raw is None:
+        raw = _finding_raw(full_line, m_end, capped=capped)
 
     if vp.label == 'connection string':
+        urls = _split_joined_urls(val)
+        if len(urls) > 1:
+            return [
+                cand
+                for offset, url in urls
+                for cand in _evaluate_value_pattern_match(
+                    vp,
+                    url,
+                    m_start + offset,
+                    m_start + offset + len(url),
+                    scan_text=scan_text,
+                    full_line=full_line,
+                    capped=capped,
+                    deterministic=deterministic,
+                    filepath=filepath,
+                    lineno=lineno,
+                    min_len=min_len,
+                    config=config,
+                    allowlist=allowlist,
+                    safe_set=safe_set,
+                    accept_part=accept_part,
+                    logged_allowlist_lines=logged_allowlist_lines,
+                    raw=raw,
+                )
+            ]
         is_ph, qparts = _placeholder_conn_query_parts(
             val,
             m_start,
@@ -867,12 +923,14 @@ def _evaluate_assignment_candidate(
 
 
 def _iter_assignments(scan_text: str, filepath: str, lineno: int) -> Iterator[re.Match[str]]:
-    """Yield ASSIGNMENT_RE matches. In a shell file a value in backticks is a
-    command, not a secret, so it is skipped and the search goes on inside it:
-    the command itself, or the rest of the line, can still assign one."""
+    """Yield ASSIGNMENT_RE matches. A shell command in backticks is not a
+    secret, so it is skipped and the search goes on inside it: the command
+    itself, or the rest of the line, can still assign one."""
     pos = 0
     while (match := ASSIGNMENT_RE.search(scan_text, pos)) is not None:
-        if match.group('q') == '`' and _is_shell_file(filepath):
+        if match.group('q') == '`' and _is_backtick_command(
+            match.group('val_q') or '', scan_text, filepath
+        ):
             logger.debug('%s:%d shell command substitution is not a value', filepath, lineno)
             pos = match.start('val_q')
             continue
@@ -1130,24 +1188,21 @@ def _dedup_findings(
         range(len(candidates)),
         key=lambda i: (-SEVERITY_RANK.get(candidates[i][2]['severity'], 0), i),
     )
-    # (start, end, candidate index, the part finding or None for the whole)
+    # (start, end, candidate index, the part finding or None for the whole),
+    # sorted by start. The spans never overlap, so those that meet a candidate
+    # are next to each other.
     kept: list[tuple[int, int, int, Finding | None]] = []
     for i in order:
         s, e, f = candidates[i]
-        hits = [k for k in kept if s < k[1] and k[0] < e]
-        if not hits:
-            kept.append((s, e, i, None))
-            continue
+        lo = bisect.bisect_right(kept, s, key=lambda k: k[1])
+        hi = bisect.bisect_left(kept, e, key=lambda k: k[0])
+        hits = kept[lo:hi]
         if all(k[3] is not None and s <= k[0] and k[1] <= e for k in hits):
-            kept = [k for k in kept if k not in hits]
-            kept.append((s, e, i, None))
-            continue
-        if accept_part is not None:
+            kept[lo:hi] = [(s, e, i, None)]
+        elif accept_part is not None:
             spans = [(k[0], k[1]) for k in kept]
-            kept.extend(
-                (ps, pe, i, part)
-                for ps, pe, part in _connection_secret_parts(s, f, spans, accept_part)
-            )
+            for ps, pe, part in _connection_secret_parts(s, f, spans, accept_part):
+                bisect.insort(kept, (ps, pe, i, part), key=lambda k: k[0])
     # Emit in discovery order for stable output.
     kept.sort(key=lambda k: (k[2], k[0]))
     return [candidates[k[2]][2] if k[3] is None else k[3] for k in kept]
@@ -1171,6 +1226,11 @@ _TEMPLATE_URL_PLACEHOLDER_RE = re.compile(
 )
 
 
+# A variable or template reference at the start of a URL password: closed braces,
+# or a plain $NAME or $name.
+_URL_VARIABLE_RE = re.compile(r'\$\{[^}]*\}|\{\{.*\}\}|\{%.*%\}|\$(?:[A-Z_][A-Z0-9_]*|[a-z_]+)\Z')
+
+
 def _is_env_url_placeholder(
     value: str,
     accept: Callable[..., bool],
@@ -1182,8 +1242,50 @@ def _is_env_url_placeholder(
     m = _TEMPLATE_URL_PLACEHOLDER_RE.fullmatch(value)
     if m is None:
         return False
+    if _looks_generated(m.group('env') or ''):
+        return False
     inner = (m.group('env') or m.group('tpl') or '').strip()
     return not accept(inner, key)
+
+
+def _split_joined_urls(val: str) -> list[tuple[int, str]]:
+    """The URLs with credentials in one connection string match, each with its
+    offset. The match runs to the next space or quote, so it can hold a list
+    of them joined by a comma or another separator."""
+    if val.count('://') < 2:
+        return [(0, val)]
+    starts = [0]
+    m = _CONN_USERINFO_RE.search(val)
+    while m is not None and (nxt := _CONN_START_RE.search(val, m.end())) is not None:
+        start = nxt.start()
+        # The n of a written-out newline is not part of the scheme.
+        if val[start - 1] == '\\' and val[start] in 'nrt':
+            start += 1
+        starts.append(start)
+        m = _CONN_USERINFO_RE.search(val, start)
+    ends = [*starts[1:], len(val)]
+    urls = [(s, val[s:e]) for s, e in zip(starts, ends, strict=True)]
+    return [(s, _strip_join(url)) for s, url in urls[:-1]] + urls[-1:]
+
+
+def _strip_join(url: str) -> str:
+    """*url* without the separator before the next one."""
+    if url.endswith(('\\n', '\\r', '\\t')):
+        url = url[:-1]
+    return _URL_JOIN_RE.sub('', url)
+
+
+def _is_safe_url_password(password: str, safe_set: set[str]) -> bool:
+    """Whether a URL password is a known placeholder or a variable. The other
+    safe-value checks (a call, a dotted name, a path) are for code: inside a
+    URL such text is the password itself."""
+    cleaned = password.lower()
+    return (
+        cleaned in safe_set
+        or is_scanned_partial_mask(password)
+        or _URL_VARIABLE_RE.match(password) is not None
+        or _is_placeholder_value(password, cleaned, is_vendor_pattern=False, vendor_keywords=())
+    )
 
 
 def _make_accept_part(
@@ -1198,16 +1300,26 @@ def _make_accept_part(
 ) -> Callable[..., bool]:
     """Build the part-acceptance predicate shared by URL checks and dedup."""
 
-    def accept_part(value: str, key: str, weak: bool = False) -> bool:
+    def accept_part(value: str, key: str, weak: bool = False, in_url: bool = False) -> bool:
         """Whether a value cut out of a connection string passes the same
         checks an assignment of it to *key* would (length, entropy floor,
         safe values and placeholders, allowlist). With *weak*, the length and
-        entropy checks are left out."""
+        entropy checks are left out. With *in_url*, the value is the URL's
+        password, see ``_is_safe_url_password``."""
         floor = (
             min(ent_threshold, PASSWORD_ENTROPY_FLOOR)
             if _is_password_family(key)
             else ent_threshold
         )
+        if in_url:
+            if _is_safe_url_password(value, safe_set):
+                return False
+            if not weak and (len(value) < min_len or entropy(value) < floor):
+                return False
+            reason = allowlist.suppression_reason(filepath, lineno, value) if allowlist else None
+            if reason:
+                _log_allowlist_suppression(filepath, lineno, reason, logged_allowlist_lines)
+            return not reason
         return (
             _evaluate_candidate(
                 value,
@@ -1322,8 +1434,13 @@ def _placeholder_conn_query_parts(
     """If *val* is a connection string with a placeholder password, return
     ``(True, query_parts)``; otherwise ``(False, [])``."""
     um = _CONN_USERINFO_RE.search(val)
+    password = um.group('password') if um is not None else ''
+    # Text after a comma is the next host of a list, not more of the password.
+    first, _at, rest = password.partition('@')
+    if any(c in rest for c in ',;|'):
+        password = first
     if um is None or not _is_url_password_placeholder(
-        um.group('password'),
+        password,
         config=config,
         accept=accept,
         allowlist=allowlist,
@@ -1359,6 +1476,22 @@ def _is_redacted_conn_url(
     whose query parameters hold no unredacted secrets."""
     if _CONN_STRING_RE.fullmatch(url) is None:
         return False
+    urls = _split_joined_urls(url)
+    if len(urls) > 1:
+        return all(
+            _is_redacted_conn_url(
+                one,
+                start + offset,
+                raw,
+                filepath=filepath,
+                lineno=lineno,
+                config=config,
+                allowlist=allowlist,
+                accept=accept,
+                logged_allowlist_lines=logged_allowlist_lines,
+            )
+            for offset, one in urls
+        )
     is_ph, qparts = _placeholder_conn_query_parts(
         url,
         start,
@@ -1421,7 +1554,7 @@ def _connection_secret_parts(
     if m is not None:
         password = m.group('password')
         if not _is_password_placeholder(password, accept):
-            strong = accept(password, 'password')
+            strong = accept(password, 'password', in_url=True)
             ps, pe = m.start('password'), m.end('password')
             userless = m.group('userinfo').startswith(':')
             delimited = url[ps - 1 : pe + 1]
@@ -1446,7 +1579,7 @@ def _connection_secret_parts(
             # character of it is shown.
             if (
                 not alone
-                and (strong or accept(password, 'password', True))
+                and (strong or accept(password, 'password', weak=True, in_url=True))
                 and not (userless and take(delimited, ps - 1, url_password=password))
                 and not take(url[:pe], 0, url_password=password)
             ):
@@ -1845,6 +1978,17 @@ def _emit_residual_heuristic_matches(
             found.append((block, block_lineno, vp.label, vp.severity, sub_val, copies))
 
 
+def _iter_block_values(vp: ValuePattern, block: str) -> Iterator[tuple[int, str]]:
+    """Yield the start and text of each match, joined URLs one by one."""
+    for match in vp.pattern.finditer(block):
+        val = match.group(0)
+        if vp.label == 'connection string':
+            for offset, url in _split_joined_urls(val):
+                yield match.start() + offset, url
+        else:
+            yield match.start(), val
+
+
 def _scan_block_patterns(
     block: str,
     *,
@@ -1874,9 +2018,8 @@ def _scan_block_patterns(
             continue
         deterministic = vp.min_entropy == 0.0
         heuristic = vp.label in _HEURISTIC_VALUE_LABELS
-        for match in vp.pattern.finditer(block):
-            val = match.group(0)
-            m_start, m_end = match.start(), match.end()
+        for m_start, val in _iter_block_values(vp, block):
+            m_end = m_start + len(val)
             if deterministic and val in det_accepted:
                 vendor_spans.append((m_start, m_end))
             if val in done:

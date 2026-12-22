@@ -250,7 +250,7 @@ _PYPI_RE = re.compile(
 )
 
 # #17 – Connection strings with embedded credentials (scheme://user:pass@host)
-_CONN_STRING_RE = re.compile(
+_CONN_START = (
     # S4: bounded userinfo runs keep matching linear on adversarial input while
     # the host/path/query tail stays unbounded so long URLs match whole. The
     # user name may be empty (redis://:pw@host) and cannot hold '/'. The
@@ -258,13 +258,21 @@ _CONN_STRING_RE = re.compile(
     # digits followed by '/' unless that path runs into a query, fragment, or
     # '@scope' (host:8080/path?email=a@b and host:443/@scope are not credentials).
     r'[a-zA-Z][a-zA-Z0-9+.-]{0,30}://[^:@/\s]{0,256}:'
-    r'(?!\d{1,5}/(?:[^@\s]*[?#]|@))[^@\s]{1,256}@[^\s"\']{3,}'
+    r'(?!\d{1,5}/(?:[^@\s]*[?#]|@))[^@\s]{1,256}@'
 )
-# The user:password part of a _CONN_STRING_RE match, same character classes.
+_CONN_STRING_RE = re.compile(_CONN_START + r'[^\s"\']{3,}')
+# Its start alone, to look for the next URL without reading to the end each time.
+_CONN_START_RE = re.compile(_CONN_START)
+# The user:password part of a _CONN_STRING_RE match, same character classes. A
+# password written with a raw '@' runs to the last '@' before the path.
 _CONN_USERINFO_RE = re.compile(
     r'://(?P<userinfo>[^:@/\s]{0,256}:'
-    r'(?P<password>(?!\d{1,5}/(?:[^@\s]*[?#]|@))[^@\s]{1,256}))@'
+    r'(?P<password>(?!\d{1,5}/(?:[^@\s]*[?#]|@))[^@\s]{1,256}'
+    r'(?:@[^@/?#\s"\'`]{0,256}(?=@))*))@'
 )
+# What can stand between two URLs written without a space, at the end of the
+# first one.
+_URL_JOIN_RE = re.compile(r'(?:[,;|\\]|\)\(|<br ?/?>)+\Z')
 # A key=value query or fragment parameter of a connection-string URL. The value
 # stops at a backslash or bracket, which a URL would carry percent-encoded.
 _URL_PARAM_RE = re.compile(

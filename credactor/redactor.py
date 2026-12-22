@@ -353,6 +353,12 @@ def _format_url_part_replacement(finding: Finding, value: str, replacement: str)
         and value.startswith(':')
         and '@' in value
     ):
+        # The password itself can start with ':' or hold an '@'.
+        password = finding.get('url_password')
+        if value == password:
+            return replacement
+        if password and value.startswith(':' + password):
+            return ':' + replacement + value[1 + len(password) :]
         return ':' + replacement + value[value.index('@') :]
     return replacement
 

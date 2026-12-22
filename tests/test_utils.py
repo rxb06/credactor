@@ -112,17 +112,21 @@ class TestHiddenMasking:
         ]
         assert hidden_values(findings) == frozenset({'pw1', 'pw2'})
 
-    def test_hidden_values_includes_an_external_piece_of_a_part_on_the_same_line(self):
+    def test_hidden_values_includes_an_external_piece_of_a_part_in_the_same_file(self):
         pw = 'X9kL' + 'm2PqR7vT'
         part = {'file': 'a', 'line': 1, 'type': 'pattern:connection string', 'full_value': pw}
         part['no_sweep'] = True
 
-        def external(value, line=1):
-            return {'file': 'a', 'line': line, 'type': 'external:gitleaks:x', 'full_value': value}
+        def external(value, line=1, file='a'):
+            return {'file': file, 'line': line, 'type': 'external:gitleaks:x', 'full_value': value}
 
         inner, tail = pw[2:], pw[-5:] + '@db.example.com'
         assert hidden_values([external(inner), part, external(tail)]) == {pw, inner, tail}
-        assert hidden_values([part, external(inner, line=2)]) == {pw}
+        # A report can give an old line number, or none.
+        assert hidden_values([part, external(inner, line=0)]) == {pw, inner}
+        assert hidden_values([part, external(inner, file='b')]) == {pw}
+        coded = {**part, 'full_value': 'X9kL%40' + 'm2PqR7vT'}
+        assert external('L@m2')['full_value'] in hidden_values([coded, external('L@m2')])
         # One shared character is chance, not a piece of the password.
         assert hidden_values([part, external(pw[-1] + 'zzQ8wN4e')]) == {pw}
 

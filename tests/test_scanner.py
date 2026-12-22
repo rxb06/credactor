@@ -5,15 +5,19 @@ documentation.  They MUST NOT be redacted — add this directory to
 .credactorignore to prevent self-redaction.
 """
 
+import contextlib
+import io
 import logging
 import os
 import random
 import string
 import time
+from pathlib import Path
 
 import pytest
 
 from credactor.config import Config
+from credactor.redactor import fix_all
 from credactor.scanner import (
     _MAX_BLOCK_SIZE,
     _MAX_LINE_LENGTH,
@@ -3333,3 +3337,127 @@ class TestMultilineAllowlistVerboseLogging:
             if 'suppressed by allowlist (file:line)' in r.getMessage()
         ]
         assert allowlist_logs == [f'{app}:2 suppressed by allowlist (file:line)']
+
+
+class TestUrlPasswordsNextToOtherText:
+    """URL passwords the scan could leave behind: a second URL joined to the
+    first, a raw '@', and text shaped like a code reference."""
+
+    PW = 'Kq7' + 'vR2mZx9Lt'
+    PW2 = 'Hn4' + 'wB8sYc6Pd'
+    TOKEN = 'gh' + 'p_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+
+    @staticmethod
+    def _fix(make_file, name, text):
+        path = make_file(name, text)
+        config = Config(no_backup=True, no_color=True)
+        findings = scan_file(path, config=config)
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            assert fix_all(findings, str(Path(path).parent), config) == 0
+        assert scan_file(path, config=config) == []
+        return Path(path).read_text(encoding='utf-8')
+
+    @pytest.mark.parametrize('sep', [',', ';', '|', ')(', '\\n', '<br>'])
+    @pytest.mark.parametrize('first', ['${DB_PW}', '<password>', '{pw}', '$PW'])
+    def test_url_joined_to_a_placeholder_url_is_reported(self, make_file, sep, first):
+        start = f'BROKERS=amqp://u:{first}@h1.example.com{sep}'
+        text = self._fix(make_file, '.env', f'{start}amqp://u:{self.PW}@h2.example.com\n')
+        assert text == f'{start}REDACTED_BY_CREDACTOR\n'
+
+    @pytest.mark.parametrize(
+        'template',
+        [
+            'x = "https://{tok}:{a}@h1.example.com,https://u:{b}@h2.example.com"\n',
+            'x = "https://u:{a}@h1.example.com/?k={tok};https://u:{b}@h2.example.com"\n',
+            'x = """\nhttps://u:{a}@h1.example.com/?k={tok},https://u:{b}@h2.example.com\n"""\n',
+        ],
+        ids=['token_user', 'token_query', 'block'],
+    )
+    def test_every_joined_url_next_to_a_token_is_fixed(self, make_file, template):
+        source = template.format(tok=self.TOKEN, a=self.PW, b=self.PW2)
+        text = self._fix(make_file, 'app.py', source)
+        assert not any(v in text for v in (self.TOKEN, self.PW, self.PW2))
+        assert 'h1.example.com' in text
+
+    def test_credential_free_url_in_a_query_stays_part_of_the_url(self):
+        url = f'https://u:{self.PW}@h.example.com/?next=https://other.example.com/a:b'
+        findings = scan_line(1, f'x = "{url}"\n', 'a.py', config=Config())
+        assert [f['full_value'] for f in findings] == [url]
+
+    @pytest.mark.parametrize(
+        'template',
+        [
+            'https://{tok}:{pw}@h.example.com/x',
+            'https://u:{pw}@h.example.com/x?k={tok}',
+        ],
+        ids=['token_user', 'token_query'],
+    )
+    @pytest.mark.parametrize(
+        'password',
+        [
+            PW + '@' + PW2,
+            ':' + PW + '@' + PW2,
+            '$' + PW,
+            'fetch(' + PW,
+            PW[:6] + '.' + PW2[:6],
+            '~/' + PW,
+            'vault:' + PW,
+        ],
+        ids=['at_sign', 'colon_and_at_sign', 'dollar', 'call', 'dotted', 'home_path', 'vault'],
+    )
+    def test_whole_password_next_to_a_token_is_fixed(self, make_file, template, password):
+        source = 'U=' + template.format(tok=self.TOKEN, pw=password) + '\n'
+        text = self._fix(make_file, '.env', source)
+        assert (
+            text
+            == 'U='
+            + template.format(tok='REDACTED_BY_CREDACTOR', pw='REDACTED_BY_CREDACTOR')
+            + '\n'
+        )
+
+    @pytest.mark.parametrize('password', ['${DB_PASSWORD}', '$db_password'])
+    def test_reference_next_to_a_token_is_kept(self, password):
+        line = f'U=https://{self.TOKEN}:{password}@github.com/x\n'
+        values = [f['full_value'] for f in scan_line(1, line, '.env', config=Config())]
+        assert values == [self.TOKEN]
+
+    def test_host_list_after_a_placeholder_password_is_not_reported(self):
+        line = 'U=amqp://u:${PW}@h1.example.com:5672,u2:x@h2.example.com:5672\n'
+        assert scan_line(1, line, '.env', config=Config()) == []
+
+    def test_many_joined_urls_on_one_line_scan_in_linear_time(self):
+        line = 'x = "' + 'http://a:b@' * 20000 + '"\n'
+        started = time.perf_counter()
+        scan_lines('a.py', [line], config=Config(no_color=True))
+        assert time.perf_counter() - started < 8
+
+
+class TestBacktickCommandOrValue:
+    SECRET = 'Kq7' + 'vR2mZx9LtHn4'
+
+    @pytest.mark.parametrize('name', ['ci.yml', '.env', 'a.php', 'a.py', 'a.rb', 'a.tf', 'a.sh'])
+    @pytest.mark.parametrize(
+        'command',
+        ['gcloud auth print-access-token', 'cat /run/secrets/db_password', 'openssl rand -hex 16'],
+    )
+    def test_command_is_not_a_secret(self, make_file, name, command):
+        path = make_file(name, f'run: |\n  DB_PASSWORD=`{command}`\n')
+        assert scan_file(path, config=Config(no_color=True)) == []
+
+    @pytest.mark.parametrize(
+        'template',
+        ['# db_password: `{}`\n', '# old password=`{}`, rotate it\n', "echo 'password: `{}`'\n"],
+        ids=['comment', 'comment_text', 'single_quotes'],
+    )
+    def test_value_in_backticks_in_a_shell_script_is_reported(self, make_file, template):
+        path = make_file('a.sh', template.format(self.SECRET))
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [self.SECRET]
+
+    def test_passphrase_in_a_template_literal_is_reported(self):
+        value = 'correct horse9 ' + 'Battery staple'
+        findings = scan_line(1, f'const password = `{value}`;\n', 'a.js', config=Config())
+        assert [f['full_value'] for f in findings] == [value]

@@ -23,7 +23,13 @@ from .report import json_report, print_gitignore_skipped, print_report, sarif_re
 from .scanner import scan_file
 from .suppressions import AllowList
 from .types import Finding
-from .utils import OutputMasker, group_by_file, hidden_values, sanitize_for_display
+from .utils import (
+    OutputMasker,
+    conn_string_passwords,
+    group_by_file,
+    hidden_values,
+    sanitize_for_display,
+)
 from .walker import (
     GitUnavailableError,
     scan_git_history,
@@ -930,7 +936,8 @@ def _ingest_external(
 def _activate_log_masker(findings: list[Finding]) -> None:
     """Install the stderr log masker from *findings* and flush buffered logs."""
     if findings:
-        set_masker(OutputMasker((f['full_value'] for f in findings), hidden_values(findings)))
+        hidden = hidden_values(findings) | conn_string_passwords(findings)
+        set_masker(OutputMasker((f['full_value'] for f in findings), hidden))
     flush_stderr()
 
 
@@ -1050,7 +1057,7 @@ def _main_inner(argv: list[str] | None = None) -> None:
             target,
             no_color=config.no_color,
             values=[f['full_value'] for f in findings],
-            hidden=hidden_values(findings),
+            hidden=hidden_values(findings) | conn_string_passwords(findings),
         )
 
     _emit_report(findings, target, config)

@@ -213,7 +213,8 @@ def json_report(findings: list[Finding], root: str) -> str:
     root_path = Path(root).resolve()
     hidden = hidden_values(findings)
     hidden_idx: _Hidden | tuple[()] = _Hidden(hidden) if hidden else ()
-    names = name_secrets((f['full_value'] for f in findings), hidden)  # PA-04, SR-07
+    in_names = hidden | conn_string_passwords(findings)
+    names = name_secrets((f['full_value'] for f in findings), in_names)  # PA-04, SR-07
     output = [
         {
             'file': names.redact(relativize(f['file'], root_path)),
@@ -248,7 +249,8 @@ def sarif_report(findings: list[Finding], root: str) -> str:
     # and an ingested type holds a report's label, so it is masked first.
     hidden = hidden_values(findings)
     hidden_idx: _Hidden | tuple[()] = _Hidden(hidden) if hidden else ()
-    names = name_secrets((f['full_value'] for f in findings), hidden)
+    in_names = hidden | conn_string_passwords(findings)
+    names = name_secrets((f['full_value'] for f in findings), in_names)
 
     for f in findings:
         safe_type = html.escape(names.redact(f['type']))

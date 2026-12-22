@@ -1375,3 +1375,16 @@ class TestShortAndDelimitedUrlPasswordReportMasking:
         review_out = cap.out + cap.err
         assert pw not in review_out
         assert '[REDACTED]_db.py' in review_out
+
+
+def test_url_password_in_a_path_is_masked_in_json_and_sarif(tmp_path):
+    pw = 'Kq7' + 'vR2mZx9Lt'
+    folder = tmp_path / pw
+    folder.mkdir()
+    target = folder / 'a.env'
+    line = f'U=amqp://u:{pw}@h.example.com'
+    target.write_text(line + '\n', encoding='utf-8')
+    findings = scan_file(str(target))
+    assert findings
+    assert pw not in json_report(findings, str(tmp_path))
+    assert pw not in sarif_report(findings, str(tmp_path))
