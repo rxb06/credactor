@@ -1180,6 +1180,7 @@ class TestShortAndDelimitedUrlPasswordReportMasking:
 
     def test_plain_word_url_password_keeps_directory_name_intact(self, tmp_path):
         word = 'pa' + 'ss'
+        shown = str(Path(word, 'config.py'))
         tok = self._tok()
         sub = tmp_path / word
         sub.mkdir()
@@ -1194,17 +1195,17 @@ class TestShortAndDelimitedUrlPasswordReportMasking:
         buf = io.StringIO()
         print_report(findings, str(tmp_path), no_color=True, stream=buf)
         text_out = buf.getvalue()
-        assert f'{word}/config.py' in text_out
+        assert shown in text_out
 
         parsed_json = json.loads(json_report(findings, str(tmp_path)))
-        assert all(item['file'] == f'{word}/config.py' for item in parsed_json['findings'])
+        assert all(item['file'] == shown for item in parsed_json['findings'])
 
         parsed_sarif = json.loads(sarif_report(findings, str(tmp_path)))
         uris = [
             r['locations'][0]['physicalLocation']['artifactLocation']['uri']
             for r in parsed_sarif['runs'][0]['results']
         ]
-        assert uris and all(uri == f'{word}/config.py' for uri in uris)
+        assert uris and all(uri == shown for uri in uris)
 
     def test_query_part_with_colon_sets_no_url_password_or_suffix_in_hidden_values(self, tmp_path):
         from credactor.utils import hidden_values

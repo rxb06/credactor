@@ -4730,7 +4730,10 @@ class TestShellAndEnvSingleQuoteEnvMode:
                 assert secret[i : i + 8] not in after
         assert scan_file(str(path), config=Config()) == []
 
-    @pytest.mark.skipif(shutil.which('bash') is None, reason='bash not available')
+    # On Windows, bash can be the WSL launcher with no Linux installed.
+    @pytest.mark.skipif(
+        sys.platform == 'win32' or shutil.which('bash') is None, reason='bash not available'
+    )
     def test_rewritten_shell_and_env_parse_and_expand_in_bash(self, tmp_path):
         tokens = self._build_tokens()
         sh_path = tmp_path / 'deploy.sh'

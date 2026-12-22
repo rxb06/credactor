@@ -3590,6 +3590,7 @@ class TestSuppressedBlockLinesAndUrlPasswordReports:
 
     def test_plain_word_url_password_does_not_mask_directory_path_in_cli(self, tmp_path, capsys):
         word = 'pa' + 'ss'
+        shown = str(Path(word, 'config.py'))
         tok = self._tok()
         repo = tmp_path / 'repo'
         sub = repo / word
@@ -3600,13 +3601,13 @@ class TestSuppressedBlockLinesAndUrlPasswordReports:
         with pytest.raises(SystemExit) as exc:
             main(['--ci', '--no-color', str(repo)])
         assert exc.value.code == 1
-        assert f'{word}/config.py' in capsys.readouterr().out
+        assert shown in capsys.readouterr().out
 
         with pytest.raises(SystemExit) as exc:
             main(['--ci', '--format', 'json', str(repo)])
         assert exc.value.code == 1
         parsed_json = json.loads(capsys.readouterr().out)
-        assert all(item['file'] == f'{word}/config.py' for item in parsed_json['findings'])
+        assert all(item['file'] == shown for item in parsed_json['findings'])
 
         with pytest.raises(SystemExit) as exc:
             main(['--ci', '--format', 'sarif', str(repo)])
@@ -3616,7 +3617,7 @@ class TestSuppressedBlockLinesAndUrlPasswordReports:
             r['locations'][0]['physicalLocation']['artifactLocation']['uri']
             for r in parsed_sarif['runs'][0]['results']
         ]
-        assert uris and all(uri == f'{word}/config.py' for uri in uris)
+        assert uris and all(uri == shown for uri in uris)
 
 
 class TestMultilineAllowlistVerboseCli:
