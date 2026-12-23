@@ -228,6 +228,14 @@ def _is_credential_name(value: str) -> bool:
     )
 
 
+def _unquoted(secret: str) -> str:
+    """*secret* without the one pair of quotes that some rules capture with it
+    (hashicorp-tf-password). Replacing them too would break the file."""
+    if len(secret) > 2 and secret[0] == secret[-1] and secret[0] in '"\'`':
+        return secret[1:-1]
+    return secret
+
+
 def _implausible_secret(secret: str) -> bool:
     return (
         sum(1 for ch in secret if ch.isalnum() or ch == '_') < _MIN_REPORTED_SECRET
@@ -712,6 +720,7 @@ def _parse_gitleaks_record(
         stats['invalid_record'] += 1
         return None
     _reject_redacted_report(secret, scanner_name='Gitleaks', flag='--redact')
+    secret = _unquoted(secret)
 
     # --- File path ---
     # Use SymlinkFile if non-empty, otherwise File
@@ -948,6 +957,7 @@ def _parse_betterleaks_record(
         stats['invalid_record'] += 1
         return None
     _reject_redacted_report(secret, scanner_name='Betterleaks', flag='--redact')
+    secret = _unquoted(secret)
 
     # --- Source metadata ---
     # Attributes is the forward-looking source; File/SymlinkFile/Commit are

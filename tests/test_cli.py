@@ -799,6 +799,100 @@ class TestIngestedKeyHeaders:
         assert after == before
 
 
+class TestReportValueReplacement:
+    """What a Gitleaks or Betterleaks row does to the file it names."""
+
+    PASSWORD = 'Kd83hs8' + 'Jw2qPzLm'
+
+    def _fix(self, tmp_path, name, text, rows, *args, scanner='gitleaks'):
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        (repo / name).write_text(text, encoding='utf-8')
+        records = [
+            {'File': name, 'StartLine': line, 'Secret': secret, 'Match': secret, 'RuleID': rule}
+            for line, secret, rule in rows
+        ]
+        if scanner == 'betterleaks':
+            for record in records:
+                record['Attributes'] = {'path': name, 'resource': 'fs.content'}
+        report = tmp_path / 'report.json'
+        report.write_text(json.dumps(records), encoding='utf-8')
+        argv = ['--fix-all', '--yes', '--no-backup', *args, f'--from-{scanner}', str(report)]
+        with pytest.raises(SystemExit) as exc:
+            main([*argv, str(repo)])
+        return exc.value.code, (repo / name).read_text(encoding='utf-8')
+
+    @pytest.mark.parametrize('scanner', ['gitleaks', 'betterleaks'])
+    @pytest.mark.parametrize(
+        ('name', 'line', 'replacement'),
+        [
+            ('main.tf', '  password = "{}"', '${PASSWORD}'),
+            ('vars.hcl', 'admin_password = "{}"', '${HASHICORP_TF_PASSWORD}'),
+        ],
+    )
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    def test_quotes_in_the_reported_value_stay(
+        self, tmp_path, scanner, name, line, replacement, mode
+    ):
+        text = f'resource "a" "b" {{\n{line.format(self.PASSWORD)}\n}}\n'
+        rows = [(2, f'"{self.PASSWORD}"', 'hashicorp-tf-password')]
+        code, after = self._fix(tmp_path, name, text, rows, '--replace-with', mode, scanner=scanner)
+        expected = 'REDACTED_BY_CREDACTOR' if mode == 'sentinel' else replacement
+        assert (code, after) == (0, text.replace(self.PASSWORD, expected))
+
+    @pytest.mark.parametrize('quote', ["'", '`'])
+    def test_other_quotes_in_the_reported_value_stay(self, tmp_path, quote):
+        text = f'p = {quote}{self.PASSWORD}{quote};\n'
+        rows = [(1, f'{quote}{self.PASSWORD}{quote}', 'generic')]
+        code, after = self._fix(tmp_path, 'a.js', text, rows)
+        assert (code, after) == (0, text.replace(self.PASSWORD, 'REDACTED_BY_CREDACTOR'))
+
+    def test_one_quote_in_the_reported_value_is_part_of_it(self, tmp_path):
+        text = f'password = {self.PASSWORD}"x\n'
+        rows = [(1, f'{self.PASSWORD}"x', 'generic')]
+        code, after = self._fix(tmp_path, 'a.txt', text, rows)
+        assert (code, after) == (0, 'password = REDACTED_BY_CREDACTOR\n')
+
+    COMPOSE = (
+        'services:\n'
+        '  postgres:\n'
+        '    image: postgres:16\n'
+        '  app:\n'
+        '    environment:\n'
+        '      POSTGRES_USER: postgres\n'
+        '      POSTGRES_PASSWORD: postgres\n'
+        '      APP_DB_PASS: "postgres"\n'
+        '      DATABASE_URL: postgres://postgres:postgres@postgres:5432/postgres\n'
+        '    depends_on: [postgres]\n'
+    )
+
+    def test_plain_word_is_replaced_only_as_a_credential(self, tmp_path, capsys):
+        rows = [(9, 'postgres', 'generic-credential-uri')]
+        code, after = self._fix(tmp_path, 'docker-compose.yml', self.COMPOSE, rows)
+        lines = self.COMPOSE.splitlines()
+        lines[6] = '      POSTGRES_PASSWORD: REDACTED_BY_CREDACTOR'
+        lines[7] = '      APP_DB_PASS: "REDACTED_BY_CREDACTOR"'
+        lines[8] = '      DATABASE_URL: REDACTED_BY_CREDACTOR'
+        assert (code, after.splitlines()) == (0, lines)
+        # The lines that still hold the word are named, the word is not.
+        warnings = [ln for ln in capsys.readouterr().err.splitlines() if 'plain word' in ln]
+        assert len(warnings) == 1
+        assert '4 other line(s), which were not changed: 2, 3, 6, 10.' in warnings[0]
+        assert 'postgres' not in warnings[0].split('docker-compose.yml', 1)[1]
+
+    @pytest.mark.parametrize('value', ['postgres1', 'pine-cone', 'postGres'])
+    def test_other_values_are_still_swept_everywhere(self, tmp_path, value):
+        rows = [(1, value, 'generic-api-key')]
+        code, after = self._fix(tmp_path, 'a.txt', f'{value} a\nb {value}\n', rows)
+        assert (code, after) == (0, 'REDACTED_BY_CREDACTOR a\nb REDACTED_BY_CREDACTOR\n')
+
+    def test_word_that_is_also_a_native_finding_is_swept_everywhere(self, tmp_path):
+        word = 'correcthorsebatterystaple'
+        text = f'password = "{word}"\nlogin("{word}")\n'
+        code, after = self._fix(tmp_path, 'a.py', text, [(1, word, 'generic-api-key')])
+        assert (code, after.count(word)) == (0, 0)
+
+
 class TestMalformedReportFieldsCLI:
     """SR-19: a malformed report field neither crashes the run nor hides the
     finding."""

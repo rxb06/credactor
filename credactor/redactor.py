@@ -20,7 +20,7 @@ from typing import NamedTuple
 from ._log import logger, use_log_masker
 from .config import DEFAULT_REPLACEMENT, Config
 from .masking import mask_spans, partial_mask
-from .patterns import VALUE_PATTERN_ENV_NAMES, _hash_keyed, _known_format
+from .patterns import ASSIGNMENT_RE, VALUE_PATTERN_ENV_NAMES, _hash_keyed, _known_format
 from .suppressions import AllowList, has_inline_suppression
 from .types import Finding
 from .utils import (
@@ -917,6 +917,33 @@ def _final_file_sweep(
     return True
 
 
+_WORD_RE = re.compile(r'\w+')
+_SECRET_NAME_RE = re.compile(r'pass|pwd|secret|token|credential|api[_-]?key', re.IGNORECASE)
+
+
+def _is_reported_word(finding: Finding) -> bool:
+    """Whether a report names a plain word (postgres) as the secret. The same
+    word elsewhere in the file is most likely code and not a copy of it."""
+    value = finding['full_value']
+    return (
+        finding['type'].startswith('external:')
+        and value.isalpha()
+        and (value.islower() or value.isupper() or value.istitle())
+    )
+
+
+def _named_copies(line: str, words: set[str]) -> list[re.Match[str]]:
+    """The copies of plain *words* on *line* that are the whole value of a
+    credential name (POSTGRES_PASSWORD: postgres)."""
+    copies = []
+    for m in ASSIGNMENT_RE.finditer(line):
+        value = 'val_q' if m['val_q'] else 'val_u'
+        copy = _WORD_RE.fullmatch(line, *m.span(value))
+        if copy and copy.group() in words and _SECRET_NAME_RE.search(m['var']):
+            copies.append(copy)
+    return copies
+
+
 def _sweep_stray_copies(
     lines: list[str],
     file_findings: list[Finding],
@@ -941,15 +968,22 @@ def _sweep_stray_copies(
     itself was redacted on that line.
     """
     stray = DEFAULT_REPLACEMENT if config.replace_mode == 'env' else config.custom_replacement
-    values = {f['full_value'] for f in file_findings if f['full_value'] and not f.get('no_sweep')}
+    words = {f['full_value'] for f in file_findings if _is_reported_word(f)}
+    values = {
+        f['full_value']
+        for f in file_findings
+        if f['full_value'] and not f.get('no_sweep') and not _is_reported_word(f)
+    }
     # A no_sweep value (a password cut out of a connection string) is swept
     # only on its own line, where a second copy of the same URL can sit. A
-    # file-wide sweep of it could hit an ordinary word in the code.
+    # file-wide sweep of it could hit an ordinary word in the code. So could
+    # one of a plain word that a report names: elsewhere it is swept only as
+    # the value of a credential name.
     line_values: dict[int, set[str]] = {}
     url_part_by_line: dict[tuple[int, str], Finding] = {}
     for f in file_findings:
         val = f['full_value']
-        if val and f.get('no_sweep'):
+        if val and (f.get('no_sweep') or val in words):
             line_values.setdefault(f['line'], set()).add(val)
             if (
                 val not in values
@@ -972,13 +1006,25 @@ def _sweep_stray_copies(
     # line the literal is already gone (replaced above), so re.subn is a
     # no-op there; duplicate copies on other lines are what this catches.
     def alternation(vals: set[str]) -> re.Pattern[str]:
+        # A value that starts or ends with punctuation (':password@') has its
+        # own edge there, so it needs no anchor. One anchor in front of all the
+        # others keeps the search quick with many values.
+        def either(in_word: bool) -> str:
+            return '|'.join(
+                re.escape(v) + (r'(?!\w)' if v[-1] in _WORD_CHARS else '')
+                for v in sorted(vals, key=len, reverse=True)
+                if (v[0] in _WORD_CHARS) == in_word
+            )
+
+        word, other = either(True), either(False)
         return re.compile(
-            r'(?<!\w)(?:'
-            + '|'.join(re.escape(v) for v in sorted(vals, key=len, reverse=True))
-            + r')(?!\w)',
-            re.ASCII,
+            '|'.join([rf'(?<!\w)(?:{word})'] * bool(word) + [other] * bool(other)), re.ASCII
         )
 
+    def holds_word(line: str) -> bool:
+        return bool(words) and not words.isdisjoint(_WORD_RE.findall(line))
+
+    words -= values
     pat = alternation(values) if values else None
     every = values.union(*line_values.values())
     # SR-21: only a value the shape heuristics alone recognise can be a hash
@@ -1007,16 +1053,15 @@ def _sweep_stray_copies(
             continue
         own = line_values.get(idx + 1)
         matches = list(pat.finditer(line)) if pat is not None else []
-        if own:
-            # The line's own parts get a small pattern of their own, merged
-            # with the file-wide matches (longest first where two start
-            # together, overlaps dropped), so the file-wide alternation is
-            # compiled once and not once per line.
+        # The line's own parts get a small pattern of their own, so the
+        # file-wide alternation is compiled once and not once per line.
+        extra = list(alternation(own).finditer(line)) if own else []
+        if holds_word(line):
+            extra += _named_copies(line, words)
+        if extra:
+            # Longest first where two start together, overlaps dropped.
             merged: list[re.Match[str]] = []
-            for m in sorted(
-                matches + list(alternation(own).finditer(line)),
-                key=lambda m: (m.start(), -len(m.group(0))),
-            ):
+            for m in sorted(matches + extra, key=lambda m: (m.start(), -len(m.group(0)))):
                 if not merged or m.start() >= merged[-1].end():
                     merged.append(m)
             matches = merged
@@ -1059,17 +1104,19 @@ def _sweep_stray_copies(
             continue
         lines[idx] = ''.join(parts) + line[pos:]
         stray_count += n
-    return _SweepCounts(stray_count, tuple(hashed), tuple(kept))
+    with_word = tuple(i for i, ln in enumerate(lines, 1) if holds_word(ln))
+    return _SweepCounts(stray_count, tuple(hashed), tuple(kept), with_word)
 
 
 class _SweepCounts(NamedTuple):
     """What a sweep did: copies cleared, and the line of each copy kept
-    because it is keyed as a hash (SR-21) or sits on a key marker line
-    (SR-17)."""
+    because it is keyed as a hash (SR-21), sits on a key marker line (SR-17)
+    or is a plain word."""
 
     cleared: int = 0
     kept_hash: tuple[int, ...] = ()
     kept_marker: tuple[int, ...] = ()
+    kept_word: tuple[int, ...] = ()
 
 
 def _report_sweep(filepath: str, counts: _SweepCounts, config: Config) -> None:
@@ -1103,6 +1150,15 @@ def _report_sweep(filepath: str, counts: _SweepCounts, config: Config) -> None:
             filepath,
             kept,
             'y' if kept == 1 else 'ies',
+        )
+    words = new('word', counts.kept_word)
+    if words:
+        logger.warning(
+            '%s: a reported value is a plain word that also stands on %d other line(s), '
+            'which were not changed: %s. Check them by hand.',
+            filepath,
+            words,
+            ', '.join(map(str, counts.kept_word[:10])) + (', ...' if words > 10 else ''),
         )
     if counts.cleared:
         # Default-visible (stderr): the file was modified beyond the

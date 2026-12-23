@@ -1365,9 +1365,9 @@ class TestPrivateKeyRefusalByValueAndLine:
     def test_sweep_leaves_marker_lines_alone(self, make_file, credactor_caplog):
         path = make_file(
             'notes.txt',
-            'level = PRIVATE\n' + self._block(),
+            'level = RSA PRIVATE KEY\n' + self._block(),
         )
-        finding = self._finding(path, 'PRIVATE', ftype='external:gitleaks:generic-api-key')
+        finding = self._finding(path, 'RSA PRIVATE KEY', ftype='external:gitleaks:generic-api-key')
         assert batch_replace_in_file(path, [finding], Config(no_backup=True)) == (1, 0)
         lines = Path(path).read_text().splitlines()
         assert lines[0] == 'level = REDACTED_BY_CREDACTOR'
@@ -6287,3 +6287,26 @@ class TestBacktickTemplateLiteralRedaction:
         with pytest.raises(SystemExit) as ci_after:
             main(['--ci', str(repo)])
         assert ci_after.value.code == 0
+
+
+class TestSecondCopyOfUrlPassword:
+    """The parts of a URL are replaced in every copy of it on the line."""
+
+    TOKENS = (
+        'gh' + 'p_' + 'aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6',
+        'shp' + 'at_' + '0123456789abcdef' * 2,
+    )
+
+    @pytest.mark.parametrize('token', TOKENS, ids=['github', 'shopify'])
+    @pytest.mark.parametrize('password', ['z', 'abc12', 'Vq7mRz4kTn9Lw'])
+    @pytest.mark.parametrize('copies', [2, 3])
+    def test_same_url_more_than_once(self, make_file, token, password, copies):
+        url = f'https://{token}:{password}@git.example.com/r'
+        path = make_file('a.sh', ' || '.join([f'git clone {url}'] * copies) + '\n')
+        config = Config(no_backup=True)
+        batch_replace_in_file(path, scan_file(path, config=config), config)
+        text = Path(path).read_text()
+        assert token not in text
+        assert f':{password}@' not in text
+        assert text.count('git clone https://') == copies
+        assert text.count('@git.example.com/r') == copies
