@@ -1,5 +1,6 @@
 """Tests for the redaction/replacement logic."""
 
+import ast
 import base64
 import errno
 import hashlib
@@ -29,7 +30,8 @@ from credactor.redactor import (
     fix_all,
     interactive_review,
 )
-from credactor.scanner import scan_file
+from credactor.report import print_report
+from credactor.scanner import scan_file, scan_line
 from credactor.utils import preview
 from tests._straddle_samples import (
     CAP_ALNUM,
@@ -6366,3 +6368,210 @@ class TestWholeWebhookSecret:
         if mode == 'env':
             value = 'os.environ["STRIPE_WEBHOOK_SECRET"]'
         assert lines == {f'webhook_secret = {value}'}
+
+
+_MARK = 'REDACTED_BY_CREDACTOR'
+_PW = 'Vq7mRz4k' + 'Tn9LwXs2'
+_WEAK = 'Falcon' + '2291'
+_SHOPIFY = 'shp' + 'at_' + '3165abe410739f074bf1430a1b401443'
+_GITHUB = 'gh' + 'p_' + 'aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6'
+_GITLAB = 'gl' + 'pat-' + 'dR7tY2uI9oP4aS6dF1gH'
+
+
+def _fixed(make_file, name, text, **options):
+    """*text* after --fix-all, which must leave nothing that is found again."""
+    path = make_file(name, text)
+    config = Config(no_backup=True, **options)
+    batch_replace_in_file(path, scan_file(path, config=config), config)
+    return Path(path).read_text(encoding='utf-8')
+
+
+class TestTextAroundUrlStays:
+    """Replacing a URL must not take the code or markup after it."""
+
+    @pytest.mark.parametrize('user', ['svc', ''])
+    @pytest.mark.parametrize(
+        ('name', 'text'),
+        [
+            ('a.js', 'const u = `{}`; start(u, 1);\n'),
+            ('a.go', 'u := `{}`; run(u)\n'),
+            ('a.xml', '<c><url>{}</url><name>keep</name></c>\n'),
+            ('a.html', '<p>{}<br>keep</p>\n'),
+            ('a.sh', 'X=$(curl {}); echo done\n'),
+            ('a.sh', 'export X={}; npm start\n'),
+            ('a.txt', 'see [link]({}) and more\n'),
+            ('a.yaml', 'urls: [{}, other]\n'),
+            ('a.json', '{{"u": "{}", "n": "keep"}}\n'),
+        ],
+    )
+    @pytest.mark.parametrize('tail', ['', '/db', '/db?sslmode=require'])
+    def test_text_after_the_url(self, make_file, user, name, text, tail):
+        url = f'postgres://{user}:{_PW}@db.example.com{tail}'
+        assert _fixed(make_file, name, text.format(url)) == text.format(_MARK)
+
+    def test_minified_xml_line(self, make_file):
+        rest = '</url>' + '<item id="1">text</item>' * 2000 + '</c>\n'
+        text = f'<c><url>https://svc:{_PW}@h.example.com/x'
+        assert _fixed(make_file, 'a.xml', text + rest) == f'<c><url>{_MARK}{rest}'
+
+    @pytest.mark.parametrize(
+        'host',
+        [
+            '<host>:5432',
+            '<host>/db',
+            'db;',
+            '`hostname`/db',
+            '{host}',
+            '${host}:5432/db',
+            'h1,h2/db',
+        ],
+    )
+    def test_placeholder_host_is_still_reported(self, make_file, host):
+        assert _PW not in _fixed(make_file, 'a.sh', f'U=postgres://svc:{_PW}@{host}\n')
+
+    @pytest.mark.parametrize('tail', ['/{name}', '/{name}?a={b}', '{port}/x', '/a(b)c', '/[a]'])
+    def test_f_string_still_parses(self, make_file, tail):
+        after = _fixed(make_file, 'a.py', f'u = f"https://svc:{_PW}@h.example.com{tail}" + x\n')
+        assert _PW not in after
+        ast.parse(after)
+
+    @pytest.mark.parametrize('bracket', [')', ']', '}'])
+    def test_query_value_with_a_bracket_is_replaced_whole(self, make_file, bracket):
+        value = f'aB3dE6gH{bracket}kLm9pQ2rS'
+        text = f'U=https://svc:{_PW}@h.example.com/x?password={value}\n'
+        after = _fixed(make_file, '.env', text)
+        assert 'aB3dE6gH' not in after
+        assert 'kLm9pQ2rS' not in after
+
+    def test_value_that_runs_into_a_closing_tag(self, make_file):
+        text = f'<u>https://svc:{_PW}@h.example.com/x?password={{}}</u><n>keep</n>\n'
+        after = _fixed(make_file, 'a.xml', text.format(_SHOPIFY))
+        assert after == text.replace(_PW, _MARK).format(_MARK)
+
+
+class TestNothingOfTheUrlStays:
+    """Every secret of a URL and of the value around it goes, in one run."""
+
+    @pytest.mark.parametrize('token', [_SHOPIFY, _GITHUB, _GITLAB], ids=['shop', 'gh', 'gl'])
+    @pytest.mark.parametrize('value', [_WEAK, 'k3Jd82hsQp', 'uT5wX8yZ1bC4dF7gH0jK'])
+    def test_query_secret_next_to_a_token(self, make_file, token, value):
+        url = f'https://svc:{_PW}@h.example.com/x?access_token={token}&client_secret={value}'
+        after = _fixed(make_file, 'a.py', f'u = "{url}&page={_WEAK[:6]}"\n')
+        assert after == (
+            f'u = "https://svc:{_MARK}@h.example.com/x?access_token={_MARK}'
+            f'&client_secret={_MARK}&page={_WEAK[:6]}"\n'
+        )
+
+    @pytest.mark.parametrize('password', ['${DB_PW}', 'xxxx', '%s', _MARK])
+    @pytest.mark.parametrize('key', ['client_secret', 'api_key', 'token'])
+    @pytest.mark.parametrize('value', [_WEAK, 'k3Jd82hsQp'])
+    def test_query_secret_next_to_a_placeholder(self, make_file, password, key, value):
+        url = f'https://svc:{password}@h.example.com/x?page=2&{key}='
+        after = _fixed(make_file, 'a.sh', f'curl "{url}{value}"\n')
+        assert after == f'curl "https://svc:{password}@h.example.com/x?page=2&{_MARK}"\n'
+
+    @pytest.mark.parametrize(
+        'query',
+        [
+            'client_secret=%s',
+            'client_secret=TOKEN',
+            'client_secret=YOUR_KEY',
+            'client_secret=my-secret',
+            'client_secret=********',
+            'client_id=k3Jd82hsQp',
+            'token=:token',
+            'token=xxxxxxxx',
+            'token={{token}}',
+            'page=2',
+        ],
+    )
+    def test_query_without_a_secret(self, query):
+        line = f'curl "https://svc:${{DB_PW}}@h.example.com/x?{query}"\n'
+        assert scan_line(1, line, 'a.sh', config=Config()) == []
+
+    def test_query_secret_that_stands_earlier_on_the_line(self, make_file):
+        secret = 'aB3dE6gH9jK2mN5pQ8rS1tU4'
+        text = f'f("{secret}", "https://u:xxxx@h.example.com/?token={secret}")\n'
+        after = _fixed(make_file, 'a.py', text)
+        assert after == text.replace(secret, _MARK)
+
+    def test_query_secret_equal_to_the_password(self, make_file):
+        text = f'u = "https://svc:{_PW}@h.example.com/x?key={_GITHUB}&client_secret={_PW}"\n'
+        after = _fixed(make_file, 'a.py', text)
+        assert _PW not in after
+        assert _GITHUB not in after
+
+    @pytest.mark.parametrize('first', ['xxxx', '${PW}', '<password>'])
+    def test_second_host_with_a_real_password(self, make_file, first):
+        text = f'U=mongodb://u:{first}@h1,u2:{_PW}@h2/db\n'
+        assert _PW not in _fixed(make_file, '.env', text)
+
+    def test_hosts_with_placeholders_only(self):
+        line = 'U=mongodb://u:xxxx@h1,u2:${PW}@h2/db\n'
+        assert scan_line(1, line, '.env', config=Config()) == []
+
+    @pytest.mark.parametrize('token', [_SHOPIFY, _GITHUB, _GITLAB], ids=['shop', 'gh', 'gl'])
+    @pytest.mark.parametrize('other', [_PW, _WEAK])
+    @pytest.mark.parametrize('form', ['{0}:{1}', '{1}:{0}', '{0},{1}', '{0}|{1}'])
+    def test_value_that_holds_a_token_and_a_password(self, make_file, token, other, form):
+        text = f'client_secret = "{form}"\n'
+        after = _fixed(make_file, 'a.py', text.format(other, token))
+        assert after == text.format(_MARK, _MARK)
+
+    @pytest.mark.parametrize('name', ['.env', 'a.py', 'a.sh'])
+    @pytest.mark.parametrize('key', ['DB_URL', 'API_KEY'])
+    def test_commented_url_under_a_credential_name(self, make_file, name, key):
+        text = f'# {key}=https://svc:{_PW}@h.example.com/x?key={_GITHUB}\n'
+        after = _fixed(make_file, name, text)
+        assert after == text.replace(_PW, _MARK).replace(_GITHUB, _MARK)
+
+    def test_key_after_a_token_in_a_form_body_stays(self, make_file):
+        text = f'secret = "{_SHOPIFY}&email=alice42@example.com&page=12345678"\n'
+        assert _fixed(make_file, 'a.py', text) == text.replace(_SHOPIFY, _MARK)
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'mask'])
+    @pytest.mark.parametrize('token', [_GITHUB, _GITLAB], ids=['gh', 'gl'])
+    def test_token_in_two_urls_with_the_same_login(self, make_file, token, mode):
+        line = ', '.join(f'"https://svc:{_PW}@{h}.example.com/x?t={token}"' for h in 'ab')
+        after = _fixed(make_file, 'a.js', f'const u = [{line}];\n', replace_mode=mode)
+        assert token not in after
+        assert _PW not in after
+
+
+class TestUrlFixesStayQuick:
+    """Time must grow with the length of a line, not with its square."""
+
+    LOGIN = f'https://svc:{_PW}@h.example.com/'
+
+    @pytest.mark.parametrize(
+        'line',
+        [
+            LOGIN + ',' * 60_000 + '1' + LOGIN,
+            LOGIN + 'x://:1/' * 9_000,
+            LOGIN + ''.join(f',http://h{i}:8080/p' for i in range(3_500)),
+            'a://b:1/' + 'pass=' * 12_000,
+            LOGIN + '?' + '&token=ab12cd34' * 4_000,
+            LOGIN + '(' * 30_000 + ')' * 30_000,
+        ],
+        ids=['commas', 'schemes', 'hosts', 'keys', 'query', 'brackets'],
+    )
+    def test_scan(self, line):
+        started = time.perf_counter()
+        scan_line(1, line + '\n', 'a.py', config=Config())
+        # Well under a second. Quadratic time takes 30 seconds and more.
+        assert time.perf_counter() - started < 10
+
+    def test_long_list_of_urls_is_reported_in_full(self):
+        urls = [f'https://u{i}:Vq7mRz4k{i:05}@h.example.com/x' for i in range(1_500)]
+        findings = scan_line(1, ','.join(urls) + '\n', 'a.py', config=Config())
+        assert len(findings) == 1_500
+
+    def test_fix_and_report_of_many_urls_on_one_line(self, make_file):
+        text = 'URLS=' + ','.join(f'redis://:p{i:03}@h/{i}' for i in range(900)) + '\n'
+        path = make_file('.env', text)
+        config = Config(no_backup=True, no_color=True, replace_mode='env')
+        findings = scan_file(path, config=config)
+        started = time.perf_counter()
+        print_report(findings, os.path.dirname(path), stream=io.StringIO(), no_color=True)
+        batch_replace_in_file(path, findings, config)
+        assert time.perf_counter() - started < 10

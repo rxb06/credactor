@@ -247,6 +247,10 @@ def _is_shell_or_env_file(filepath: str) -> bool:
     return name in ('.env', 'env') or name.startswith(('.env.', '.env-'))
 
 
+# An escaped character, or a quoted region that the end of the line may cut off.
+_SHELL_QUOTED_RE = re.compile(r"""\\.|'[^']*(?:'|\Z)|"(?:\\.|[^"\\])*(?:"|\\?\Z)""", re.DOTALL)
+
+
 def _single_quote_span(line: str, pos: int) -> tuple[int, int] | None:
     """Return the enclosing ``(start, end)`` indices of a closed single-quoted
     region containing *pos* on *line*, or None.
@@ -255,31 +259,11 @@ def _single_quote_span(line: str, pos: int) -> tuple[int, int] | None:
     next character outside single quotes and inside double quotes, while inside
     single quotes every character until the closing ``'`` is literal.
     """
-    state = ''
-    sq_start = -1
-    i = 0
-    n = len(line)
-    while i < n:
-        ch = line[i]
-        if state == "'":
-            if ch == "'":
-                if sq_start < pos < i:
-                    return (sq_start, i)
-                state = ''
-            i += 1
-            continue
-        if ch == '\\':
-            i += 2
-            continue
-        if state == '"':
-            if ch == '"':
-                state = ''
-        elif ch == "'":
-            state = "'"
-            sq_start = i
-        elif ch == '"':
-            state = '"'
-        i += 1
+    for m in _SHELL_QUOTED_RE.finditer(line):
+        if m.end() > pos:
+            start, end = m.start(), m.end() - 1
+            closed = line[start] == line[end] == "'"
+            return (start, end) if closed and start < pos < end else None
     return None
 
 
@@ -934,7 +918,7 @@ def _is_reported_word(finding: Finding) -> bool:
 
 def _named_copies(line: str, words: set[str]) -> list[re.Match[str]]:
     """The copies of plain *words* on *line* that are the whole value of a
-    credential name (POSTGRES_PASSWORD: postgres)."""
+    credential name, as postgres is in POSTGRES_PASSWORD=postgres."""
     copies = []
     for m in ASSIGNMENT_RE.finditer(line):
         value = 'val_q' if m['val_q'] else 'val_u'

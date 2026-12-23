@@ -3533,3 +3533,81 @@ class TestBacktickCommandOrValue:
         for value in ('+ Kq7vR2mZx9Lt', '+Kq7vR2mZx9Lt', ' +Kq7vR2mZx9Lt'):
             findings = scan_line(1, f'password = "{value}"\n', 'a.py', config=Config())
             assert [f['full_value'] for f in findings] == [value.strip()]
+
+
+class TestConnectionStringForms:
+    PW = 'Vq7mRz4k' + 'Tn9LwXs2'
+
+    def _values(self, url, name='a.py'):
+        text = f'U={url}\n' if name == '.env' else f'u = "{url}"\n'
+        return [f['full_value'] for f in scan_line(1, text, name, config=Config())]
+
+    @pytest.mark.parametrize('name', ['.env', 'a.sh', 'a.py'])
+    @pytest.mark.parametrize('filler', ['x', 'X', '_', '-', 'xxxx', '****'])
+    @pytest.mark.parametrize(
+        'token', ['k9Zq2LmX7vTb4NcR8wYp3HsD6fGj1KaE', 'd41f8c03b97e4a5196f2c7e80b3da61f']
+    )
+    def test_token_as_the_user_name(self, name, filler, token):
+        url = f'https://{token}:{filler}@git.example.com/r.git'
+        assert self._values(url, name) == [url]
+
+    @pytest.mark.parametrize(
+        'user',
+        [
+            'readonly_analytics_user',
+            'svc_billing_prod_01',
+            'billing-service-prod',
+            'my_application_user',
+            'build-agent-2024-eu-west-1',
+            'administrator',
+        ],
+    )
+    def test_ordinary_user_name_with_a_masked_password(self, user):
+        assert self._values(f'postgres://{user}:xxxx@h.example.com/db') == []
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'jdbc:mysql://h.example.com:3306/db?user=svc&password=p@{}',
+            'jdbc:postgresql://h.example.com:5432/db?user=svc&password={}@19x',
+            'jdbc:mysql://h.example.com:3306/db?user=svc&PASSWORD=p@{}&useSSL=true',
+            'redis://h.example.com:6379/0?password=p@{}',
+            'https://h.example.com:8443/hook?token={}@x9z',
+        ],
+    )
+    def test_password_in_the_query(self, url):
+        values = self._values(url.format(self.PW))
+        assert any(self.PW in v for v in values), values
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'https://h.example.com:8080/path?email=ann@example.com',
+            'https://h.example.com:8080/x?key=abc&mail=ann@example.com',
+            'https://h.example.com:8080/x?sort_key=name&u=ann@example.com',
+            'https://h.example.com:8080/x?token=${TOKEN_VALUE}&u=ann@example.com',
+            'https://h.example.com:8080/x?token={token_value}&u=ann@example.com',
+            'https://h.example.com:443/@scope/package/tree/main',
+            'docker://library/ubuntu:20.04@sha256:' + '0123456789abcdef' * 4,
+        ],
+    )
+    def test_port_and_path_is_not_a_login(self, url):
+        assert self._values(url) == []
+
+    @pytest.mark.parametrize(
+        'query',
+        [
+            'application_name=order-change-feed',
+            'appName=orders-bulk-update-insert',
+            'comment=your-example-placeholder',
+            'pad=' + 'a' * 400,
+        ],
+    )
+    @pytest.mark.parametrize('hosts', [1, 6, 12])
+    def test_text_far_down_the_query_does_not_hide_the_password(self, make_file, query, hosts):
+        names = ','.join(f'shard{i}.prod.db.example.com:27017' for i in range(hosts))
+        url = f'mongodb://svc:{self.PW}@{names}/orders?retryWrites=true&w=majority'
+        url += '&readPreference=secondaryPreferred' * 6 + '&' + query
+        path = make_file('a.py', f'u = "{url}"\n')
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [url]

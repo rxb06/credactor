@@ -249,16 +249,29 @@ _PYPI_RE = re.compile(
     rf'\bpypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[0-9A-Za-z_-]{{16,}}(?:\.[0-9A-Za-z_-]+)*{_END}'
 )
 
+# host:8080/path is a port and a path, not a password, when the path runs into a
+# query, a fragment or '@scope' (host:8080/path?email=a@b and host:443/@scope).
+# It is one all the same when that query has an '@' and a value under a credential
+# name (jdbc:mysql://host:3306/db?password=p@ss), unless the value is a variable or
+# a format field. The query ends where a joined URL starts. Bounded like the runs
+# below.
+_PORT_AND_PATH = (
+    r'\d{1,5}/(?:@|'
+    r'(?!(?=(?:[^@\s:]|:(?!//)){0,256}@)'
+    r'(?:[^\s:]|:(?!//)){0,256}(?i:pass|pwd|secret|token|key)[A-Za-z_]{0,16}='
+    r'(?!\$[A-Z_{(]|[{<]|%\()[^&;#\s]{8})'
+    r'[^@\s]{0,256}[?#])'
+)
+
 # #17 – Connection strings with embedded credentials (scheme://user:pass@host)
 _CONN_START = (
     # S4: bounded userinfo runs keep matching linear on adversarial input while
     # the host/path/query tail stays unbounded so long URLs match whole. The
     # user name may be empty (redis://:pw@host) and cannot hold '/'. The
     # password can, since generated passwords often do, and may even start with
-    # digits followed by '/' unless that path runs into a query, fragment, or
-    # '@scope' (host:8080/path?email=a@b and host:443/@scope are not credentials).
+    # digits followed by '/', see _PORT_AND_PATH.
     r'[a-zA-Z][a-zA-Z0-9+.-]{0,30}://[^:@/\s]{0,256}:'
-    r'(?!\d{1,5}/(?:[^@\s]*[?#]|@))[^@\s]{1,256}@'
+    rf'(?!{_PORT_AND_PATH})[^@\s]{{1,256}}@'
 )
 _CONN_STRING_RE = re.compile(_CONN_START + r'[^\s"\']{3,}')
 # Its start alone, to look for the next URL without reading to the end each time.
@@ -267,12 +280,11 @@ _CONN_START_RE = re.compile(_CONN_START)
 # password written with a raw '@' runs to the last '@' before the path.
 _CONN_USERINFO_RE = re.compile(
     r'://(?P<userinfo>[^:@/\s]{0,256}:'
-    r'(?P<password>(?!\d{1,5}/(?:[^@\s]*[?#]|@))[^@\s]{1,256}'
+    rf'(?P<password>(?!{_PORT_AND_PATH})[^@\s]{{1,256}}'
     r'(?:@[^@/?#\s"\'`]{0,256}(?=@))*))@'
 )
-# What can stand between two URLs written without a space, at the end of the
-# first one.
-_URL_JOIN_RE = re.compile(r'(?:[,;|\\]|\)\(|<br ?/?>)+\Z')
+# A 'password' that is a port, a path and the start of a query, see _PORT_AND_PATH.
+_PORT_AND_QUERY_RE = re.compile(r'\d{1,5}/[^?#]*[?#]')
 # A key=value query or fragment parameter of a connection-string URL. The value
 # stops at a backslash or bracket, which a URL would carry percent-encoded.
 _URL_PARAM_RE = re.compile(

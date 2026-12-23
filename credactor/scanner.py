@@ -24,8 +24,8 @@ from .patterns import (
     _HEURISTIC_VALUE_LABELS,
     _KEYWORD_GATE,
     _PEM_KEY_RE,
+    _PORT_AND_QUERY_RE,
     _UNGATED_PATTERNS,
-    _URL_JOIN_RE,
     _URL_PARAM_RE,
     ASSIGNMENT_RE,
     CRED_VAR_PATTERNS,
@@ -505,6 +505,14 @@ def _log_allowlist_suppression(
     logger.debug('%s:%d suppressed by allowlist (%s)', filepath, lineno, reason)
 
 
+def _judged_text(label: str, val: str) -> str:
+    """The part of a match that the safe-value and entropy checks look at: a
+    connection string only up to 256 characters after its login, so a word or
+    padding far down its query does not hide the password."""
+    login = _CONN_USERINFO_RE.search(val) if label == 'connection string' else None
+    return val if login is None else val[: login.end() + 256]
+
+
 def _evaluate_candidate(
     val: str,
     *,
@@ -520,6 +528,7 @@ def _evaluate_candidate(
     safe_values: set[str] | None = None,
     is_vendor_pattern: bool = False,
     vendor_keywords: tuple[str, ...] = (),
+    judged: str | None = None,
 ) -> str | None:
     """Run the shared four-step acceptance gate and return *val* if it should be
     reported, else ``None``.
@@ -530,9 +539,12 @@ def _evaluate_candidate(
     acquire an entropy gate. ``allow_short`` skips the length check
     (deterministic patterns with ``min_entropy == 0.0``, whose regexes pin
     their own length). ``safe_values`` is the pre-merged safe set (#34).
+    ``judged`` is the part of *val* the first and third step look at, when that
+    is not all of it.
     """
+    judged = val if judged is None else judged
     if _is_safe_value(
-        val,
+        judged,
         safe_values=safe_values,
         skip_dotted_access=skip_dotted_access,
         skip_url_and_path=skip_url_and_path,
@@ -543,7 +555,7 @@ def _evaluate_candidate(
         return None
     if len(val) < min_len and not allow_short:
         return None
-    if floor > 0 and entropy(val) < floor:
+    if floor > 0 and entropy(judged) < floor:
         return None
     reason = allowlist.suppression_reason(filepath, lineno, val) if allowlist else None
     if reason:
@@ -621,6 +633,8 @@ def _evaluate_value_pattern_match(
                     raw=raw,
                 )
             ]
+        val = urls[0][1]
+        m_end = m_start + len(val)
         is_ph, qparts = _placeholder_conn_query_parts(
             val,
             m_start,
@@ -651,6 +665,7 @@ def _evaluate_value_pattern_match(
         safe_values=safe_set,
         is_vendor_pattern=deterministic,
         vendor_keywords=vp.keywords,
+        judged=_judged_text(vp.label, val),
     )
     if accepted is None:
         return []
@@ -1212,9 +1227,56 @@ def scan_line(
     return _dedup_findings(candidates, accept_part)
 
 
+_VALUE_PIECE_RE = re.compile(r'[^;,|&\s:="\']+')
+_PARAM_NAME_RE = re.compile(r'&([\w.-]{1,64})=\Z')
+_VALUE_GAP_RE = re.compile(r'[^;,|&\s:="\'].*[^;,|&\s:="\']')
+_CLOSING_TAG_RE = re.compile(r'</[A-Za-z]')
+
+
+def _value_rest_parts(
+    start: int,
+    end: int,
+    finding: Finding,
+    kept_spans: list[tuple[int, int]],
+    accept: Callable[..., bool],
+) -> list[tuple[int, int, Finding]]:
+    """The secrets of a credential value next to a token kept inside it
+    (a password, a colon and the token), as narrower findings. A piece of 8 or
+    more characters with a digit counts even when it is weak. The parts of a URL
+    are not looked at here."""
+    kind, _, key = finding['type'].partition(':')
+    if kind not in ('variable', 'xml-attr') or '://' in finding['full_value']:
+        return []
+    # A very long value is taken gap by gap: looking for each of its pieces on the
+    # line would take time with the square of its length.
+    pieces = _VALUE_PIECE_RE if end - start <= _MAX_LINE_LENGTH else _VALUE_GAP_RE
+    parts: list[tuple[int, int, Finding]] = []
+    text = finding['full_value']
+    if tag := _CLOSING_TAG_RE.search(text):
+        end = start + tag.start()  # markup that an unquoted value ran into
+    for gs, ge in _subtract_spans(start, end, kept_spans):
+        for m in pieces.finditer(text, gs - start, ge - start):
+            piece, ps = m.group(), start + m.start()
+            # In <token>&email=a@b the piece belongs to a key of its own.
+            own = _PARAM_NAME_RE.search(text, max(0, m.start() - 66), m.start())
+            if own and not CRED_VAR_PATTERNS.search(own.group(1)):
+                continue
+            if _PARAM_NAME_RE.fullmatch(text, max(0, m.start() - 1), m.end() + 1):
+                continue  # the name of such a key
+            weak = len(piece) >= 8 and any(c.isdigit() for c in piece)
+            if not accept(piece, key, weak=weak) or finding['raw'].find(piece) != ps:
+                continue
+            part = finding.copy()
+            part['full_value'] = piece
+            part['value_preview'] = preview(piece)
+            part['no_sweep'] = True
+            parts.append((ps, ps + len(piece), part))
+    return parts
+
+
 def _dedup_findings(
     candidates: list[tuple[int, int, Finding]],
-    accept_part: Callable[[str, str], bool] | None = None,
+    accept_part: Callable[..., bool] | None = None,
 ) -> list[Finding]:
     """Collapse findings whose character spans overlap on the same line, keeping
     the highest-priority one (L2).
@@ -1231,7 +1293,8 @@ def _dedup_findings(
     credential-named query values are kept as findings of their own, see
     ``_connection_secret_parts``. A later candidate that strictly contains
     only such parts (an assignment of the whole URL) takes them back, which is
-    what the line gave before the parts existed.
+    what the line gave before the parts existed. What an assignment or an XML
+    attribute holds next to a kept token is kept too, see ``_value_rest_parts``.
     """
     if len(candidates) <= 1:
         return [f for _s, _e, f in candidates]
@@ -1252,7 +1315,8 @@ def _dedup_findings(
             kept[lo:hi] = [(s, e, i, None)]
         elif accept_part is not None:
             spans = [(k[0], k[1]) for k in kept]
-            for ps, pe, part in _connection_secret_parts(s, f, spans, accept_part):
+            parts = _connection_secret_parts(s, f, spans, accept_part)
+            for ps, pe, part in parts or _value_rest_parts(s, e, f, spans, accept_part):
                 bisect.insort(kept, (ps, pe, i, part), key=lambda k: k[0])
     # Emit in discovery order for stable output.
     kept.sort(key=lambda k: (k[2], k[0]))
@@ -1270,6 +1334,9 @@ _NAMED_PLACEHOLDER_RE = re.compile(
     r'|<(?P<c>[A-Za-z_][\w .-]{0,63})>|\[(?P<d>[A-Za-z_][\w .-]{0,63})\]'
 )
 
+
+# The login of a further host in a list (host1,user2:password2@host2).
+_NEXT_LOGIN_RE = re.compile(r'[,;|][^:@/?#\s,;|]{1,256}:(?P<password>[^@/?#\s,;|]{1,256})@')
 
 _ENV_BRACE_PLACEHOLDER_RE = re.compile(r'\$\{[A-Za-z_][A-Za-z0-9_]*\}')
 _TEMPLATE_URL_PLACEHOLDER_RE = re.compile(
@@ -1299,7 +1366,49 @@ def _is_env_url_placeholder(
     return not accept(inner, key)
 
 
+_ANGLE_NAME_RE = re.compile(r'<[A-Za-z_][\w.-]{0,63}>')
+_QUERY_END_RE = re.compile(r'</[A-Za-z][\w.:-]{0,63}>|[]})>]{1,8}[,;\\]{0,8}\Z')
+_OPENER = {')': '(', ']': '[', '}': '{'}
+
+
+def _trim_conn_tail(url: str) -> str:
+    """*url* without the code or markup after it. The pattern runs to the next
+    space or quote, so the match can hold a closing backtick, tag or bracket.
+    The user:password part is never cut, and neither is a query value with a
+    bracket in it (?key=ab)cd). When the password stands in the query
+    (jdbc:...?password=p@ss), its end is in the text after the '@', so there a
+    bracket counts only at the end."""
+    m = _CONN_USERINFO_RE.search(url)
+    if m is None:
+        return url
+    in_query = _PORT_AND_QUERY_RE.match(m.group('password')) is not None
+    i, end = m.end(), len(url)
+    query = url.find('?', i)
+    opened: list[str] = []
+    while i < end:
+        ch = url[i]
+        if ch == '<' and url[i - 1] in '@/:=,' and (name := _ANGLE_NAME_RE.match(url, i)):
+            i = name.end()
+            continue
+        code = ch in '<>' or (
+            ch in _OPENER
+            and (not opened or opened.pop() != _OPENER[ch])
+            and not (0 <= query < i and url[i + 1 : i + 2].isalnum())
+        )
+        if ch == '`' or (code and (not in_query or _QUERY_END_RE.match(url, i))):
+            break
+        if ch in '([{':
+            opened.append(ch)
+        i += 1
+    return url[: m.end()] + url[m.end() : i].rstrip(',;\\')
+
+
 def _split_joined_urls(val: str) -> list[tuple[int, str]]:
+    """See ``_joined_urls``. Each URL ends where the URL itself does."""
+    return [(offset, _trim_conn_tail(url)) for offset, url in _joined_urls(val)]
+
+
+def _joined_urls(val: str) -> list[tuple[int, str]]:
     """The URLs with credentials in one connection string match, each with its
     offset. The match runs to the next space or quote, so it can hold a list
     of them joined by a comma or another separator."""
@@ -1319,11 +1428,18 @@ def _split_joined_urls(val: str) -> list[tuple[int, str]]:
     return [(s, _strip_join(url)) for s, url in urls[:-1]] + urls[-1:]
 
 
+_URL_JOINS = (',', ';', '|', '\\', ')(', '<br>', '<br/>', '<br />')
+
+
 def _strip_join(url: str) -> str:
     """*url* without the separator before the next one."""
     if url.endswith(('\\n', '\\r', '\\t')):
         url = url[:-1]
-    return _URL_JOIN_RE.sub('', url)
+    # From the end: a regex search for the run starts anew at every comma.
+    end = len(url)
+    while join := next((j for j in _URL_JOINS if url.endswith(j, 0, end)), ''):
+        end -= len(join)
+    return url[:end]
 
 
 def _is_safe_url_password(password: str, safe_set: set[str]) -> bool:
@@ -1433,6 +1549,30 @@ def _is_url_password_placeholder(
     return False
 
 
+# :token, TOKEN or YOUR_KEY in the place of a value.
+_BARE_NAME_RE = re.compile(r':\w+|[A-Z][A-Z_]*')
+
+
+def _is_weak_query_secret(
+    value: str, key: str, accept: Callable[..., bool], *, alone: bool = False
+) -> bool:
+    """Whether a query value that fails the length or entropy check is a secret
+    because its key names one (client_secret, but not client_id). A value that
+    ends with a dollar sign was cut off at the brace of a variable. When it is
+    *alone*, with no other secret in the URL, an ordinary word does not count."""
+    if alone and (len(value) < 8 or (value[1:].islower() and not any(map(str.isdigit, value)))):
+        return False
+    return (
+        len(value) >= 4
+        and not value.endswith('$')
+        and not _PRINTF_OR_MASK_RE.fullmatch(value)
+        and not _BARE_NAME_RE.fullmatch(value)
+        and CRED_VAR_PATTERNS.search(key) is not None
+        and _severity_for_variable(key) != 'low'
+        and accept(value, key, weak=True)
+    )
+
+
 def _url_secret_query_parts(
     url: str,
     start: int,
@@ -1443,6 +1583,7 @@ def _url_secret_query_parts(
     """Return unredacted secret query parameter findings from *url*."""
     raw = finding['raw']
     parts: list[tuple[int, int, Finding]] = []
+    done: set[str] = set()
     for q in _URL_PARAM_RE.finditer(url):
         key = q.group('key')
         if any(key.lower().endswith(sfx) for sfx in _HASH_VAR_SUFFIXES):
@@ -1454,17 +1595,37 @@ def _url_secret_query_parts(
             continue
         if is_partial_mask(value) or _is_env_url_placeholder(value, accept, key):
             continue
-        if _TEMPLATE_URL_PLACEHOLDER_RE.fullmatch(value) is None and not accept(value, key):
+        strong = accept(value, key)
+        if (
+            not strong
+            and _TEMPLATE_URL_PLACEHOLDER_RE.fullmatch(value) is None
+            and not _is_weak_query_secret(value, key, accept, alone=True)
+        ):
             continue
         s = start + q.start('value')
-        e = s + len(value)
-        if raw.find(value) != s:
-            continue
+        if not strong:
+            # On its own a weak value (an ordinary word) could be replaced in
+            # other text, so it goes with its key.
+            s, value = start + q.start('key'), f'{key}={value}'
+        if value in done:
+            continue  # the sweep of the line clears this copy
+        done.add(value)
+        if not strong and raw.find(value) != s:
+            # Not the first copy on the line, and that is where the redactor
+            # replaces: take the whole URL.
+            s, value = start, url
         part = finding.copy()
         part['full_value'] = value
         part['value_preview'] = preview(value)
-        part['no_sweep'] = True
-        parts.append((s, e, part))
+        if raw.find(value) == s:
+            part['no_sweep'] = True
+        else:
+            # Left to the sweep, which clears every copy. Reports show no
+            # character of it.
+            part['hidden'] = True
+        parts.append((s, s + len(value), part))
+        if value is url:
+            return parts[-1:]
     return parts
 
 
@@ -1490,14 +1651,29 @@ def _placeholder_conn_query_parts(
     first, _at, rest = password.partition('@')
     if any(c in rest for c in ',;|'):
         password = first
-    if um is None or not _is_url_password_placeholder(
-        password,
-        config=config,
-        accept=accept,
-        allowlist=allowlist,
-        filepath=filepath,
-        lineno=lineno,
-        logged_allowlist_lines=logged_allowlist_lines,
+    if um is None:
+        return False, []
+    logins = _NEXT_LOGIN_RE.finditer(val, um.start('password'))
+    if not all(
+        _is_url_password_placeholder(
+            pw,
+            config=config,
+            accept=accept,
+            allowlist=allowlist,
+            filepath=filepath,
+            lineno=lineno,
+            logged_allowlist_lines=logged_allowlist_lines,
+        )
+        for pw in (password, *(login.group('password') for login in logins))
+    ):
+        return False, []
+    # https://<token>:x@host: the user name is the secret and the password filler.
+    user = um.group('userinfo')[: -len(um.group('password')) - 1]
+    if (
+        _PRINTF_OR_MASK_RE.fullmatch(password)
+        and any(c.isdigit() for c in user)
+        and re.search(r'[A-Za-z0-9]{12}', user)  # not words joined by - or _
+        and accept(user, 'token')
     ):
         return False, []
     conn_finding = _make_finding(
@@ -1579,9 +1755,13 @@ def _connection_secret_parts(
     before it. Parts are marked ``no_sweep``: they replace only where found,
     and reports show no character of them.
     """
-    if finding['type'] != 'pattern:connection string':
-        return []
     url = finding['full_value']
+    if finding['type'] != 'pattern:connection string':
+        # An assignment or attribute that holds a whole URL (on a comment line).
+        if _CONN_STRING_RE.fullmatch(url) is None:
+            return []
+        finding = finding.copy()
+        finding['type'] = 'pattern:connection string'
     raw = finding['raw']
     taken = list(kept_spans)
     parts: list[tuple[int, int, Finding]] = []
@@ -1602,7 +1782,7 @@ def _connection_secret_parts(
         return True
 
     m = _CONN_USERINFO_RE.search(url)
-    if m is not None:
+    if m is not None and not _PORT_AND_QUERY_RE.match(m.group('password')):
         password = m.group('password')
         if not _is_password_placeholder(password, accept):
             strong = accept(password, 'password', in_url=True)
@@ -1638,6 +1818,11 @@ def _connection_secret_parts(
                     (ks - start for ks, _ke in kept_spans if start <= ks < start + len(url)),
                     default=len(url),
                 )
+                if pe < cut < len(url):
+                    # Leave the character before the token. The replacement would
+                    # touch the token without it, and the copy sweep looks for
+                    # whole words.
+                    cut -= 1
                 if not (cut >= pe and take(url[:cut], 0, url_password=password)):
                     # The delimited forms first: on its own, a short password
                     # would be swept from every word on the line that equals it.
@@ -1662,8 +1847,13 @@ def _connection_secret_parts(
             continue
         # Punctuation that ends a sentence or list item is not part of it.
         value = q.group('value').rstrip('.,!?:')
-        if value and accept(value, key):
-            take(value, q.start('value'))
+        if (
+            value
+            and (accept(value, key) or _is_weak_query_secret(value, key, accept))
+            and not take(value, q.start('value'))
+        ):
+            # The same text stands earlier on the line: take it with its key.
+            take(url[q.start('key') : q.start('value') + len(value)], q.start('key'))
     return parts
 
 
@@ -2124,6 +2314,7 @@ def _scan_block_patterns(
                     safe_values=safe_set,
                     is_vendor_pattern=deterministic,
                     vendor_keywords=vp.keywords,
+                    judged=_judged_text(vp.label, val),
                 )
                 is None
             ):
