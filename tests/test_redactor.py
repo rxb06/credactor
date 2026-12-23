@@ -6890,3 +6890,80 @@ class TestQueryValueWithBracketOrAngle:
     def test_template_call_stays(self, make_file, value):
         text = f'u = "https://{_GITHUB}:x@h.example.com/x?token={value}&page=2"\n'
         assert _fixed(make_file, 'a.py', text) == text.replace(_GITHUB, _MARK)
+
+
+class TestEnvModeReadsTheShell:
+    """Where a script does not expand ${NAME}, env mode writes the sentinel."""
+
+    @pytest.mark.parametrize(
+        ('text', 'expands'),
+        [
+            ('R="$(curl -H \'Authorization: token {}\' $U)"\n', False),
+            ('R="`curl -H \'Authorization: token {}\' $U`"\n', False),
+            ('R="$(curl -H "Authorization: token {}" $U)"\n', True),
+            ('echo "one\n$(curl -H \'Authorization: token {}\')\ntwo"\n', False),
+            ("cat <<EOF\n$(curl -H 'Authorization: token {}')\nEOF\n", False),
+            ("cat <<EOF\nheader: 'token {}'\nEOF\n", True),
+            ("cat <<'EOF'\nheader: token {}\nEOF\n", False),
+            ("cat <<'END CFG'\nheader: token {}\nEND CFG\n", False),
+            ("X='first token {}\nsecond'\n", False),
+            ("X=$'it\\'s token {}'\n", False),
+        ],
+    )
+    def test_token_in_quotes(self, make_file, text, expands):
+        after = _fixed(make_file, 'run.sh', text.format(_GITHUB), replace_mode='env')
+        assert after == text.format('${GITHUB_TOKEN}' if expands else _MARK)
+
+    @pytest.mark.parametrize(
+        'before',
+        [
+            "echo $'it\\'s'\n",
+            'n=3\n(( m = 1 << n ))\n',
+            'm=$(( (1 << n) + 2 ))\n',
+            'cat <<END-CFG\na "\nEND-CFG\n',
+            "cat <<'cfg.end'\nit's\ncfg.end\n",
+            'cat <<A - <<B\nit\'s\nA\n"\nB\n',
+            'v="`echo "a b"`"\n',
+            "# don't\n",
+            "echo it\\'s\n",
+        ],
+    )
+    def test_code_in_front_of_a_heredoc(self, make_file, before):
+        text = f"{before}cat <<EOF\nheader: 'token {{}}'\nEOF\necho 'token {{}}'\n"
+        after = _fixed(make_file, 'run.sh', text.format(_GITHUB, _GITHUB), replace_mode='env')
+        assert after == text.format('${GITHUB_TOKEN}', _MARK)
+
+    def test_apostrophe_in_a_dotenv_value(self, make_file):
+        after = _fixed(make_file, '.env', f"NOTE=it's {_GITHUB}\n", replace_mode='env')
+        assert after == "NOTE=it's ${GITHUB_TOKEN}\n"
+
+
+class TestCopiesOfAReportedValue:
+    def _sweep(self, make_file, value, text):
+        path = make_file('compose.py', text)
+        finding = {
+            'file': path,
+            'line': 1,
+            'type': 'external:gitleaks:password',
+            'severity': 'high',
+            'full_value': value,
+            'value_preview': '',
+            'raw': '',
+        }
+        batch_replace_in_file(path, [finding], Config(no_backup=True))
+        return Path(path).read_text()
+
+    def test_value_with_a_dash_is_not_cut_out_of_a_word(self, make_file):
+        after = self._sweep(make_file, '-prod1', 'a = "-prod1"\nb = "my-prod1"\nc = "-prod1"\n')
+        assert after == f'a = "{_MARK}"\nb = "my-prod1"\nc = "{_MARK}"\n'
+
+    def test_long_password_in_small_letters_is_no_word(self, make_file):
+        value = 'qmzkvtrw' + 'plxhbnsd'
+        after = self._sweep(make_file, value, f'a = "{value}"\nb = "{value}"\n# {value}\n')
+        assert value not in after
+
+    def test_word_on_many_lines_takes_linear_time(self, make_file):
+        start = time.perf_counter()
+        after = self._sweep(make_file, 'postgres', 'a = "postgres"\n' + 'x postgres y\n' * 50_000)
+        assert time.perf_counter() - start < 10
+        assert after.count('postgres') == 50_000

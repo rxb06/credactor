@@ -13,6 +13,7 @@ import stat
 import string
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
@@ -247,119 +248,128 @@ def _is_shell_or_env_file(filepath: str) -> bool:
     return name in ('.env', 'env') or name.startswith(('.env.', '.env-'))
 
 
-# An escaped character, or a quoted region that the end of the line may cut off.
-_SHELL_QUOTED_RE = re.compile(r"""\\.|'[^']*(?:'|\Z)|"(?:\\.|[^"\\])*(?:"|\\?\Z)""", re.DOTALL)
+_HEREDOC_RE = re.compile(r"""<<(-?)[ \t]*(?:(['"])([^'"\r\n]+)\2|(\\?)([\w.+-]+))""")
+_SHELL_SIGN_RE = re.compile(r"""[\\'"`$()#<]""")
 
 
-def _single_quote_span(line: str, pos: int) -> tuple[int, int] | None:
-    """Return the enclosing ``(start, end)`` indices of a closed single-quoted
-    region containing *pos* on *line*, or None.
-
-    Scans left-to-right using POSIX shell quoting rules: backslashes escape the
-    next character outside single quotes and inside double quotes, while inside
-    single quotes every character until the closing ``'`` is literal.
-    """
-    for m in _SHELL_QUOTED_RE.finditer(line):
-        if m.end() > pos:
-            start, end = m.start(), m.end() - 1
-            closed = line[start] == line[end] == "'"
-            return (start, end) if closed and start < pos < end else None
-    return None
+class _Heredoc(NamedTuple):
+    end_word: str
+    strip_tabs: bool
+    expands: bool
 
 
-_HEREDOC_RE = re.compile(r"""<<(-?)[ \t]*(\\?)(['"]?)([A-Za-z_]\w*)\3""")
+def _read_shell(line: str, open_: list[str], stop: int) -> list[_Heredoc]:
+    """Read shell code on *line* up to *stop* and return the heredocs it starts.
+    *open_* is updated: it lists the quotes and groups that are open, the innermost
+    last. These are the double and the single quote, "$'", a backtick, ')' for a
+    '$(' or a bracket in it, '))' for arithmetic, '(' for a bracket in that, and
+    'text' for the body of a heredoc in which variables expand."""
+    heredocs = []
+    i = 0
+    while (sign := _SHELL_SIGN_RE.search(line, i, stop)) is not None:
+        i = sign.start()
+        ch, inner = sign.group(), open_[-1] if open_ else ''
+        step = 1
+        if inner == "'" or (inner == "$'" and ch != '\\'):
+            if ch == "'":
+                open_.pop()
+        elif ch == '\\':
+            step = 2
+        elif ch == '`':
+            if '`' in open_:
+                while open_.pop() != '`':
+                    pass
+            else:
+                open_.append('`')
+        elif line.startswith('$((', i):
+            open_.append('))')
+            step = 3
+        elif line.startswith('$(', i):
+            open_.append(')')
+            step = 2
+        elif inner in ('))', '('):
+            if ch == '(':
+                open_.append('(')
+            elif ch == ')' and (inner == '(' or line.startswith('))', i)):
+                open_.pop()
+                step = len(inner)
+        elif ch == inner == '"':
+            open_.pop()
+        elif inner in ('"', 'text'):
+            pass
+        elif ch in ('"', "'"):
+            open_.append(ch)
+        elif line.startswith("$'", i):
+            open_.append("$'")
+            step = 2
+        elif line.startswith('((', i):
+            open_.append('))')
+            step = 2
+        elif ch in '()' and inner == ')':
+            if ch == '(':
+                open_.append(')')
+            else:
+                open_.pop()
+        elif ch == '#' and (i == 0 or line[i - 1] in ' \t;&|(`'):
+            break
+        elif line.startswith('<<<', i):
+            step = 3
+        elif ch == '<' and (m := _HEREDOC_RE.match(line, i)):
+            heredocs.append(_Heredoc(m[3] or m[5], bool(m[1]), not (m[2] or m[4])))
+            step = m.end() - i
+        i += step
+    return heredocs
 
 
-def _shell_multiline_states(lines: list[str]) -> list[str]:
-    """For each line of a shell script, what it starts inside of: '"' or "'" for a
-    quoted string opened on a line above, 'text' for a heredoc in which variables
-    expand, 'raw' for one with a quoted end word, or '' for plain code. All are ''
-    when a string or a heredoc never ends: the script was then not read right."""
-    states: list[str] = []
-    stack: list[str] = []  # open quotes and '$(' groups, innermost last
-    end_word, strip_tabs, expands = '', False, True
-    waiting: tuple[str, bool, bool] | None = None
+def _shell_line_states(lines: list[str]) -> list[list[str] | None]:
+    """For each line of a shell script what is open where it starts (see _read_shell),
+    or ['raw'] inside a heredoc in which nothing expands. All are None when a string
+    or a heredoc never ends: the script was then not read right."""
+    states: list[list[str] | None] = []
+    open_: list[str] = []
+    heredocs: list[_Heredoc] = []
+    body = ['text']
     for line in lines:
-        if end_word:
-            text = line.rstrip('\r\n')
-            states.append('text' if expands else 'raw')
-            if (text.lstrip('\t') if strip_tabs else text) == end_word:
-                end_word = ''
+        if not heredocs:
+            states.append(list(open_))
+            heredocs = _read_shell(line, open_, len(line))
+            body = ['text']
             continue
-        states.append(stack[-1] if stack and stack[-1] != ')' else '')
-        i = 0
-        while i < len(line):
-            ch, top = line[i], stack[-1] if stack else ''
-            step = 1
-            if top == "'":
-                if ch == "'":
-                    stack.pop()
-            elif ch == '\\':
-                step = 2
-            elif line.startswith('$(', i):
-                stack.append(')')
-                step = 2
-            elif ch == '"':
-                if top == '"':
-                    stack.pop()
-                else:
-                    stack.append('"')
-            elif top == '"':
-                pass
-            elif ch == "'":
-                stack.append("'")
-            elif ch == '(' and top == ')':
-                stack.append(')')
-            elif ch == ')' and top == ')':
-                stack.pop()
-            elif ch == '#' and (i == 0 or line[i - 1] in ' \t;&|('):
-                break
-            elif line.startswith('<<<', i):
-                step = 3
-            elif ch == '<' and (m := _HEREDOC_RE.match(line, i)):
-                waiting = (m.group(4), bool(m.group(1)), not (m.group(2) or m.group(3)))
-                step = m.end() - i
-            i += step
-        if waiting is not None:
-            end_word, strip_tabs, expands = waiting
-            waiting = None
-    return [''] * len(states) if stack or end_word else states
+        doc = heredocs[0]
+        states.append(list(body) if doc.expands else ['raw'])
+        text = line.rstrip('\r\n')
+        if (text.lstrip('\t') if doc.strip_tabs else text) == doc.end_word:
+            heredocs.pop(0)
+            body = ['text']
+        elif doc.expands:
+            _read_shell(line, body, len(line))
+    return [None] * len(states) if open_ or heredocs else states
 
 
 def _replace_env_in_shell(
-    original: str, value: str, replacement: str, at: int, state: str = ''
+    original: str, value: str, replacement: str, at: int, state: list[str] | None = None
 ) -> str:
     """Insert an env placeholder into a shell or dotenv line.
 
-    POSIX single quotes suppress ``${VAR}`` expansion, so a standalone
-    single-quoted secret is rewritten with double quotes around the placeholder.
-    A secret embedded inside a larger single-quoted string uses the sentinel so
-    surrounding literal text keeps its single-quoted semantics. *state* is what
-    the line starts inside of (see _shell_multiline_states): there a single quote
-    can be plain text, or the variable would not expand at all.
+    Single quotes suppress ``${VAR}``, so they become double quotes when they hold
+    the secret alone. Where they hold other text too, and in a heredoc with a quoted
+    end word, the sentinel goes in instead. *state* is what is open where the line
+    starts (see _shell_line_states), or None when that is not known.
     """
-    plain = original[:at] + replacement + original[at + len(value) :]
-    sentinel = original[:at] + DEFAULT_REPLACEMENT + original[at + len(value) :]
-    if state == 'text':
-        return plain
-    if state == 'raw':
-        return sentinel
-    if state:
-        # The line starts inside a string: look for the quote that ends it.
-        end = re.compile(r'(?:\\.|[^"\\])*"' if state == '"' else r"[^']*'").match(original)
-        if end is None or at < end.end():
-            return plain if state == '"' else sentinel
-        head = end.end()
-        return original[:head] + _replace_env_in_shell(
-            original[head:], value, replacement, at - head
-        )
-    span = _single_quote_span(original, at)
-    if span is None:
-        return plain
-    qs, qe = span
-    if qs == at - 1 and qe == at + len(value):
-        return original[:qs] + '"' + replacement + '"' + original[qe + 1 :]
-    return sentinel
+    end = at + len(value)
+    if state == ['raw']:
+        return original[:at] + DEFAULT_REPLACEMENT + original[end:]
+    open_ = list(state or [])
+    _read_shell(original, open_, at)
+    # With nothing known, an apostrophe that no other one follows is plain text.
+    quoted = open_[-1:] in (["'"], ["$'"]) and (state is not None or "'" in original[end:])
+    if not quoted:
+        return original[:at] + replacement + original[end:]
+    before = list(state or [])
+    _read_shell(original, before, at - 1)
+    if [*before, "'"] == open_ and original.startswith("'", end):
+        return original[: at - 1] + '"' + replacement + '"' + original[end + 1 :]
+    return original[:at] + DEFAULT_REPLACEMENT + original[end:]
 
 
 def _value_position(line: str, finding: Finding) -> int | None:
@@ -431,7 +441,7 @@ def _replace_one(
     config: Config,
     filepath: str,
     marker_lines: dict[int, bool],
-    shell_states: list[str],
+    shell_states: list[list[str] | None],
 ) -> str:
     """Replace *finding* in *lines*, warning when it cannot be. Returns
     'replaced', 'failed', or 'refused' for a replacement refused on purpose.
@@ -488,8 +498,8 @@ def _replace_one(
         and _is_shell_or_env_file(filepath)
     ):
         if not shell_states and Path(filepath).suffix.lower() in ('.sh', '.bash'):
-            shell_states.extend(_shell_multiline_states(lines))
-        state = shell_states[idx] if shell_states else ''
+            shell_states.extend(_shell_line_states(lines))
+        state = shell_states[idx] if shell_states else None
         new_line = _replace_env_in_shell(original, value, replacement, at, state)
     else:
         replacement = _format_url_part_replacement(finding, value, replacement)
@@ -995,6 +1005,7 @@ def _is_reported_word(finding: Finding) -> bool:
     return (
         finding['type'].startswith('external:')
         and value.isalpha()
+        and len(value) < 16
         and (value.islower() or value.isupper() or value.istitle())
     )
 
@@ -1072,17 +1083,18 @@ def _sweep_stray_copies(
     # is inserted literally, not as a regex template. On the finding's own
     # line the literal is already gone (replaced above), so re.subn is a
     # no-op there; duplicate copies on other lines are what this catches.
-    def alternation(vals: set[str]) -> re.Pattern[str]:
-        # A value that starts or ends with punctuation (':password@') has its
-        # own edge there, so it needs no anchor. One anchor in front of all the
-        # others keeps the search quick with many values.
-        def either(in_word: bool) -> str:
+    def alternation(vals: set[str], part_of_url: bool = False) -> re.Pattern[str]:
+        # A part of a URL (':password@') has words next to its own punctuation. Any
+        # other value with such an edge ('-prod1') must not be cut out of a longer
+        # word ('my-prod1').
+        def either(anchored: bool) -> str:
             return '|'.join(
-                re.escape(v) + (r'(?!\w)' if v[-1] in _WORD_CHARS else '')
+                re.escape(v) + (r'(?!\w)' if anchored or v[-1] in _WORD_CHARS else '')
                 for v in sorted(vals, key=len, reverse=True)
-                if (v[0] in _WORD_CHARS) == in_word
+                if (not part_of_url or v[0] in _WORD_CHARS) == anchored
             )
 
+        # One anchor in front of all values keeps the search quick with many of them.
         word, other = either(True), either(False)
         return re.compile(
             '|'.join([rf'(?<!\w)(?:{word})'] * bool(word) + [other] * bool(other)), re.ASCII
@@ -1122,7 +1134,7 @@ def _sweep_stray_copies(
         matches = list(pat.finditer(line)) if pat is not None else []
         # The line's own parts get a small pattern of their own, so the
         # file-wide alternation is compiled once and not once per line.
-        extra = list(alternation(own).finditer(line)) if own else []
+        extra = list(alternation(own, part_of_url=True).finditer(line)) if own else []
         if holds_word(line):
             extra += _named_copies(line, words)
         if extra:
@@ -1193,11 +1205,11 @@ def _report_sweep(filepath: str, counts: _SweepCounts, config: Config) -> None:
 
     def new(kind: str, kept_lines: tuple[int, ...]) -> int:
         count = 0
-        for lineno in sorted(set(kept_lines)):
+        for lineno, copies in sorted(Counter(kept_lines).items()):
             key = (filepath, kind, lineno)
             if key not in config.sweep_kept_reported:
                 config.sweep_kept_reported.add(key)
-                count += kept_lines.count(lineno)
+                count += copies
         return count
 
     hashed = new('hash', counts.kept_hash)
@@ -1422,7 +1434,7 @@ def _apply_findings(
     replaced_values: set[str] = set()
     refused_values: set[str] = set()
     marker_lines: dict[int, bool] = {}
-    shell_states: list[str] = []
+    shell_states: list[list[str] | None] = []
     orig_lines: dict[int, str] = {}
     replaced_spans: dict[int, list[tuple[int, int]]] = {}
 
