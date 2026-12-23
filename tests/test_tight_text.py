@@ -129,3 +129,134 @@ class TestSecondRun:
     def test_password_before_a_variable_is_still_found(self, make_file):
         after = fix(make_file, 'run.sh', f'DB_PASSWORD="{PW}:' + '${DB_NAME}"\n')
         assert PW not in after
+
+    @pytest.mark.parametrize(
+        'second', ['https://ci:{P2}@git2.example.org/b?token={P2}', 'https://mirror.example.net/x']
+    )
+    @pytest.mark.parametrize('login', ['ci:${PW}', 'ci:{P}', '{T}:x'])
+    def test_two_urls_in_a_list(self, make_file, login, second):
+        url = f'https://{login}@git.example.org/a?token={{P}}'
+        line = f'mirrors: {url},{second}\n'
+        text = line.replace('{T}', GITHUB).replace('{P2}', PW2).replace('{P}', PW)
+        after = fix(make_file, 'c.yaml', text)
+        assert not any(s in after for s in (GITHUB, PW, PW2))
+        assert '{P2}' in second or after.endswith(f',{second}\n')
+
+
+SIGNS = [')', ')!', ').', ')-', ']!', '}%', '<', '<9', '>', '`']
+
+
+class TestSignInAUrlSecret:
+    """A bracket, an angle bracket or a backtick inside a query secret."""
+
+    @pytest.mark.parametrize('sign', SIGNS)
+    @pytest.mark.parametrize(
+        'name,line',
+        [
+            ('.env', 'DB_URL={U}\n'),
+            ('c.yaml', 'url: {U}\n'),
+            ('a.json', '{"url": "{U}", "n": 1}\n'),
+            ('a.py', 'u = connect("{U}", 5)\n'),
+            ('run.sh', 'curl "{U}" > out.txt\n'),
+            ('a.go', 'u := `{U}`\n'),
+            ('a.html', '<a href="{U}">text</a>\n'),
+            ('a.xml', '<url>{U}</url>\n'),
+        ],
+    )
+    @pytest.mark.parametrize('query', ['?password={S}', '?password={S}&ssl=true'])
+    def test_nothing_stays(self, make_file, name, line, query, sign):
+        if sign == '`' and '`' in line:
+            pytest.skip('a backtick ends this string')
+        secret = PW2[:7] + sign + PW2[7:]
+        text = line.replace('{U}', f'mysql://app:{PW}@db1/shop{query}'.replace('{S}', secret))
+        assert fix(make_file, name, text) == line.replace('{U}', MARK)
+
+    @pytest.mark.parametrize('sign', [')!', '>', '<', '`'])
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'postgres://app:{P}@q/{S}@db1/shop',
+            'postgres://app:{P}@q#{S}@db1/shop',
+            'jdbc:mysql://db1:3306/shop?user=sa&password={P}@{S}',
+            'jdbc:sqlserver://db1:1433;user=sa;password={P}@{S};encrypt=true',
+        ],
+    )
+    def test_password_with_an_at_sign(self, make_file, url, sign):
+        secret = PW2[:7] + sign + PW2[7:]
+        text = 'DB_URL=' + url.replace('{P}', PW).replace('{S}', secret) + '\n'
+        after = fix(make_file, '.env', text)
+        assert PW not in after
+        assert PW2[:7] not in after
+        assert PW2[7:] not in after
+
+    @pytest.mark.parametrize(
+        'name,line',
+        [
+            ('README.md', '* [a]({U})! and `{U}`, <{U}>.\n'),
+            ('README.md', '[a]({U})---next ![x]({U}){width=50}\n'),
+            ('README.md', '|{U}|text|\n'),
+            ('a.py', 'print("open({U})!")\n'),
+            ('run.sh', 'x=$(curl {U})$(date)\n'),
+            ('run.sh', 'curl {U}>out.txt\n'),
+            ('run.sh', 'curl {U}|jq .x\n'),
+            ('run.sh', 'curl {U}&&echo done\n'),
+            ('c.yaml', 'urls: {U},https://mirror.example.net/x\n'),
+            ('a.html', '<p>({U})!</p><a href={U}>text</a>\n'),
+            ('a.csv', '1,({U})!,2\n'),
+            ('a.js', 'const u = [`{U}`, f(`{U}`)];\n'),
+        ],
+    )
+    @pytest.mark.parametrize('tail', ['/x', '/x?token={S}'])
+    def test_text_after_the_url_stays(self, make_file, name, line, tail):
+        url = f'https://svc:{PW}@h.example.net{tail}'.replace('{S}', PW2)
+        assert fix(make_file, name, line.replace('{U}', url)) == line.replace('{U}', MARK)
+
+    def test_hosts_of_a_list_belong_to_the_url(self, make_file):
+        text = f'uri: mongodb://app:{PW}@h1:27017,h2:27017/db\n'
+        assert fix(make_file, 'c.yaml', text) == f'uri: {MARK}\n'
+
+
+class TestPortAndPath:
+    @pytest.mark.parametrize(
+        'query',
+        ['keyword=programming', 'sort_key=created_at', 'compass=northwest', 'bypass=everything'],
+    )
+    def test_email_in_a_query_is_no_login(self, make_file, query):
+        text = f'u = "http://localhost:3000/search?{query}&author=joe@example.com"\n'
+        assert fix(make_file, 'a.py', text) == text
+
+    @pytest.mark.parametrize(
+        'key', ['password', 'sslpassword', 'pwd', 'client_secret', 'api_key', 'access_token']
+    )
+    def test_secret_with_an_at_sign_in_a_query(self, make_file, key):
+        text = f'url=jdbc:mysql://db1:3306/shop?{key}={PW}@{PW2}\n'
+        after = fix(make_file, 'a.properties', text)
+        assert PW not in after
+        assert PW2 not in after
+
+
+class TestTokenAsUserName:
+    HEX = '3f9a1c5e7b2d4f68' + 'a0c1e2b3d4f59687'
+
+    @pytest.mark.parametrize('filler', ['x', '****', '${PW}', '<password>', '{pw}'])
+    @pytest.mark.parametrize('token', [HEX, HEX + 'ab12cd34', 'Vq7mRz4kTn9LwXs2' + 'Hd3p'])
+    def test_token_is_found(self, make_file, token, filler):
+        text = f'git clone https://{token}:{filler}@git.example.org/a.git\n'
+        assert token not in fix(make_file, 'run.txt', text)
+
+    @pytest.mark.parametrize('filler', ['x', '****', '${PW}', '<password>', '{pw}'])
+    @pytest.mark.parametrize(
+        'user',
+        [
+            'readonly_analytics_user',
+            'svc_account_eu_west_1',
+            'my-app-production-2024',
+            'github-actions-deploybot1',
+            'postgresReplicaUser1',
+            'terraformStateReader2',
+            'c3a1f0',
+        ],
+    )
+    def test_user_name_stays(self, make_file, user, filler):
+        text = f'url: postgres://{user}:{filler}@db.example.org/app\n'
+        assert fix(make_file, 'c.yaml', text) == text

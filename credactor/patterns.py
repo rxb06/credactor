@@ -265,7 +265,8 @@ _PYPI_RE = re.compile(
 _PORT_AND_PATH = (
     r'\d{1,5}/(?:@|'
     r'(?!(?=(?:[^@\s:]|:(?!//)){0,256}@)'
-    r'(?:[^\s:]|:(?!//)){0,256}(?i:pass|pwd|secret|token|key)[A-Za-z_]{0,16}='
+    r'(?:[^\s:]|:(?!//)){0,256}(?i:(?<!com)(?<!by)pass(?:word|phrase|wd|code)?|pwd|secret|token|'
+    r'(?:api|access|private|secret|auth|consumer|encryption|signing|ssl)[_-]?key)='
     r'(?!\$[A-Z_{(]|[{<]|%\()[^&;#\s]{8})'
     r'[^@\s]{0,256}[?#])'
 )

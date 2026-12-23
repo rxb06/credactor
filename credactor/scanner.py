@@ -636,7 +636,7 @@ def _evaluate_value_pattern_match(
         raw = _finding_raw(full_line, m_end, capped=capped)
 
     if vp.label == 'connection string':
-        urls = _split_joined_urls(val)
+        urls = _split_joined_urls(val, scan_text[max(0, m_start - _BEFORE_URL) : m_start], filepath)
         if len(urls) > 1:
             return [
                 cand
@@ -1518,43 +1518,96 @@ def _is_env_url_placeholder(
 
 
 _ANGLE_NAME_RE = re.compile(r'<[A-Za-z_][\w.-]{0,63}>')
-_QUERY_END_RE = re.compile(r'</[A-Za-z][\w.:-]{0,63}>|[]})>]{1,8}[,;\\]{0,8}\Z')
 _OPENER = {')': '(', ']': '[', '}': '{'}
-
+_CLOSER = {'(': ')', '[': ']', '{': '}', '<': '>', '`': '`'}
 
 # A '>' inside a query value: another parameter of the same URL follows.
 _MORE_QUERY_RE = re.compile(r""">[^\s"'`<]{0,256}?&[A-Za-z_][\w.-]{0,64}=""")
+# Closing signs that end a URL whatever is in front of it: the last ones of the text,
+# or those before a separator, a closing tag, a method call or a Markdown target.
+_TAIL_END_RE = re.compile(
+    r'[]})>`]{1,8}(?:[,;.:!?*_|\\]{0,8}\Z|[,;]|</|\.[A-Za-z_]\w{0,64}\(|\]\()'
+)
+_TAG_START_RE = re.compile(r'</[A-Za-z]|<!--|<[A-Za-z][\w:.-]{0,63}/?>|<[a-z]{0,10}\Z')
+# The next URL of a list.
+_NEXT_URL_RE = re.compile(r'[,;|](?=[A-Za-z][A-Za-z0-9+.-]{1,20}://)')
+# How much text in front of a URL is looked at for an open bracket.
+_BEFORE_URL = 512
 
 
-def _trim_conn_tail(url: str) -> str:
-    """*url* without the code or markup after it. The pattern runs to the next
-    space or quote, so the match can hold a closing backtick, tag or bracket.
-    The user:password part is never cut, and neither is a query value with a
-    bracket in it (?key=ab)cd) or a '>' with another parameter after it. When the
-    password stands in the query (jdbc:...?password=p@ss), its end is in the text
-    after the '@', so there a bracket counts only at the end."""
+def _open_before(before: str) -> str:
+    """The bracket, '<' or backtick that is open at the end of *before*, the text in
+    front of a URL on its line. It is '"' when the URL is all of a quoted text, '='
+    when it is all of an unquoted value, '|' in the cell of a table, ' ' after a word,
+    where the URL can be the argument of a command, and '' for any other place."""
+    if before.endswith(('"', "'")):
+        return '"'
+    opened: list[str] = []
+    for ch in before[max(before.rfind('"'), before.rfind("'")) + 1 :]:
+        if ch == '`' and '`' in opened:
+            del opened[opened.index('`') :]
+        elif ch in _CLOSER:
+            opened.append(ch)
+        elif opened and ch == _CLOSER[opened[-1]]:
+            opened.pop()
+    if opened:
+        return opened[-1]
+    last = before.rstrip(' ')[-1:]
+    if last and last in '=:|':
+        return '=' if last == ':' else last
+    return ' ' if before.endswith(' ') else ''
+
+
+def _trim_conn_tail(url: str, before: str = '', filepath: str = '') -> str:
+    """*url* without the code or markup after it. The pattern runs to the next space
+    or quote, so the match can hold a closing backtick, tag or bracket. The
+    user:password part is never cut. In the host and path every such sign ends the
+    URL. In a query, or in a password that has an '@' in it, the sign can be part of
+    the secret. There it counts when it closes what stands open in front of the URL
+    (*before*), and at the end of the text."""
     m = _CONN_USERINFO_RE.search(url)
     if m is None:
         return url
-    in_query = _PORT_AND_QUERY_RE.match(m.group('password')) is not None
+    opener = _open_before(before[-_BEFORE_URL:])
+    closer = _CLOSER.get(opener, opener)
+    command = opener != '"' and _is_shell_file(filepath)
     i, end = m.end(), len(url)
     query = url.find('?', i)
-    query = end if query < 0 else query
+    # jdbc:...?password=p@ss and ;password=p@ss: the rest of the password follows.
+    in_password = ';' in m.group('password') or _PORT_AND_QUERY_RE.match(m.group('password'))
+    value_from = i if in_password else query if query >= 0 else end
+    last_at = -1 if '://' in url[i:] else url.rfind('@')
+    path = url.find('/', i)
+    last_sign = max(url.rfind(c) for c in '@?=')
     opened: list[str] = []
     while i < end:
         ch = url[i]
         if ch == '<' and url[i - 1] in '@/:=,' and (name := _ANGLE_NAME_RE.match(url, i)):
             i = name.end()
             continue
-        if ch == '>' and query < i and _MORE_QUERY_RE.match(url, i):
-            i += 1
-            continue
-        code = ch in '<>' or (
-            ch in _OPENER
-            and (not opened or opened.pop() != _OPENER[ch])
-            and not (query < i and url[i + 1 : i + 2].isalnum())
-        )
-        if ch == '`' or (code and (not in_query or _QUERY_END_RE.match(url, i))):
+        in_value = value_from < i or i < last_at
+        stop = False
+        if ch in _OPENER and opened and opened[-1] == _OPENER[ch]:
+            opened.pop()
+        elif ch in ')]}`':
+            stop = not in_value or ch == closer or _TAIL_END_RE.match(url, i) is not None
+        elif ch == '<':
+            stop = not in_value or command or _TAG_START_RE.match(url, i) is not None
+        elif ch == '>':
+            # The end of a tag, or a redirect: curl https://...>out.txt
+            argument = before.endswith(' ') and opener not in ('"', '=', '`')
+            stop = not in_value or command or opener == '<' or argument
+            stop = stop and not (in_value and _MORE_QUERY_RE.match(url, i))
+        elif ch in ',;|&' and 0 <= path < i:
+            # A command or a plain URL comes next (curl https://.../job|sh), unless
+            # what follows can still belong to this URL or hold a secret.
+            pipe = ch == '|' or url.startswith('&&', i)
+            if in_value:
+                stop = ch == closer or (command and pipe)
+                stop = stop or (i > last_sign and _NEXT_URL_RE.match(url, i) is not None)
+            else:
+                stop = i > last_sign and (pipe or ch == ',')
+        if stop:
             break
         if ch in '([{':
             opened.append(ch)
@@ -1562,9 +1615,13 @@ def _trim_conn_tail(url: str) -> str:
     return url[: m.end()] + url[m.end() : i].rstrip(',;\\')
 
 
-def _split_joined_urls(val: str) -> list[tuple[int, str]]:
-    """See ``_joined_urls``. Each URL ends where the URL itself does."""
-    return [(offset, _trim_conn_tail(url)) for offset, url in _joined_urls(val)]
+def _split_joined_urls(val: str, before: str = '', filepath: str = '') -> list[tuple[int, str]]:
+    """See ``_joined_urls``. Each URL ends where the URL itself does, for which the
+    text in front of it on the line counts."""
+    return [
+        (at, _trim_conn_tail(url, before + val[max(0, at - _BEFORE_URL) : at], filepath))
+        for at, url in _joined_urls(val)
+    ]
 
 
 def _joined_urls(val: str) -> list[tuple[int, str]]:
@@ -1746,9 +1803,6 @@ def _is_weak_query_secret(
     )
 
 
-_NEXT_URL_RE = re.compile(r'[,;|](?=[A-Za-z][A-Za-z0-9+.-]{1,20}://)')
-
-
 def _query_value(param: re.Match[str]) -> str:
     """The value of a _URL_PARAM_RE match, without the punctuation that ends a
     sentence or list item and without the next URL of a list."""
@@ -1813,6 +1867,25 @@ def _url_secret_query_parts(
     return parts
 
 
+def _is_token_user_name(user: str, filler: bool, accept: Callable[..., bool]) -> bool:
+    """Whether the user name of a URL with a placeholder password is a token, as in
+    https://<token>:x@host. With a named placeholder or a variable as the password
+    (*filler* is false), only a long hex or random text counts."""
+    if re.fullmatch(r'[0-9a-fA-F]{32,}', user):
+        return accept(user, 'password')
+    if _looks_generated(user):
+        # postgresReplicaUser1 is made of words.
+        words = sum(len(w) for w in re.findall(r'[a-z]{3,}', user))
+        if words >= len(user) / 2:
+            return False
+        if len(user) >= 18 and user.isalnum():
+            return accept(user, 'token')
+    if not filler or not any(c.isdigit() for c in user):
+        return False
+    # A run of 12 is not words joined by - or _.
+    return re.search(r'[A-Za-z0-9]{12}', user) is not None and accept(user, 'token')
+
+
 def _placeholder_conn_query_parts(
     val: str,
     start: int,
@@ -1853,12 +1926,7 @@ def _placeholder_conn_query_parts(
         return False, []
     # https://<token>:x@host: the user name is the secret and the password filler.
     user = um.group('userinfo')[: -len(um.group('password')) - 1]
-    if (
-        _PRINTF_OR_MASK_RE.fullmatch(password)
-        and any(c.isdigit() for c in user)
-        and re.search(r'[A-Za-z0-9]{12}', user)  # not words joined by - or _
-        and accept(user, 'token')
-    ):
+    if _is_token_user_name(user, _PRINTF_OR_MASK_RE.fullmatch(password) is not None, accept):
         return False, []
     conn_finding = _make_finding(
         filepath,
@@ -2441,12 +2509,14 @@ def _emit_residual_heuristic_matches(
             found.append((block, block_lineno, vp.label, vp.severity, sub_val, copies))
 
 
-def _iter_block_values(vp: ValuePattern, block: str) -> Iterator[tuple[int, str]]:
+def _iter_block_values(vp: ValuePattern, block: str, filepath: str) -> Iterator[tuple[int, str]]:
     """Yield the start and text of each match, joined URLs one by one."""
     for match in vp.pattern.finditer(block):
         val = match.group(0)
         if vp.label == 'connection string':
-            for offset, url in _split_joined_urls(val):
+            at = match.start()
+            before = block[max(0, at - _BEFORE_URL) : at].rpartition('\n')[2]
+            for offset, url in _split_joined_urls(val, before, filepath):
                 yield match.start() + offset, url
         else:
             yield match.start(), val
@@ -2489,7 +2559,7 @@ def _scan_block_patterns(
             continue
         deterministic = vp.min_entropy == 0.0
         heuristic = vp.label in _HEURISTIC_VALUE_LABELS
-        for m_start, val in _iter_block_values(vp, block):
+        for m_start, val in _iter_block_values(vp, block, filepath):
             m_end = m_start + len(val)
             if deterministic and val in det_accepted:
                 vendor_spans.append((m_start, m_end))
