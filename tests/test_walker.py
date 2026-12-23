@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -13,6 +14,8 @@ from credactor.config import Config
 from credactor.suppressions import AllowList
 from credactor.walker import (
     GitUnavailableError,
+    _git_env,
+    _git_program,
     _is_safe_relpath,
     _parse_diff_plus_path,
     scan_git_history,
@@ -1287,12 +1290,14 @@ class TestGitConfigOfTheScannedRepository:
     _KEY = 'AKIA' + 'IOSFODNN7EXAMPLE'
 
     def _git(self, repo, *args):
-        subprocess.run(
+        run = subprocess.run(
             ['git', '-c', 'user.email=t@t', '-c', 'user.name=t', *args],
             cwd=repo,
             check=True,
             capture_output=True,
+            text=True,
         )
+        return run.stdout.strip()
 
     def _repo(self, tmp_path):
         repo = tmp_path / 'repo'
@@ -1341,6 +1346,7 @@ class TestGitConfigOfTheScannedRepository:
             ('diff.relative', 'true'),
             ('diff.submodule', 'diff'),
             ('color.ui', 'always'),
+            ('core.bigFileThreshold', '1'),
         ],
         ids=lambda s: s[0],
     )
@@ -1369,3 +1375,66 @@ class TestGitConfigOfTheScannedRepository:
                 str(repo), config=Config(no_color=True), allowlist=AllowList(str(repo))
             )
         assert 'hid a finding on 1 line(s) of older commits' in caplog.text
+
+    def test_replace_ref_does_not_hide_a_commit(self, tmp_path):
+        repo = self._repo(tmp_path)
+        self._git(repo, 'commit', '-qm', 'two')
+        clean = self._scan(repo)
+        empty_tree = '4b825dc642cb6eb9a060' + 'e54bf8d69288fbee4904'
+        empty = self._git(repo, 'commit-tree', '-m', 'empty', empty_tree)
+        self._git(repo, 'replace', 'HEAD', empty)
+        assert self._scan(repo)[1] == clean[1] != []
+
+    def test_diff_options_of_the_environment_are_not_used(self, tmp_path, monkeypatch):
+        repo = self._repo(tmp_path)
+        clean = self._scan(repo)
+        monkeypatch.setenv('GIT_DIFF_OPTS', '--unified=0')
+        assert 'GIT_DIFF_OPTS' not in _git_env()
+        assert self._scan(repo) == clean
+
+    @pytest.mark.parametrize('attribute', ['-diff', 'binary'])
+    def test_files_that_git_shows_no_diff_of_are_named(self, tmp_path, caplog, attribute):
+        repo = self._repo(tmp_path)
+        (repo / '.gitattributes').write_text(f'*.py {attribute}\n')
+        (repo / 'a b.png').write_bytes(b'\x00\x01')
+        self._git(repo, 'add', '-A')
+        self._git(repo, 'commit', '-qm', 'two')
+        with caplog.at_level(logging.WARNING, logger='credactor'):
+            scan_git_history(str(repo), config=Config(no_color=True))
+        assert 'file(s) were NOT scanned' in caplog.text
+        assert 'svc/app.py' in caplog.text
+        assert '.png' not in caplog.text
+
+
+class TestGitProgram:
+    """Windows looks for a program in the current directory before PATH."""
+
+    @pytest.fixture
+    def windows(self, tmp_path, monkeypatch):
+        for name in ('repo', 'bin'):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / 'git.exe').write_text('')
+        monkeypatch.chdir(tmp_path / 'repo')
+        monkeypatch.setattr('credactor.walker.sys.platform', 'win32')
+        return tmp_path
+
+    def test_full_path_of_the_one_on_path(self, windows, monkeypatch):
+        folders = ['', '.', 'nothere', str(windows / 'bin')]
+        monkeypatch.setattr('credactor.walker.os.get_exec_path', lambda: folders)
+        assert _git_program.__wrapped__() == str(windows / 'bin' / 'git.exe')
+
+    def test_no_git_on_path_is_an_error(self, windows, monkeypatch):
+        monkeypatch.setattr('credactor.walker.os.get_exec_path', lambda: ['.'])
+        with pytest.raises(FileNotFoundError):
+            _git_program.__wrapped__()
+
+    @pytest.mark.skipif(sys.platform != 'win32', reason='Windows only')
+    def test_planted_program_does_not_run(self, tmp_path, monkeypatch):
+        subprocess.run(['git', 'init', '-q'], cwd=tmp_path, check=True)
+        (tmp_path / 'a.py').write_text('t = "gh' + 'p_aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6"\n')
+        subprocess.run(['git', 'add', 'a.py'], cwd=tmp_path, check=True)
+        planted = Path(os.environ['SYSTEMROOT'], 'System32', 'whoami.exe')
+        shutil.copy(planted, tmp_path / 'git.exe')
+        monkeypatch.chdir(tmp_path)
+        found, _errors = scan_staged_files('.', config=Config(no_color=True))
+        assert len(found) == 1

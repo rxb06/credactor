@@ -4,6 +4,7 @@ Directory walking, git-staged scanning, and git-history scanning.
 
 from __future__ import annotations
 
+import functools
 import io
 import os
 import re
@@ -196,25 +197,42 @@ def _is_safe_relpath(p: str) -> bool:
 
 
 # The scanned repository's own .git/config, and the user's, must not run programs
-# (file monitor, signature check, text conversion, a fetch of missing objects)
-# or change the format the parsers below read.
-_GIT = (
-    'git',
-    '-c',
+# (file monitor, signature check, text conversion, a fetch of missing objects),
+# change the format the parsers below read, or make git treat a small file as binary.
+_GIT_SETTINGS = (
     'core.fsmonitor=false',
-    '-c',
     'core.quotePath=false',
-    '-c',
+    'core.bigFileThreshold=512m',
     'log.showRoot=true',
-    '-c',
     'log.showSignature=false',
-    '-c',
     'diff.relative=false',
 )
 
 
+@functools.cache
+def _git_program() -> str:
+    """The git to start. Windows looks for a bare name in the current directory
+    first, which is often the repository to scan, so there the folders of PATH are
+    searched here and git is started by its full path."""
+    if sys.platform != 'win32':
+        return 'git'
+    for folder in os.get_exec_path():
+        program = os.path.join(folder, 'git.exe')
+        if os.path.isabs(folder) and os.path.isfile(program):
+            return program
+    raise FileNotFoundError('git.exe is not in a folder of PATH')
+
+
+def _git(*args: str) -> list[str]:
+    """The command line for git with *args*."""
+    settings = [part for setting in _GIT_SETTINGS for part in ('-c', setting)]
+    return [_git_program(), *settings, *args]
+
+
 def _git_env() -> dict[str, str]:
-    return {**os.environ, 'GIT_NO_LAZY_FETCH': '1', 'GIT_ALLOW_PROTOCOL': 'none'}
+    env = {k: v for k, v in os.environ.items() if k != 'GIT_DIFF_OPTS'}
+    env.update(GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='none', GIT_NO_REPLACE_OBJECTS='1')
+    return env
 
 
 def _require_git_repo(root: str, *, want_toplevel: bool = False) -> str:
@@ -230,7 +248,7 @@ def _require_git_repo(root: str, *, want_toplevel: bool = False) -> str:
         # encoding='utf-8': git emits UTF-8; bare text=True would decode with
         # the ANSI code page on Windows and mojibake non-ASCII paths.
         probe = subprocess.run(
-            [*_GIT, 'rev-parse', sub],
+            _git('rev-parse', sub),
             env=_git_env(),
             capture_output=True,
             text=True,
@@ -252,7 +270,7 @@ def _has_no_commits(root: str) -> bool:
     ref makes git fail here, which raises: it must not pass for empty."""
     try:
         probe = subprocess.run(
-            [*_GIT, 'rev-list', '-n1', '--all'],
+            _git('rev-list', '-n1', '--all'),
             env=_git_env(),
             capture_output=True,
             text=True,
@@ -294,15 +312,14 @@ def scan_staged_files(
         # so it cannot be shown or scanned. T (a type change, say a symlink
         # replaced by a file) is new content to scan like A and M.
         result = subprocess.run(
-            [
-                *_GIT,
+            _git(
                 'diff',
                 '--cached',
                 '--name-only',
                 '-z',
                 '--diff-filter=ACMRT',
                 '--ignore-submodules=all',
-            ],
+            ),
             env=_git_env(),
             capture_output=True,
             text=True,
@@ -382,7 +399,7 @@ def scan_staged_files(
             # ':0:' names the stage explicitly, so a path such as '1:x.py'
             # is not read as stage 1 of x.py.
             blob = subprocess.run(
-                [*_GIT, 'show', '--no-textconv', f':0:{line}'],
+                _git('show', '--no-textconv', f':0:{line}'),
                 env=_git_env(),
                 capture_output=True,
                 cwd=str(root_path),
@@ -587,12 +604,16 @@ def _flush_history_blocks(
 _HUNK_RE = re.compile(r'@@ -\d+(?:,(?P<old>\d+))? \+(?P<start>\d+)(?:,(?P<new>\d+))? @@')
 
 
+# Printed in place of a diff when git, or an attribute, calls a file binary.
+_BINARY_RE = re.compile(r'Binary files .* and "?b/(?P<path>.+?)"? differ\Z')
+
+
 def _show_prefix(root: str) -> str:
     """Where *root* stands in its repository ('svc/'), or '' at the top and in a
     bare repository."""
     try:
         out = subprocess.run(
-            [*_GIT, 'rev-parse', '--show-prefix'],
+            _git('rev-parse', '--show-prefix'),
             env=_git_env(),
             capture_output=True,
             cwd=root,
@@ -623,8 +644,7 @@ def scan_git_history(
         # Bytes: text mode would turn a lone CR in a file into a line end. Each
         # line is decoded below, a stray non-UTF-8 byte to U+FFFD.
         result = subprocess.run(
-            [
-                *_GIT,
+            _git(
                 'log',
                 f'-{max_commits}',
                 '-p',
@@ -636,7 +656,7 @@ def scan_git_history(
                 '--diff-filter=ACMRT',
                 '--no-color',
                 '--format=commit %H',
-            ],
+            ),
             env=_git_env(),
             capture_output=True,
             cwd=str(root_path),
@@ -663,7 +683,7 @@ def scan_git_history(
     # failure only skips the notice, never affects findings.
     try:
         depth = subprocess.run(
-            [*_GIT, 'rev-list', '--count', f'--max-count={max_commits + 1}', 'HEAD'],
+            _git('rev-list', '--count', f'--max-count={max_commits + 1}', 'HEAD'),
             env=_git_env(),
             capture_output=True,
             text=True,
@@ -696,6 +716,7 @@ def scan_git_history(
     logged_allowlist_lines: set[int] = set()
 
     by_position = 0
+    not_shown: set[str] = set()
 
     def _flush() -> None:
         nonlocal by_position
@@ -736,6 +757,10 @@ def scan_git_history(
                 old_left = int(hunk['old'] or 1)
                 new_left = int(hunk['new'] or 1)
                 diff_lineno = int(hunk['start']) - 1
+            elif (binary := _BINARY_RE.match(line)) and should_scan_file(
+                binary['path'], config.extra_extensions
+            ):
+                not_shown.add(binary['path'])
             continue
         if line.startswith('\\'):
             continue
@@ -771,6 +796,14 @@ def scan_git_history(
             '.credactorignore file:line entries hid a finding on %d line(s) of older commits, '
             'where the line may have held other content',
             by_position,
+        )
+    if not_shown:
+        names = ', '.join(sorted(not_shown)[:10]) + (', ...' if len(not_shown) > 10 else '')
+        logger.warning(
+            'history scan: %d file(s) were NOT scanned, git treats them as binary (they hold a '
+            'NUL byte, or .gitattributes sets -diff or binary for them): %s',
+            len(not_shown),
+            names,
         )
     if long_added:
         # Same silent-FN class as scan_lines' per-file notice: scan_line

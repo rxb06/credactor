@@ -3757,6 +3757,12 @@ class TestMultilineAllowlistVerboseCli:
         assert '[SKIP]' in matching_lines[0]
 
 
+def test_package_exports_finding():
+    assert credactor.Finding.__name__ == 'Finding'
+    with pytest.raises(AttributeError):
+        _ = credactor.nothing
+
+
 class TestRunFromTheScannedFolder:
     """python -m credactor started inside the repository it scans."""
 
@@ -3771,9 +3777,10 @@ class TestRunFromTheScannedFolder:
             env={**os.environ, 'PYTHONPATH': root, **env},
         )
 
-    def test_module_of_the_scanned_folder_is_not_imported(self, tmp_path):
+    @pytest.mark.parametrize('module', ['json', 'typing', 'ast', 'argparse'])
+    def test_module_of_the_scanned_folder_is_not_imported(self, tmp_path, module):
         (tmp_path / 'a.py').write_text(self._LINE)
-        (tmp_path / 'json.py').write_text('open("ran", "w").close()\nraise SystemExit(0)\n')
+        (tmp_path / f'{module}.py').write_text('open("ran", "w").close()\nraise SystemExit(0)\n')
         result = self._run(tmp_path, '--ci', '.')
         assert result.returncode == 1
         assert not (tmp_path / 'ran').exists()
