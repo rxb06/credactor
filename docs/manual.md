@@ -245,7 +245,8 @@ A bare value inside a multi-line string is found only when both the opening
 and closing quotes are inside the diff hunk (3 lines of context), so one added
 in the middle of a long docstring is not seen. Provider tokens and named
 credentials on added lines are found either way.
-Files that git treats as binary are not scanned, and a `[WARN]` names them.
+Files that git treats as binary are not scanned. A `[WARN]` names those whose
+type is in the scan list, so not a `.json`, `.sql` or `.ipynb` file.
 Changes made while resolving a merge are not scanned.
 `.credactorignore` filename and `file:line` rules apply to history findings.
 A `file:line` rule matches by line number in every scanned commit, where that
@@ -286,6 +287,8 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   by your own string is reported again by a plain `--ci`, which cannot know the
   string. Pass the same `--replacement`, or set `replacement` in
   `.credactor.toml`.
+- **Choose a replacement that no password holds.** With `--replacement changeme` a
+  password such as `changeme@123` counts as replaced already and is not found.
 - **Env-mode variable naming derives from the finding**, not always the variable
   name: a *variable* finding `api_key = …` → `os.environ["API_KEY"]`; a *pattern*
   finding (a `ghp_…` token) → `os.environ["GITHUB_TOKEN"]`. Vendor pattern
@@ -1305,8 +1308,10 @@ detail; these are the behaviours most likely to surprise.)
 - **Random text in multi-line strings.** Encoded files, checksum lists, commit ids,
   links and names that look random are reported but not rewritten, and the run
   exits 1. The same goes for a list of three or more bare keys, since it looks like
-  an encoded file. A key on one or two lines is replaced, and so is one that an
-  ingested report names.
+  an encoded file. Other keys are replaced, and so is one that an ingested report
+  names. A key stays when a word follows it on its line, when it also stands in a
+  link, or when it has three digits or fewer. A key in a link on the line that opens
+  the string is replaced.
 - **False positives are rewritten under `--fix-all`.** Redaction acts on every
   other finding, so a non-secret that matches a pattern (a git commit SHA, an example
   key, a format-valid placeholder) is replaced with the sentinel, silently
@@ -1394,15 +1399,33 @@ detail; these are the behaviours most likely to surprise.)
   about 7 in 10 at 12, 1 in 3 at 13, 1 in 10 at 15 and up to 1 in 20 at 16. So do
   1 in 5 hex values of 32 characters, and all numbers. Under a credential name
   (`client_secret=`, `access_token=`) random values are replaced from 8 characters
-  on. Next to a placeholder password, shorter ones stay, and so do most values of
-  small letters only up to 12 characters. Values of capitals only can stay in both
-  cases.
+  on. Next to a placeholder password, shorter ones stay, and so do many values of
+  small letters or capitals only: nearly all of up to 12 characters, 2 in 3 at 14,
+  just under half at 16 and 1 in 6 at 20, fewer under `password=`. Values of capitals
+  only can stay next to a token too.
+- **A token as the user name of a URL with a placeholder password**
+  (`https://<token>:x@host`). It is found from 18 characters on when it has capitals,
+  small letters and digits (1 or 2 in 100 stay), and as hex from 32 characters on.
+  Tokens of letters only stay, and so do many of the shorter ones. With a variable or
+  a name as the password (`https://<token>:${PW}@host`) tokens of small letters and
+  digits stay as well.
 - **Secrets in the path of a URL with a placeholder password**
   (`https://app:${PW}@host/hook/<secret>`), or after its `#`, are not found.
 - **A password after a variable, or in a quoted `"$(...)"`.** In
   `DB_PASSWORD="${ENV}-<password>"` and `OUT="$(cmd --password=<password> x)"` it is
   not found. In front of a variable, and in `OUT=$(cmd --password=<password> x)`, it is.
-- **Text right after a URL without a path.** In a row such as
+  In a JavaScript or TypeScript template with a variable in it, only text that has a
+  digit or looks random is found, so words and small letters are not.
+- **A weak value in front of a tag, a `)` or a backtick.** It is judged without the text
+  after it. A password of letters only, one that reads like code (`word.word`) or a
+  short key in `<td>API_KEY:</td><td>...</td>` is missed as often as on a line of its
+  own.
+- **An unquoted value in angle brackets.** `Password: <value>` is taken for a
+  placeholder or a tag, unless the value starts with a digit.
+- **A sign in a URL secret that is not percent-encoded.** A `)`, `]`, `}`, `<`, `>`,
+  `,`, `;` or backtick in the query, the fragment or the password can end the URL. The
+  rest of the secret stays in the file, and the run still exits 0.
+- **Text right after a URL without a path, or with a query.** In a row such as
   `https://user:<password>@host,name,2` the text up to the next space goes with the
   URL. An f-string field in the query of a URL goes with it as well.
 - **Webhook URLs in other forms.** Slack and Discord webhook URLs are found with
@@ -1413,6 +1436,8 @@ detail; these are the behaviours most likely to surprise.)
   or an escaped quote, stays in the file. When the part in front is too short, the
   password is not reported at all. That is so for about half of the random
   16-character passwords with punctuation in a `.env` file. Put quotes around them.
+  In a connection string in source code (`"host=h password=<password> dbname=x"`) a
+  password with a `]` is not found, and one with a `(` or `)` can be missed or cut.
 - **The first argument of a call.** In `db = connect(password="<password>")` the
   password is not found. It is found as a later argument, and when the call is not
   assigned to a name.
@@ -1436,7 +1461,9 @@ detail; these are the behaviours most likely to surprise.)
   `diff.context` setting below 3 narrows that further. Changes made while
   resolving a merge are not scanned. Files that git treats as binary (a NUL byte,
   UTF-16, or `-diff` or `binary` in `.gitattributes`) are not scanned either. A
-  `[WARN]` names them.
+  `[WARN]` names those whose type is in the scan list. Others, such as `.json`,
+  `.sql` or `.ipynb` files, are left out without a notice, although the text of
+  such files is scanned in history.
 - **Pathological content scans slowly.** Files made of very long
   low-diversity lines (wrapped base64 blobs, repeated-character runs, some
   minified/log content) can scan at ~0.1 MB/s (content-dependent, up to

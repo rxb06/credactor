@@ -34,12 +34,19 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   includes values under a name such as `client_secret=` that have fewer than 8
   characters or small letters only. 2.7.5 replaced only the token, or the whole
   URL when it did not know the token.
-- `http://CORP/user:<password>@proxy` and `amqp://team/app:<password>@host`, with a
-  slash in the user name, are no longer found. Written as `%2F` it still is.
-- A secret in the path of a URL with a placeholder password, a URL with
-  `?api_key=` in backticks under a credential name, and a JDBC URL with a login in
-  the query and an `@` in the user name are no longer found. The manual lists all
-  limits.
+- These are no longer found. The manual lists the known limits.
+  - A URL login with a slash in the user name: `http://CORP/user:<password>@proxy`,
+    `amqp://team/app:<password>@host`. Written as `%2F` it still is.
+  - A secret in the path of a URL with a placeholder password.
+  - A URL with `?api_key=` in backticks under a credential name.
+  - A password of fewer than 8 characters in a JDBC URL with an `@` in the user name.
+  - Some tokens that are the user name of a URL with a placeholder password
+    (`https://<token>:x@host`).
+  - An unquoted value in angle brackets (`Password: <value>`).
+  - Some weak or short values in front of a tag, a `)` or a backtick, or in a
+    JavaScript template with a variable.
+- A secret in a URL can be cut at a sign such as `)` or `<` that is not
+  percent-encoded. The rest of it stays in the file.
 - Scans of Python code and JavaScript take about 20 percent less time than with
   2.7.5.
 
@@ -102,9 +109,10 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   for a few literal strings before the value regexes run. Lines without `=` or `:`
   skip the search for assignments.
 - **Public data in multi-line strings.** Certificates, public keys, encoded files,
-  checksum lists, commit ids, links and long names inside a multi-line string are
-  reported but not rewritten by `--fix-all`, which counts them as failed and exits
-  1. So is a list of three or more bare keys, unless a report names them.
+  checksum lists, commit ids, links and long names inside a multi-line string, and
+  encoded files inside backticks, are reported but not rewritten by `--fix-all`,
+  which counts them as failed and exits 1. So is a list of three or more bare keys,
+  unless a report names them.
 
 ### Fixed
 
@@ -189,7 +197,8 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   `;` after a URL with a path, the next field of a row, a second command after
   `&&`, `|` or `;`, and the closing `)`, backtick or tag after an unquoted value.
   Code in a JavaScript template, in `name = name[:-1]` or between two strings was
-  taken for a password. The text after a URL without a path can still go with it.
+  taken for a password. The text after a URL without a path or with a query can
+  still go with it.
 - **Two secrets next to each other.** A second password or token right behind a
   tag, a bracket, a backtick or a URL stayed in the file.
 - **Passwords next to a token.** In `CLIENT_SECRET=<password>:<token>` the password
@@ -207,8 +216,7 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   together with its token.
 - **Fixing from a report.** A reported plain word such as `postgres` is replaced
   only as the value of a credential name, not in every line that holds it, and
-  quotes in the file are kept. Copies of a value that starts or ends with
-  punctuation are no longer cut out of longer words.
+  quotes in the file are kept.
 - **Redacted values.** `Bearer REDACTED_BY_CREDACTOR`, `process.env["NAME"]` and
   similar results of `--fix-all` are no longer reported by the next run.
 - **`--scan-history` reads every added line.** A line that looks like a diff
@@ -216,7 +224,7 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   secrets after it. `file:line` ignore entries still
   match by line number in every commit; a `[WARN]` now counts the lines of older
   commits they hid. Another `[WARN]` names the files that git treats as binary,
-  since they are not scanned.
+  since they are not scanned, if their type is in the scan list.
 - **Redirected output on Windows.** The text report stopped with an error when
   stdout could not hold a character. Such characters are now escaped.
 - **Slow lines.** Some crafted lines of a few kilobytes took from seconds to
