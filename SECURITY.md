@@ -57,7 +57,7 @@ The following are **out of scope**:
 We follow [coordinated vulnerability disclosure](https://en.wikipedia.org/wiki/Coordinated_vulnerability_disclosure). Once a fix is ready, we will:
 
 1. Tag the fix commit and release a patched version.
-2. Publish a GitHub Security Advisory with full details.
+2. Describe the problem and the affected versions in the changelog.
 3. Credit the reporter, unless they prefer to stay anonymous.
 
 ## Security Model and Hardening

@@ -56,7 +56,8 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   could run a program named in the `.git/config` of the repository they scan,
   for example as its file monitor or text converter. They now call git with
   fixed settings. Older versions are affected: do not use these two options on
-  a repository whose `.git` folder you did not create yourself.
+  a repository from someone else. That includes a normal clone, because a folder
+  inside it can be a git repository with its own settings.
 - **Git on Windows.** Git is now started by its full path, which is looked up in the
   folders of `PATH` only.
 - **Modules in the current directory.** `python -m credactor` started inside a
