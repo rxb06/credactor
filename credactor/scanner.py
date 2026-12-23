@@ -1179,10 +1179,14 @@ _LEADING_TAGS_RE = re.compile(r'(?:</?[A-Za-z][^<>]{0,256}>)+')
 _AFTER_TAGS_RE = re.compile(r"""[^\s#;,\]}"'`<][^\s#;,\]}"'<]*""")
 _NEXT_NAME_RE = re.compile(r"""["']?(?P<name>[\w.-]{1,128})["']?\s*[:=]""")
 _AFTER_BRACE_RE = re.compile(r"""\}[^\s#;,\]}"']*""")
+_NEXT_PARAMETER_RE = re.compile(r'[&|](?P<name>[\w.-]{1,128})=')
 # A dash only after a dot (${env.DB-PASSWORD}): ${NAME-text} has a default value.
 _OPEN_VARIABLE_RE = re.compile(r'\$\{[A-Za-z_]\w{0,128}(?:\.[\w-]{1,128}){0,8}')
 # ${user.password, ${encode(x) and ${keys[0]: code that a template inserts.
 _INSERTED_CODE_RE = re.compile(r'\$\{\s*!?[A-Za-z_$][\w$]*(?:\?\.|[.(\[])[^}:]*')
+# In JavaScript all of it is code (${user!.password, ${(cfg as Any).pw), but a string can
+# hold a shell variable with a default value, ${NAME:-text.
+_JS_INSERTED_CODE_RE = re.compile(r'\$\{(?!\w+(?:-|:[-=?+]))[^}]*')
 # process.env['X'] || 'secret': the value is the text after the lookup.
 _ENV_FALLBACK_RE = re.compile(
     r'\({0,4}process\.env\[[^\]\n]{1,130}\][^|?;,\n]{0,40}(?:\|\||\?\?|\?[^:\n]{0,130}:)\s{0,8}'
@@ -1218,7 +1222,12 @@ def _unquoted_value(
         rest = _AFTER_BRACE_RE.match(scan_text, stop)
         if rest is None or not _OPEN_VARIABLE_RE.fullmatch(scan_text, at, stop):
             break
-        stop = rest.end()
+        # password=${user.password}&client_secret=... goes on with a value of its own.
+        others = _NEXT_PARAMETER_RE.finditer(scan_text, stop, rest.end())
+        other = next((m for m in others if CRED_VAR_PATTERNS.search(m.group('name'))), None)
+        stop = other.start() if other else rest.end()
+        if other:
+            break
     if (
         stop == len(scan_text) < len(full_line)
         and full_line[stop - 1] != '}'
@@ -1229,9 +1238,10 @@ def _unquoted_value(
     val = full_line[start:stop]
     ext = _clean_ext(filepath)
     commented = re.search(r'#|//', scan_text[:start]) is not None
+    in_js = ext in _BACKTICK_ESCAPE_EXTS
     inserted = (
-        (ext in _BACKTICK_ESCAPE_EXTS or scan_text.count('`', 0, start) % 2 == 1)
-        and _INSERTED_CODE_RE.fullmatch(val) is not None
+        (in_js or scan_text.count('`', 0, start) % 2 == 1)
+        and (_JS_INSERTED_CODE_RE if in_js else _INSERTED_CODE_RE).fullmatch(val) is not None
         and '}' in full_line[stop : stop + 1024]
     )
     # name = name[:-1]
@@ -1676,6 +1686,9 @@ _TAIL_END_RE = re.compile(
     r'[]})>`]{1,8}(?:[,;.:!?*_|\\]{0,8}\Z|[,;]|</|\.[A-Za-z_]\w{0,64}\(|\]\()'
 )
 _TAG_START_RE = re.compile(r'</[A-Za-z]|<!--|<[A-Za-z][\w:.-]{0,63}/?>|<[a-z]{0,10}\Z')
+# A further property of a URL such as jdbc:sqlserver://host:1433;user=a@b;password=...
+_URL_PROPERTY_RE = re.compile(r';[A-Za-z][\w. -]{0,64}=')
+_SHELL_QUOTED_RE = re.compile(r'''\\.|'[^']*'|"(?:[^"\\]|\\.)*"''')
 # The next URL of a list.
 _NEXT_URL_RE = re.compile(r'[,;|](?=[A-Za-z][A-Za-z0-9+.-]{1,20}://)')
 # How much text in front of a URL is looked at for an open bracket.
@@ -1705,6 +1718,12 @@ def _open_before(before: str) -> str:
     return ' ' if before.endswith(' ') else ''
 
 
+def _in_shell_quotes(before: str) -> bool:
+    """Whether a quote is open at the end of *before*, a part of a shell line."""
+    rest = _SHELL_QUOTED_RE.sub('', before)
+    return '"' in rest or "'" in rest
+
+
 def _trim_conn_tail(url: str, before: str = '', filepath: str = '') -> str:
     """*url* without the code or markup after it. The pattern runs to the next space
     or quote, so the match can hold a closing backtick, tag or bracket. The
@@ -1717,12 +1736,15 @@ def _trim_conn_tail(url: str, before: str = '', filepath: str = '') -> str:
         return url
     opener = _open_before(before[-_BEFORE_URL:])
     closer = _CLOSER.get(opener, opener)
+    # Between quotes ; | < and > can be part of a secret, but not in "$(...)".
     command = opener != '"' and _is_shell_file(filepath)
+    quoted = command and opener not in ('(', '`') and _in_shell_quotes(before)
+    command = command and not quoted
     i, end = m.end(), len(url)
     query = url.find('?', i)
     # jdbc:...?password=p@ss and ;password=p@ss: the rest of the password follows.
     in_password = ';' in m.group('password') or _PORT_AND_QUERY_RE.match(m.group('password'))
-    value_from = i if in_password else query if query >= 0 else end
+    value_from = i - 1 if in_password else query if query >= 0 else end
     last_at = -1 if '://' in url[i:] else url.rfind('@')
     path = url.find('/', i)
     last_sign = max(url.rfind(c) for c in '@?=')
@@ -1748,13 +1770,18 @@ def _trim_conn_tail(url: str, before: str = '', filepath: str = '') -> str:
         elif ch in ',;|&':
             pipe = ch == '|' or url.startswith('&&', i)
             if command and (pipe or ch == ';'):
-                stop = True
+                # In a heredoc no quote shows it: jdbc:sqlserver://host:1433;user=a@b;password=...
+                stop = not (in_password and _URL_PROPERTY_RE.match(url, i))
             elif in_value:
                 stop = ch == closer or (i > last_sign and _NEXT_URL_RE.match(url, i) is not None)
             else:
                 # Text or a plain URL comes next, unless what follows can still belong
                 # to this URL (the hosts of a list) or hold a secret.
                 stop = 0 <= path < i and i > last_sign and (pipe or ch == ',')
+                # bash -c "curl https://...;ls"
+                stop = stop or (
+                    quoted and ch == ';' and i > last_sign and not _URL_PROPERTY_RE.match(url, i)
+                )
         if stop:
             break
         if ch in '([{':
@@ -2024,7 +2051,7 @@ def _is_token_user_name(user: str, filler: bool, accept: Callable[..., bool]) ->
     if _looks_generated(user):
         # postgresReplicaUser1 is made of words.
         words = sum(len(w) for w in re.findall(r'[a-z]{3,}', user))
-        if words >= len(user) / 2:
+        if words >= len(user) * 0.65:
             return False
         if len(user) >= 18 and user.isalnum():
             return accept(user, 'token')
@@ -2657,6 +2684,9 @@ def _emit_residual_heuristic_matches(
             found.append((block, block_lineno, vp.label, vp.severity, sub_val, copies))
 
 
+_NAME_AND_VALUE_RE = re.compile(r'(?P<name>-{0,2}[A-Za-z_][\w-]{0,127}=)(?P<value>[^=].*)')
+
+
 def _iter_block_values(vp: ValuePattern, block: str, filepath: str) -> Iterator[tuple[int, str]]:
     """Yield the start and text of each match, joined URLs one by one."""
     for match in vp.pattern.finditer(block):
@@ -2666,6 +2696,13 @@ def _iter_block_values(vp: ValuePattern, block: str, filepath: str) -> Iterator[
             before = block[max(0, at - _BEFORE_URL) : at].rpartition('\n')[2]
             for offset, url in _split_joined_urls(val, before, filepath):
                 yield match.start() + offset, url
+        elif (
+            vp.label == 'high-entropy string'
+            and (m := _NAME_AND_VALUE_RE.fullmatch(val)) is not None
+            and len(m['value']) >= len(m['name'])
+        ):
+            # SECRET_KEY=<value>. In <value>=prod the first part is the secret.
+            yield match.start() + m.start('value'), m['value']
         else:
             yield match.start(), val
 
@@ -3036,8 +3073,8 @@ def _encoded_run(lines: list[str], idx: int) -> range:
 
 
 _HEX_VALUE_RE = re.compile(r'[0-9a-fA-F]{32,128}')
-_HASH_OF_FILE_RE = re.compile(r'\s*[0-9a-fA-F]{32,128}(?: [ *]|\t)\S')  # as sha256sum prints it
-_HASH_ROW_RE = re.compile(r'\s*[0-9a-fA-F]{32,128}(?P<text>[ \t]+\S.*)?\s*')
+_HASH_OF_FILE_RE = re.compile(r'\s*[0-9a-fA-F]{32,128}(?: [ *]|\t)(?!#|//)\S')
+_HASH_ROW_RE = re.compile(r'\s*[0-9a-fA-F]{32,128}(?P<text>[ \t]+(?!#|//)\S.*)?\s*')
 _COMMIT_BEFORE_RE = re.compile(r'\b(?:commit|revision|rev|tree|parent|blob)s?[ \t:=/]+\Z', re.I)
 _LINK_BEFORE_RE = re.compile(r'://[^\s"\'`<>]*\Z')
 
@@ -3081,14 +3118,15 @@ def _is_name_in_code(val: str, text: str) -> bool:
 
 
 def _no_rewrite_reason(
-    val: str, at: int, copies: set[int], lines: list[str], in_runs: set[int]
+    val: str, at: int, copies: set[int], lines: list[str], in_runs: set[int], opening: bool = False
 ) -> str | None:
     """Why the random value *val* on line index *at* must not be rewritten, '' when it
     may be, or None when the encoded block it belongs to is reported already. Only its
     look makes it a finding, so public data (a certificate, an image, a checksum), a
     link and a name in code pass for a secret here, and replacing them breaks the
     file. *copies* are the indexes of all lines that hold *val*, *in_runs* those of
-    the blocks reported so far."""
+    the blocks reported so far. On the line that opens the string (*opening*), a
+    link holds a key as often as not (`https://host/v3/<key>`)."""
     if at in in_runs:
         return None
     pos = lines[at].find(val)
@@ -3111,9 +3149,10 @@ def _no_rewrite_reason(
     for i in copies:
         start = lines[i].find(val)
         before = lines[i][max(0, start - 512) : max(0, start)]
-        if _LINK_BEFORE_RE.search(before):
+        commit = is_hex and _COMMIT_BEFORE_RE.search(before[-32:]) is not None
+        if _LINK_BEFORE_RE.search(before) and (commit or not opening):
             return 'the value is part of a link'
-        if is_hex and (_COMMIT_BEFORE_RE.search(before[-32:]) or _is_hash_row(lines, i)):
+        if is_hex and (commit or _is_hash_row(lines, i)):
             return 'the value is in a list of checksums or names a commit'
     return ''
 
@@ -3282,7 +3321,14 @@ def _scan_multiline_strings(
             refuse: str | None = ''
             if label in _HEURISTIC_VALUE_LABELS:
                 at_lines = {ln - 1 - line_offset for ln, _h, _t in copies}
-                refuse = _no_rewrite_reason(val, lineno - 1 - line_offset, at_lines, lines, in_runs)
+                refuse = _no_rewrite_reason(
+                    val,
+                    lineno - 1 - line_offset,
+                    at_lines,
+                    lines,
+                    in_runs,
+                    opening=lineno == block_lineno,
+                )
             if refuse is None:
                 continue
             covered.add(val)

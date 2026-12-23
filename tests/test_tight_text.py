@@ -3,18 +3,21 @@ backtick or a second secret. Every secret is made up and built from parts."""
 
 from __future__ import annotations
 
+import tracemalloc
 from pathlib import Path
 
 import pytest
 
 from credactor.config import Config
-from credactor.redactor import batch_replace_in_file
+from credactor.redactor import _shell_line_states, batch_replace_in_file, interactive_review
 from credactor.scanner import scan_file
 
 MARK = 'REDACTED_BY_CREDACTOR'
 PW = 'Vq7mRz4k' + 'Tn9LwXs2'
 PW2 = 'Hd3pYb8s' + 'Kf6QvJt5'
 GITHUB = 'gh' + 'p_' + 'aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6'
+HEX40 = '3165abe410739f074bf1' + '430a1b4014437c9e52d8'
+HEX64 = HEX40 + '9b07e6f1a2c845d30b7e' + '61fd'
 SHOPIFY = 'shp' + 'at_' + '3165abe410739f074bf1430a1b401443'
 
 
@@ -426,6 +429,152 @@ class TestEnvLookupWithAFallback:
         assert fix(make_file, 'a.js', text) == text
 
 
+class TestUrlInAShellFileOrProperty:
+    AZURE = (
+        'jdbc:sqlserver://srv1.database.windows.net:1433;database=db;user=admin@srv1;'
+        'password={S};encrypt=true'
+    )
+
+    @pytest.mark.parametrize(
+        ('name', 'line'),
+        [
+            ('run.sh', 'export JDBC_URL="{U}"\n'),
+            ('run.bash', "JDBC_URL='{U}'\n"),
+            ('run.sh', 'JAVA_OPTS="-Xmx1g -Durl={U}"\n'),
+            ('run.sh', 'cat > a.properties <<EOF\nurl={U}\nEOF\n'),
+        ],
+    )
+    def test_azure_jdbc_url_in_a_shell_file(self, make_file, name, line):
+        after = fix(make_file, name, line.replace('{U}', self.AZURE.format(S=PW)))
+        assert PW not in after
+
+    @pytest.mark.parametrize('sign', [';', '|', '<', '>'])
+    def test_quoted_url_behind_a_name_in_a_shell_file(self, make_file, sign):
+        secret = f'{PW[:6]}{sign}{PW[6:]}'
+        line = f'app "--url=https://ci:{PW2}@h.example.com/x?token={secret}"\n'
+        assert fix(make_file, 'run.sh', line) == 'app "--url=REDACTED_BY_CREDACTOR"\n'
+
+    @pytest.mark.parametrize('tail', [';ls', '; ls -l', '|sh', '&&ls', '>out;ls'])
+    @pytest.mark.parametrize('line', ['bash -c "curl {U}{T}"\n', "ssh h 'curl {U}{T}'\n"])
+    def test_command_behind_a_url_in_quotes_stays(self, make_file, line, tail):
+        line = line.replace('{T}', tail)
+        url = f'https://ci:{PW}@h.example.com/x'
+        assert fix(make_file, 'run.sh', line.replace('{U}', url)) == line.replace('{U}', MARK)
+
+    @pytest.mark.parametrize('sign', list(')]}<>`'))
+    def test_bracket_right_behind_the_at_sign_of_a_query_password(self, make_file, sign):
+        line = f'u=jdbc:mysql://db1:3306/app?user=root&password={PW[:6]}@{sign}{PW[6:]}\n'
+        assert fix(make_file, 'a.properties', line) == 'u=jdbc:REDACTED_BY_CREDACTOR\n'
+
+    @pytest.mark.parametrize('token', ['Kqwmtz4X' + 'vbnhg7ZyQ2Rw', 'R7kdwqP3' + 'xvtmzJ9hgcT2'])
+    def test_token_with_long_small_runs_as_the_user_name(self, make_file, token):
+        assert token not in fix(make_file, 'a.yaml', f'url: https://{token}:x@h.example.com/x\n')
+
+
+class TestCodeAndNamesStay:
+    @pytest.mark.parametrize('quotes', ['"""', "'''"])
+    @pytest.mark.parametrize('value', [HEX64, (PW + PW2) * 2])
+    def test_name_of_a_long_value_in_a_string_stays_too(self, make_file, quotes, value):
+        text = f'ENV = {quotes}\nDEBUG=0\nSECRET_KEY={{}}\nPORT=1\n{quotes}\n'
+        assert fix(make_file, 'a.py', text.format(value)) == text.format(MARK)
+
+    @pytest.mark.parametrize('tail', ['=prod', '=x', 'Zg=abc'])
+    def test_random_value_in_front_of_a_sign_is_reported(self, make_file, tail):
+        path = make_file('a.py', f'S = """\n{(PW + PW2) * 2}{tail}\n"""\n')
+        assert len(scan_file(path, config=Config())) == 1
+
+    @pytest.mark.parametrize(
+        ('name', 'line'),
+        [
+            ('a.js', 'const x = `password=${isProd ? prodPassword : devPassword}`;\n'),
+            ('a.ts', 'const s = `password=${user!.password}`;\n'),
+            ('a.ts', 'const s = `password=${(this.config as Config).password}`;\n'),
+        ],
+    )
+    def test_code_in_a_template(self, make_file, name, line):
+        assert fix(make_file, name, line) == line
+
+    @pytest.mark.parametrize(
+        ('name', 'line'),
+        [
+            (
+                'a.ts',
+                'const b = `grant_type=password&username=${{u.id}}&password=${{u.pw}}'
+                '&client_secret={}`;\n',
+            ),
+            ('a.ts', 'fetch(`/x?token=${{s.token}}&api_key={}`);\n'),
+            ('a.properties', 'app.auth.token=${{vault.token}}&api_key={}\n'),
+        ],
+    )
+    def test_secret_behind_an_inserted_value(self, make_file, name, line):
+        assert fix(make_file, name, line.format(PW)) == line.format(MARK)
+
+
+class TestRefusedValues:
+    @pytest.mark.parametrize(
+        'line',
+        [
+            'fetch(`https://api.example.org/3/search?api_key={}&query=${{q}}`);\n',
+            'const p = new Provider(mnemonic, `https://net.example.io/v3/{}`);\n',
+            'const u = `https://{}@git.example.com/acme/app.git`;\n',
+        ],
+    )
+    def test_key_in_a_one_line_link(self, make_file, line):
+        assert fix(make_file, 'a.js', line.format(HEX40)) == line.format(MARK)
+
+    def test_commit_link_and_image_stay(self, make_file):
+        text = f'const u = `https://git.example.com/o/r/commit/{HEX40}`;\n'
+        text += 'const i = `iVBORw0KGgo' + (PW + PW2 + '+/') * 20 + '`;\n'
+        path = make_file('a.js', text)
+        assert [bool(f.get('refuse_reason')) for f in _run(path)] == [True, True]
+        assert Path(path).read_text(encoding='utf-8') == text
+
+    @pytest.mark.parametrize('rows', [1, 2])
+    def test_key_with_a_comment(self, make_file, rows):
+        keys = [HEX40, HEX40[::-1]][:rows]
+        after = fix(
+            make_file, 'a.py', 'K = """\n' + ''.join(f'{k}  # prod\n' for k in keys) + '"""\n'
+        )
+        assert after == 'K = """\n' + f'{MARK}  # prod\n' * rows + '"""\n'
+
+    def test_checksum_row_stays(self, make_file):
+        text = f'S = """\n{HEX64}  file.tar.gz\n"""\n'
+        path = make_file('a.py', text)
+        assert [bool(f.get('refuse_reason')) for f in _run(path)] == [True]
+        assert Path(path).read_text(encoding='utf-8') == text
+
+    def test_review_offers_a_value_that_a_report_names(self, make_file, monkeypatch):
+        path = make_file('a.py', f'"""\nSee https://api.example.com/v3/{HEX40}\n"""\n')
+        refused = scan_file(path, config=Config(no_backup=True))
+        assert [bool(f.get('refuse_reason')) for f in refused] == [True]
+        named = {k: v for k, v in refused[0].items() if k != 'refuse_reason'}
+        monkeypatch.setattr('builtins.input', lambda *_: 'y')
+        interactive_review(
+            [*refused, named], str(Path(path).parent), Config(no_backup=True, no_color=True)
+        )
+        assert HEX40 not in Path(path).read_text(encoding='utf-8')
+
+    @pytest.mark.parametrize('name', ['TINI_SHA256', 'sha256', 'checksum'])
+    def test_checksum_with_a_name_stays(self, make_file, name):
+        text = f'DOCKERFILE = """\nFROM debian:12\nARG {name}={HEX64}\nRUN make\n"""\n'
+        assert fix(make_file, 'a.py', text) == text
+
+    def test_key_on_the_opening_line_and_in_a_link(self, make_file):
+        text = '"""Demo key {0}\n\nhttps://api.example.net/v2/list?key={0}\n"""\n'
+        assert fix(make_file, 'a.py', text.format(HEX40)) == text.format(MARK)
+
+
+class TestShellReader:
+    def test_deep_script_keeps_memory_small(self):
+        lines = ['x=$(\n'] * 4_000
+        tracemalloc.start()
+        try:
+            assert _shell_line_states(lines) == [None] * len(lines)
+            assert tracemalloc.get_traced_memory()[1] < 10_000_000
+        finally:
+            tracemalloc.stop()
+
+
 class TestKnownLimits:
     """Secrets that are not found. The manual names each of these under Limitations:
     when one is found after a change, change the text there too."""
@@ -449,6 +598,11 @@ class TestKnownLimits:
             ('a.py', 'token: str = "{S}"\n'),
             ('a.py', 'x = os.getenv("DB_PASSWORD", "{S}")\n'),
             ('a.js', 'const password = process.env.X || "{S}";\n'),
+            # In angle brackets, and words in a template that has a variable in it.
+            ('notes.txt', 'Password: <{S}>\n'),
+            ('a.ts', 'const password = `lamp-river-stone${n}`;\n'),
+            # A bracket in a password in a connection string.
+            ('a.php', '$c = pg_connect("host=h password=ab]{S} dbname=x");\n'),
             # Behind a variable, in a quoted $(...), and the first argument of a call.
             ('.env', 'DB_PASSWORD="${STAGE}-{S}"\n'),
             ('a.sh', 'OUT="$(cmd --password={S} x)"\n'),
@@ -477,3 +631,12 @@ class TestKnownLimits:
     def test_unquoted_password_with_a_closing_sign(self, make_file, sign):
         after = fix(make_file, '.env', f'DB_PASSWORD={PW}{sign}{PW2}\n')
         assert after == f'DB_PASSWORD={MARK}{sign}{PW2}\n'
+
+    @pytest.mark.parametrize('sign', [')', ']', '<'])
+    def test_sign_that_ends_a_url_password_early(self, make_file, sign):
+        text = f'u = https://app:{PW}@h.example.com/x#k={PW2[:8]}{sign}{PW2[8:]}\n'
+        assert PW2[8:] in fix(make_file, 'a.yaml', text)
+
+    def test_password_that_holds_the_replacement(self, make_file):
+        text = 'DB_PASSWORD="changeme@123"\n'
+        assert fix(make_file, '.env', text, custom_replacement='changeme') == text

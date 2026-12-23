@@ -321,15 +321,20 @@ def _read_shell(line: str, open_: list[str], stop: int) -> list[_Heredoc]:
     return heredocs
 
 
+_MAX_SHELL_DEPTH = 100  # no script opens this much; each line keeps a copy of it
+
+
 def _shell_line_states(lines: list[str]) -> list[list[str] | None]:
     """For each line of a shell script what is open where it starts (see _read_shell),
     or ['raw'] inside a heredoc in which nothing expands. All are None when a string
-    or a heredoc never ends: the script was then not read right."""
+    or a heredoc never ends or too much is open: the script was then not read right."""
     states: list[list[str] | None] = []
     open_: list[str] = []
     heredocs: list[_Heredoc] = []
     body = ['text']
     for line in lines:
+        if max(len(open_), len(body)) > _MAX_SHELL_DEPTH:
+            return [None] * len(lines)
         if not heredocs:
             states.append(list(open_))
             heredocs = _read_shell(line, open_, len(line))
@@ -1532,6 +1537,33 @@ def interactive_review(
         return _interactive_review_inner(findings, root, config, allowlist)
 
 
+def _one_per_value(findings: list[Finding]) -> list[Finding]:
+    """The findings to ask about, one for each value on a line. Two cannot be judged
+    apart: an exclusion covers the whole line, and the first 'y' would replace the copy
+    that a later 'n' is about. One answer covers every copy on the line."""
+    seen: dict[tuple[str, int, str], int] = {}
+    kept: list[Finding] = []
+    for f in findings:
+        key = (f['file'], f['line'], f['full_value'])
+        if key not in seen:
+            seen[key] = len(kept)
+            kept.append(f)
+            continue
+        prev = kept[seen[key]]
+        if prev.get('refuse_reason') and not f.get('refuse_reason'):
+            # A report names a value that the scan alone would not rewrite.
+            kept[seen[key]] = f
+        elif prev.get('no_sweep') and not f.get('no_sweep'):
+            # The value is also a finding of its own (an assignment of the password
+            # next to the URL). Keep that one: its type names the env var, and its
+            # value is replaced in the whole file. It stays hidden in reports.
+            merged: Finding = {**f, 'hidden': True}
+            if prev.get('url_password'):
+                merged['url_password'] = prev['url_password']
+            kept[seen[key]] = merged
+    return kept
+
+
 def _interactive_review_inner(
     findings: list[Finding],
     root: str,
@@ -1540,28 +1572,7 @@ def _interactive_review_inner(
 ) -> int:
     root_path = Path(root).resolve()
 
-    # Two same-value findings on one line cannot be adjudicated separately —
-    # line-granularity exclusion can't represent them, and the first 'y'
-    # would clear the copy a later 'n' refers to. One prompt owns the
-    # (file, line, value) triple; its answer covers every occurrence there.
-    seen: dict[tuple[str, int, str], int] = {}
-    deduped: list[Finding] = []
-    for f in findings:
-        key = (f['file'], f['line'], f['full_value'])
-        if key not in seen:
-            seen[key] = len(deduped)
-            deduped.append(f)
-        elif not f.get('no_sweep') and deduped[seen[key]].get('no_sweep'):
-            # The value is also a finding of its own (an assignment of the
-            # password next to the URL). Keep that one: its type names the env
-            # var, and its value is swept from the whole file, while keeping
-            # it hidden in reports.
-            prev = deduped[seen[key]]
-            merged: Finding = {**f, 'hidden': True}
-            if prev.get('url_password'):
-                merged['url_password'] = prev['url_password']
-            deduped[seen[key]] = merged
-    findings = deduped
+    findings = _one_per_value(findings)
 
     total = len(findings)
     replaced = 0

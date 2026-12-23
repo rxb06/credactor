@@ -1160,7 +1160,7 @@ def ingest_betterleaks(
         if isinstance(data, dict) and {'findings', 'schema_version'} <= data.keys():
             hint = ' (this is a Betterleaks 2.x report; only the 1.x format is supported)'
         elif isinstance(data, dict):
-            hint = ' (a SARIF document is a JSON object — pass the JSON report instead)'
+            hint = ' (a SARIF document is a JSON object, pass the JSON report instead)'
         raise ValueError(
             f'Betterleaks report must be a JSON array at top level '
             f'(got {type(data).__name__}). File: {filepath!r}{hint}'
