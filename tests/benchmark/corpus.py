@@ -312,7 +312,7 @@ _VENDOR_ROWS: list[tuple[str, str, str, str]] = [
         'vault',
         'vendor_vault.py',
         'hvs.' + _vendor_pick(96, _VENDOR_DASH),
-        'hvs.' + _vendor_pick(45, _VENDOR_DASH) + '!' + _vendor_pick(44, _VENDOR_DASH),
+        'hvs.' + _vendor_pick(20, _VENDOR_DASH) + '!' + _vendor_pick(69, _VENDOR_DASH),
     ),
     (
         'terraform',

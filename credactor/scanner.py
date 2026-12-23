@@ -17,7 +17,7 @@ from pathlib import Path
 
 from ._log import logger
 from .config import DEFAULT_REPLACEMENT, ENTROPY_DEFAULT, MIN_LEN_DEFAULT, Config
-from .masking import is_partial_mask, is_scanned_partial_mask
+from .masking import is_partial_mask, is_scanned_partial_mask, mask_spans
 from .patterns import (
     _CONN_START_RE,
     _CONN_STRING_RE,
@@ -61,7 +61,7 @@ _PEM_END_RE = re.compile(
 # concatenation or opening punctuation, a quote, up to 76 base64 characters,
 # an escaped newline, a quote, and trailing '+', ',', ')', ';' or '\'.
 _PEM_BODY_LINE_RE = re.compile(
-    r"""^\s*[+(]?\s*["'`]?[A-Za-z0-9+/=]{1,76}(?:\\n)?["'`]?\s*[+,);\\]*\s*$"""
+    r"""^\s*+(?:[+(]\s*+)?["'`]?[A-Za-z0-9+/=]{1,76}(?:\\n)?["'`]?\s*+(?:[+,);\\]++\s*+)?$"""
 )
 
 # Max file size to scan (bytes) — skip silently above this
@@ -187,13 +187,14 @@ _MAX_LINE_LENGTH = 4096
 # cap finishes intact instead of matching a truncated prefix.
 _MAX_LINE_OVERLAP = 1024
 _MAX_STRADDLE_QUOTED_LEN = 65536
-_KEYWORD_RETRY_WINDOW = 300
+_KEYWORD_RETRY_WINDOW = 4096
 _KEYWORD_RETRY_ENDPOS = 16384
 _UNQUOTED_VAL_TAIL_RE = re.compile(r'[^\s#;,\]}"\']+')
 _ASSIGN_LHS_RE = re.compile(r'["\']?(?P<var>[\w.\-]{1,128})["\']?\s*(?::=|[:=])\s*\Z')
 
 # Cap multiline block size to prevent ReDoS on huge triple-quoted strings.
 _MAX_BLOCK_SIZE = 8192
+_BLOCK_CUT_RE = re.compile(r'[\s"\'`<>;,]')
 
 _C_COMMENT_EXTS = frozenset(
     {'.js', '.ts', '.jsx', '.tsx', '.go', '.java', '.kt', '.cs', '.php', '.tf', '.hcl'}
@@ -402,6 +403,10 @@ def _is_safe_value(
     if cleaned.startswith('{{') and '}}' in cleaned:
         return True
 
+    # Node lookup with brackets. Env mode writes this form.
+    if cleaned.startswith('process.env['):
+        return True
+
     # 1Password CLI secret reference: op://vault/item/field
     if cleaned.startswith('op://'):
         return True
@@ -506,6 +511,9 @@ def _log_allowlist_suppression(
     logger.debug('%s:%d suppressed by allowlist (%s)', filepath, lineno, reason)
 
 
+_HOST_END_RE = re.compile(r'[/?#]')
+
+
 def _judged_text(label: str, val: str) -> str:
     """The part of a match that the safe-value and entropy checks look at: a
     connection string only up to 256 characters after its login, so a word or
@@ -563,6 +571,25 @@ def _evaluate_candidate(
         _log_allowlist_suppression(filepath, lineno, reason, logged_allowlist_lines)
         return None
     return val
+
+
+def _has_own_password(
+    url: str,
+    floor: float,
+    accept: Callable[..., bool],
+    filepath: str,
+    lineno: int,
+    allowlist: AllowList | None,
+) -> bool:
+    """Whether a connection string that failed the checks as a whole holds a
+    password that passes them alone. A word, a slash or padding in its host, path
+    or query says nothing about the password."""
+    login = _CONN_USERINFO_RE.search(url)
+    if login is None or (allowlist and allowlist.suppression_reason(filepath, lineno, url)):
+        return False
+    host_end = _HOST_END_RE.search(url, login.end())
+    head = url[: host_end.start()] if host_end else url
+    return entropy(head) >= floor and accept(login.group('password'), 'password', in_url=True)
 
 
 def _finding_raw(full_line: str, end: int, *, capped: bool) -> str:
@@ -668,7 +695,10 @@ def _evaluate_value_pattern_match(
         vendor_keywords=vp.keywords,
         judged=_judged_text(vp.label, val),
     )
-    if accepted is None:
+    if accepted is None and not (
+        vp.label == 'connection string'
+        and _has_own_password(val, vp.min_entropy, accept_part, filepath, lineno, allowlist)
+    ):
         return []
 
     return [
@@ -702,7 +732,10 @@ def _scan_value_patterns(
     accept_part: Callable[..., bool],
     logged_allowlist_lines: set[int] | None = None,
 ) -> list[tuple[int, int, Finding]]:
-    """Run pass 1 (VALUE_PATTERNS) on *scan_text* and return candidate spans."""
+    """Run pass 1 (VALUE_PATTERNS) on *scan_text* and return candidate spans.
+
+    A URL on a comment line is only looked at when it holds a provider token found
+    before it: replacing the token alone would leave and print the password."""
     candidates: list[tuple[int, int, Finding]] = []
     gate_hit = _KEYWORD_GATE.search(scan_text) is not None
     rows = VALUE_PATTERNS if gate_hit else _UNGATED_PATTERNS
@@ -714,7 +747,8 @@ def _scan_value_patterns(
         # so a commented-out live key or webhook URL is still caught while
         # prose or example comments do not false-flag.
         deterministic = vp.min_entropy == 0.0
-        if is_comment and not deterministic:
+        url_of_token = is_comment and vp.label == 'connection string'
+        if is_comment and not deterministic and not (url_of_token and candidates):
             continue
         if vp.keywords and not any(kw in scan_text for kw in vp.keywords):
             continue
@@ -733,6 +767,8 @@ def _scan_value_patterns(
                     continue
                 val = ext_m.group(0)
                 m_end = ext_m.end()
+            if url_of_token and not any(s < m_end and m_start < e for s, e, _ in candidates):
+                continue
             matched_starts.add(m_start)
             candidates.extend(
                 _evaluate_value_pattern_match(
@@ -768,6 +804,10 @@ def _scan_value_patterns(
                         full_line, pos, min(full_len, pos + _KEYWORD_RETRY_ENDPOS)
                     )
                     if ext_m is None:
+                        continue
+                    if url_of_token and not any(
+                        s < ext_m.end() and pos < e for s, e, _ in candidates
+                    ):
                         continue
                     matched_starts.add(pos)
                     candidates.extend(
@@ -833,6 +873,8 @@ def _scan_xml_attrs(
             is None
         ):
             continue
+        if _rest_is_plain(xml_stripped, xml_key, config, accept_part):
+            continue
         xml_start = val_start + (len(xml_val) - len(xml_val.lstrip()))
         raw = _finding_raw(full_line, val_end, capped=capped)
         if _is_redacted_conn_url(
@@ -874,6 +916,29 @@ def _is_template_code(val: str, filepath: str, min_len: int) -> bool:
     return not any(
         len(w) >= min_len and any(c.isdigit() for c in w) and entropy(w) >= PASSWORD_ENTROPY_FLOOR
         for w in re.split(r'[^A-Za-z0-9!@#$%^&*+=_-]+', fixed)
+    )
+
+
+def _rest_is_plain(
+    value: str, key: str, config: Config | None, accept: Callable[..., bool]
+) -> bool:
+    """Whether *value* holds a sentinel, the configured replacement or a mask,
+    and none of the text around it would pass as a secret of its own."""
+    marks = {DEFAULT_REPLACEMENT}
+    if config is not None and config.custom_replacement:
+        marks.add(config.custom_replacement)
+    rest = value
+    for start, end in reversed(mask_spans(value)):
+        rest = rest[:start] + ' ' + rest[end:]
+    for mark in marks:
+        rest = rest.replace(mark, ' ')
+    if rest == value:
+        return False
+    # A longer piece with a digit may be a weak password: still reported.
+    return not any(
+        accept(p, key, weak=len(p) >= 8 and any(c.isdigit() for c in p))
+        for p in re.split(r'[\s;,|&:=@/?"\']+', rest)
+        if p
     )
 
 
@@ -927,6 +992,8 @@ def _evaluate_assignment_candidate(
         )
         is None
     ):
+        return None
+    if _rest_is_plain(val_stripped, var, config, accept_part):
         return None
     val_stripped_start = val_start + (len(val) - len(val.lstrip()))
     raw = _finding_raw(full_line, val_end, capped=capped)
@@ -983,6 +1050,31 @@ def _iter_assignments(
         pos = match.end()
 
 
+# A complete closing tag, and what may follow the ')' that ends a call.
+_END_TAG_RE = re.compile(r'</[A-Za-z][\w:.-]*>')
+_AFTER_CALL_RE = re.compile(r'\)*(?:\.[A-Za-z_][\w.]*\(.*)?\Z')
+
+
+def _code_after(val: str, scan_text: str, val_start: int) -> int:
+    """Where the code after an unquoted value begins in *val*, or 0 if it holds
+    none: the backtick that closes the string around it, a closing tag, or the
+    ')' of a '(' opened before it, as in $(cmd --password=x)."""
+    ends = []
+    if '`' in val and (scan_text[val_start - 1] == '`' or scan_text.count('`', 0, val_start) % 2):
+        ends.append(val.index('`'))
+    if tag := _END_TAG_RE.search(val):
+        ends.append(tag.start())
+    if ')' in val and scan_text.count('(', 0, val_start) > scan_text.count(')', 0, val_start):
+        depth = 0
+        for i, ch in enumerate(val):
+            depth += (ch == '(') - (ch == ')')
+            if depth < 0:
+                if _AFTER_CALL_RE.match(val, i + 1):
+                    ends.append(i)
+                break
+    return min(ends, default=0)
+
+
 def _scan_assignments(
     scan_text: str,
     *,
@@ -1026,14 +1118,10 @@ def _scan_assignments(
                     val_end = val_start + tick
                     val = val[:tick]
 
-        # The backtick that closes the string around the value is code.
-        in_ticks = grp == 'val_u' and (
-            scan_text[val_start - 1] == '`' or scan_text.count('`', 0, val_start) % 2
-        )
-        tick = val.find('`') if in_ticks else -1
-        if tick >= min_len:
-            val_end = val_start + tick
-            val = val[:tick]
+        code = _code_after(val, scan_text, val_start) if grp == 'val_u' else 0
+        if code >= min_len:
+            val_end = val_start + code
+            val = val[:code]
 
         cand = _evaluate_assignment_candidate(
             var,
@@ -1053,14 +1141,14 @@ def _scan_assignments(
             logged_allowlist_lines=logged_allowlist_lines,
         )
         if cand is not None:
-            if 0 < tick < min_len and full_line.find(val[:tick]) == val_start:
+            if 0 < code < min_len and full_line.find(val[:code]) == val_start:
                 # Too short without the code after it, but reported all the
                 # same: replace the value alone.
                 finding = cand[2]
-                finding['full_value'] = val[:tick]
-                finding['value_preview'] = preview(val[:tick])
+                finding['full_value'] = val[:code]
+                finding['value_preview'] = preview(val[:code])
                 finding['no_sweep'] = True
-                val_end = val_start + tick
+                val_end = val_start + code
                 cand = (val_start, val_end, finding)
             emitted_spans.add((val_start, val_end))
             candidates.append(cand)
@@ -1347,7 +1435,10 @@ _TEMPLATE_URL_PLACEHOLDER_RE = re.compile(
 
 # A variable or template reference at the start of a URL password: closed braces,
 # or a plain $NAME or $name.
-_URL_VARIABLE_RE = re.compile(r'\$\{[^}]*\}|\{\{.*\}\}|\{%.*%\}|\$(?:[A-Z_][A-Z0-9_]*|[a-z_]+)\Z')
+_URL_VARIABLE_RE = re.compile(
+    r'(?:\$\{[A-Za-z_][\w.]*(?::?-|:?\?[^{}]*)?\}|\{\{[^{}]*\}\}|\{%[^{}]*%\}'
+    r'|\$(?:[A-Z_][A-Z0-9_]*|[a-z_]+))\Z'
+)
 
 
 def _is_env_url_placeholder(
@@ -1361,7 +1452,10 @@ def _is_env_url_placeholder(
     m = _TEMPLATE_URL_PLACEHOLDER_RE.fullmatch(value)
     if m is None:
         return False
-    if _looks_generated(m.group('env') or ''):
+    env = m.group('env') or ''
+    if _looks_generated(env) or (
+        '_' not in env and any(c.isdigit() for c in env) and any(c.islower() for c in env)
+    ):
         return False
     inner = (m.group('env') or m.group('tpl') or '').strip()
     return not accept(inner, key)
@@ -1767,9 +1861,12 @@ def _connection_secret_parts(
     taken = list(kept_spans)
     parts: list[tuple[int, int, Finding]] = []
 
-    def take(value: str, offset: int, *, url_password: str | None = None) -> bool:
+    def take(
+        value: str, offset: int, *, url_password: str | None = None, cover: int | None = None
+    ) -> bool:
         s = start + offset
-        e = s + len(value)
+        # Only the first *cover* characters are replaced, so only they are taken.
+        e = s + (len(value) if cover is None else cover)
         if any(s < ke and ks < e for ks, ke in taken) or raw.find(value) != s:
             return False
         part = finding.copy()
@@ -1837,7 +1934,12 @@ def _connection_secret_parts(
                     )
                     _ = (
                         take(delimited, ps - 1, url_password=password)
-                        or take(url[ps - 1 : after], ps - 1, url_password=password)
+                        or take(
+                            url[ps - 1 : after],
+                            ps - 1,
+                            url_password=password,
+                            cover=len(delimited),
+                        )
                         or take(password, ps, url_password=password)
                     )
     for q in _URL_PARAM_RE.finditer(url):
@@ -2279,6 +2381,14 @@ def _scan_block_patterns(
     done: set[str] = set()
     det_accepted: set[str] = set()
     vendor_spans: list[tuple[int, int]] = []
+    accept_part = _make_accept_part(
+        ent_threshold=ent_threshold,
+        min_len=min_len,
+        filepath=filepath,
+        lineno=block_lineno,
+        allowlist=allowlist,
+        safe_set=safe_set,
+    )
     gate_hit = _KEYWORD_GATE.search(block) is not None
     rows = VALUE_PATTERNS if gate_hit else _UNGATED_PATTERNS
     for vp in rows:
@@ -2346,6 +2456,11 @@ def _scan_block_patterns(
                     judged=_judged_text(vp.label, val),
                 )
                 is None
+            ) and not (
+                vp.label == 'connection string'
+                and _has_own_password(
+                    val, vp.min_entropy, accept_part, filepath, block_lineno, allowlist
+                )
             ):
                 continue
             done.add(val)
@@ -2729,7 +2844,9 @@ def _scan_multiline_strings(
                         block_lineno,
                         _MAX_BLOCK_SIZE,
                     )
-                block = block[:_MAX_BLOCK_SIZE]
+                # Do not cut a value in two: go on to the next separator, a bounded way.
+                cut = _BLOCK_CUT_RE.search(block, _MAX_BLOCK_SIZE, _MAX_BLOCK_SIZE + 4096)
+                block = block[: cut.start() if cut else _MAX_BLOCK_SIZE]
 
             body_start = idx + len(open_delim)
             prefix = full_text[full_text.rfind('\n', 0, body_start) + 1 : body_start]

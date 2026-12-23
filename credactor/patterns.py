@@ -239,10 +239,17 @@ _SLACK_RE = re.compile(
     r'|\bxox[eor]-\d[0-9A-Za-z-]{9,}\b'
     r'|\bxapp-\d-[A-Z0-9]{1,32}-\d{1,32}-[a-z0-9]{1,128}\b'
 )
-_GITHUB_RE = re.compile(r'\b(?:ghp_|gho_|ghs_|ghu_|ghr_|github_pat_)[0-9A-Za-z_]{16,}\b')
+_GITHUB_RE = re.compile(
+    # Installation tokens since 2026: ghs_<app id>_<JWT>, with two dots.
+    r'\bghs_\d+_eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+'
+    r'|\b(?:ghp_|gho_|ghs_|ghu_|ghr_|github_pat_)[0-9A-Za-z_]{16,}\b'
+)
+# Newer GitLab tokens end in a dot, two characters of version and nine of checksum.
+_GITLAB_TAIL = r'(?:(?:\.[0-9a-z]{2})?\.[0-9a-z]{9}(?![0-9A-Za-z_-]))?'
 _GITLAB_RE = re.compile(
-    r'\bglpat-[0-9A-Za-z_-]{20,}\b'
-    rf'|\b(?:gldt|glrt|glft|glsoat|glffct|glimt|glagent|gloas|glcbt|glptt)-[0-9A-Za-z_-]{{20,70}}{_END}'
+    rf'\bglpat-[0-9A-Za-z_-]{{20,}}\b{_GITLAB_TAIL}'
+    r'|\b(?:gldt|glrt|glft|glsoat|glffct|glimt|glagent|gloas|glcbt|glptt)'
+    rf'-[0-9A-Za-z_-]{{20,300}}{_END}{_GITLAB_TAIL}'
 )
 _NPM_RE = re.compile(r'\bnpm_[0-9a-zA-Z]{36}\b')
 _PYPI_RE = re.compile(
@@ -315,7 +322,7 @@ _AZURE_STORAGE_RE = re.compile(r'(?<=AccountKey=)[A-Za-z0-9+/]{86}==')
 _VERCEL_RE = re.compile(rf'\bvc[parik]_[A-Za-z0-9_-]{{56}}{_END}')
 _CLOUDFLARE_RE = re.compile(r'\bcf[ua]t_[A-Za-z0-9]{40}[a-f0-9]{8}\b')
 _DATABRICKS_RE = re.compile(r'\bdapi[a-f0-9]{32}(?:-\d)?\b')
-_VAULT_RE = re.compile(rf'\bhv[sb]\.[A-Za-z0-9_-]{{90,300}}{_END}')
+_VAULT_RE = re.compile(rf'\bhv[sbr]\.[A-Za-z0-9_-]{{24,400}}{_END}')
 _TERRAFORM_CLOUD_RE = re.compile(
     r'\b[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{60,}(?:\.[A-Za-z0-9_=-]+)*(?![A-Za-z0-9_=-])'
 )
@@ -536,7 +543,7 @@ VALUE_PATTERNS: list[ValuePattern] = [
         'Vault token',
         0.0,
         'critical',
-        keywords=('hvs.', 'hvb.'),
+        keywords=('hvs.', 'hvb.', 'hvr.'),
         env_name='VAULT_TOKEN',
     ),
     ValuePattern(
@@ -754,7 +761,16 @@ def xml_attr_finditer(line: str) -> Iterator[tuple[str, str, tuple[int, int]]]:
         return
     seen = set()
     for pattern in (_XML_KEY_FIRST, _XML_VAL_FIRST):
-        for m in pattern.finditer(line):
+        # Try one '<' per run of text without a '>': a later '<' of the same run
+        # can only match where the first one does, and trying them all is cubic.
+        pos = line.find('<')
+        while pos >= 0:
+            m = pattern.match(line, pos)
+            if m is None:
+                gt = line.find('>', pos)
+                pos = line.find('<', gt) if gt >= 0 else -1
+                continue
+            pos = line.find('<', m.end())
             key, val = m.group('xml_key'), m.group('xml_val')
             if (key, val) not in seen:
                 seen.add((key, val))
