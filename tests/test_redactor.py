@@ -6781,3 +6781,42 @@ class TestEnvModeInShellScripts:
         script = "echo it's\npassword='{}'\n"
         after = _fixed(make_file, 'a.sh', script.format(_PW), replace_mode='env')
         assert after == 'echo it\'s\npassword="${PASSWORD}"\n'
+
+
+class TestQueryValueWithBracketOrAngle:
+    """A bracket or a '>' in a URL query value does not end the value."""
+
+    @pytest.mark.parametrize('value', ['lLckq(f1IZsNszj', 'FFZJH)76KaUygem', 'Vq7m[z4k]Tn9LwXs2'])
+    @pytest.mark.parametrize('key', ['access_token', 'client_secret', 'password'])
+    @pytest.mark.parametrize('login', ['app:${PW}', f'{_GITHUB}:x', 'app:<password>'])
+    def test_bracket_in_the_value(self, make_file, login, key, value):
+        text = f'f("https://{login}@h.example.com/x?{key}={value}&page=2")\n'
+        after = _fixed(make_file, 'a.py', text)
+        assert value not in after
+        assert after.startswith('f("https://') and after.endswith('&page=2")\n')
+
+    def test_angle_before_another_parameter(self, make_file):
+        text = (
+            f'{{"u": "mysql://svc:{_PW}@h1/x?sig=O3Uhj>EtqBIMdql&password={_PW[::-1]}", "n": 1}}\n'
+        )
+        assert _fixed(make_file, 'a.py', text) == f'{{"u": "{_MARK}", "n": 1}}\n'
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            'curl https://svc:{}@h.example.com/x?q=1>out.txt\n',
+            '<a href=https://svc:{}@h.example.com/x?q=1>click</a>\n',
+            '<a href=https://svc:{}@h.example.com/x?q=1>a</a><a href=/y?b&c=1>d</a>\n',
+        ],
+    )
+    def test_angle_that_is_code_stays(self, make_file, text):
+        after = _fixed(make_file, 'a.html', text.format(_PW))
+        head, tail = text.split('https://svc:{}@h.example.com/x?q=1')
+        assert after == head + _MARK + tail
+
+    @pytest.mark.parametrize(
+        'value', ['${getToken(user)}', '{get_token(user)}', '%(token)s', '[token]']
+    )
+    def test_template_call_stays(self, make_file, value):
+        text = f'u = "https://{_GITHUB}:x@h.example.com/x?token={value}&page=2"\n'
+        assert _fixed(make_file, 'a.py', text) == text.replace(_GITHUB, _MARK)

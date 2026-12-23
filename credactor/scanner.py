@@ -1466,29 +1466,37 @@ _QUERY_END_RE = re.compile(r'</[A-Za-z][\w.:-]{0,63}>|[]})>]{1,8}[,;\\]{0,8}\Z')
 _OPENER = {')': '(', ']': '[', '}': '{'}
 
 
+# A '>' inside a query value: another parameter of the same URL follows.
+_MORE_QUERY_RE = re.compile(r""">[^\s"'`<]{0,256}?&[A-Za-z_][\w.-]{0,64}=""")
+
+
 def _trim_conn_tail(url: str) -> str:
     """*url* without the code or markup after it. The pattern runs to the next
     space or quote, so the match can hold a closing backtick, tag or bracket.
     The user:password part is never cut, and neither is a query value with a
-    bracket in it (?key=ab)cd). When the password stands in the query
-    (jdbc:...?password=p@ss), its end is in the text after the '@', so there a
-    bracket counts only at the end."""
+    bracket in it (?key=ab)cd) or a '>' with another parameter after it. When the
+    password stands in the query (jdbc:...?password=p@ss), its end is in the text
+    after the '@', so there a bracket counts only at the end."""
     m = _CONN_USERINFO_RE.search(url)
     if m is None:
         return url
     in_query = _PORT_AND_QUERY_RE.match(m.group('password')) is not None
     i, end = m.end(), len(url)
     query = url.find('?', i)
+    query = end if query < 0 else query
     opened: list[str] = []
     while i < end:
         ch = url[i]
         if ch == '<' and url[i - 1] in '@/:=,' and (name := _ANGLE_NAME_RE.match(url, i)):
             i = name.end()
             continue
+        if ch == '>' and query < i and _MORE_QUERY_RE.match(url, i):
+            i += 1
+            continue
         code = ch in '<>' or (
             ch in _OPENER
             and (not opened or opened.pop() != _OPENER[ch])
-            and not (0 <= query < i and url[i + 1 : i + 2].isalnum())
+            and not (query < i and url[i + 1 : i + 2].isalnum())
         )
         if ch == '`' or (code and (not in_query or _QUERY_END_RE.match(url, i))):
             break
@@ -1648,6 +1656,19 @@ def _is_url_password_placeholder(
 _BARE_NAME_RE = re.compile(r':\w+|[A-Z][A-Z_]*')
 
 
+_BRACKET_VALUE_RE = re.compile(r'[^${}<%()\[\]>]*[()\[\]>][^${}<%]*')
+
+
+def _is_strong_query_secret(value: str, key: str, accept: Callable[..., bool]) -> bool:
+    """Whether a query value passes the usual checks. A bracket makes a value look
+    like a call there, but in a URL it is text, unless a template inserts it."""
+    return accept(value, key) or (
+        _BRACKET_VALUE_RE.fullmatch(value) is not None
+        and CRED_VAR_PATTERNS.search(key) is not None
+        and accept(value, key, in_url=True)
+    )
+
+
 def _is_weak_query_secret(
     value: str, key: str, accept: Callable[..., bool], *, alone: bool = False
 ) -> bool:
@@ -1661,6 +1682,7 @@ def _is_weak_query_secret(
         len(value) >= 4
         and not value.endswith('$')
         and not _PRINTF_OR_MASK_RE.fullmatch(value)
+        and not _NAMED_PLACEHOLDER_RE.fullmatch(value)
         and not _BARE_NAME_RE.fullmatch(value)
         and CRED_VAR_PATTERNS.search(key) is not None
         and _severity_for_variable(key) != 'low'
@@ -1690,7 +1712,7 @@ def _url_secret_query_parts(
             continue
         if is_partial_mask(value) or _is_env_url_placeholder(value, accept, key):
             continue
-        strong = accept(value, key)
+        strong = _is_strong_query_secret(value, key, accept)
         if (
             not strong
             and _TEMPLATE_URL_PLACEHOLDER_RE.fullmatch(value) is None
@@ -1952,7 +1974,10 @@ def _connection_secret_parts(
         value = q.group('value').rstrip('.,!?:')
         if (
             value
-            and (accept(value, key) or _is_weak_query_secret(value, key, accept))
+            and (
+                _is_strong_query_secret(value, key, accept)
+                or _is_weak_query_secret(value, key, accept)
+            )
             and not take(value, q.start('value'))
         ):
             # The same text stands earlier on the line: take it with its key.

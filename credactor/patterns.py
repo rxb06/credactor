@@ -294,8 +294,10 @@ _CONN_USERINFO_RE = re.compile(
 _PORT_AND_QUERY_RE = re.compile(r'\d{1,5}/[^?#]*[?#]')
 # A key=value query or fragment parameter of a connection-string URL. The value
 # stops at a backslash or bracket, which a URL would carry percent-encoded.
+# A bracket or a '>' belongs to the value when a letter or digit follows it.
 _URL_PARAM_RE = re.compile(
-    r'[?&;#](?P<key>[A-Za-z0-9_.-]{1,64})=(?P<value>[^&;#\s"\'`<>()\\\[\]{}]+)'
+    r'[?&;#](?P<key>[A-Za-z0-9_.-]{1,64})='
+    r'(?P<value>(?:[^&;#\s"\'`<>()\\\[\]{}]|(?<!=)[()\[\]>](?=[A-Za-z0-9]))+)'
 )
 
 # #18 – PEM private key header. T29d: PKCS#8 ENCRYPTED and PGP armoured keys too.
