@@ -1131,10 +1131,11 @@ class _Assignment(NamedTuple):
 def _iter_assignments(
     scan_text: str, full_line: str, filepath: str, lineno: int, pos: int, stop: int
 ) -> Iterator[_Assignment]:
-    """Yield the assignments between *pos* and *stop*. A backtick string under a plain
-    name, and a shell command in backticks, is not a value itself, but the text in
-    it can assign one: the search goes on inside it, up to its closing backtick,
-    and then after it. It also goes on in the text after an unquoted value."""
+    """Yield the assignments to credential names between *pos* and *stop*. A backtick
+    string under a plain name, and a shell command in backticks, is not a value
+    itself, but the text in it can assign one: the search goes on inside it, up to its
+    closing backtick, and then after it. It also goes on in the text after an unquoted
+    value."""
     end = stop
     while True:
         match = ASSIGNMENT_RE.search(scan_text, pos, end)
@@ -1144,6 +1145,7 @@ def _iter_assignments(
             pos, end = end, stop
             continue
         var, quote = match.group('var'), match.group('q') or ''
+        secret_name = CRED_VAR_PATTERNS.search(var) is not None
         if quote:
             if quote == '`':
                 command = _is_backtick_command(match.group('val_q'), scan_text, filepath)
@@ -1151,16 +1153,16 @@ def _iter_assignments(
                     logger.debug(
                         '%s:%d shell command substitution is not a value', filepath, lineno
                     )
-                if command or not CRED_VAR_PATTERNS.search(var):
+                if command or not secret_name:
                     pos, end = match.span('val_q')
                     continue
             pos = match.end()
-            start, val_end = match.span('val_q')
-            yield _Assignment(var, quote, start, val_end, val_end)
-            continue
-        found = _unquoted_value(match, scan_text, full_line, filepath)
-        yield found
-        if CRED_VAR_PATTERNS.search(var):
+            if secret_name:
+                start, val_end = match.span('val_q')
+                yield _Assignment(var, quote, start, val_end, val_end)
+        elif secret_name:
+            found = _unquoted_value(match, scan_text, full_line, filepath)
+            yield found
             pos = max(found.end, match.start('val_u') + 1)
         else:
             # url: https://host/x</li><li>password: ...
@@ -1480,10 +1482,10 @@ def scan_line(
     # --- 3. Assignment check ---
     # L2: pass 3 is skipped (not early-returned) under these conditions so passes
     # 1/2 candidates still reach the dedup.
-    dynamic_lookup = DYNAMIC_LOOKUP_RE.search(base_line)
-    run_assignment = not (
-        (is_comment and '=' not in base_line and ':' not in base_line)
-        or (is_comment and any(kw in stripped for kw in ('def ', 'async def ', 'class ')))
+    has_sign = '=' in scan_text or ':' in scan_text  # an assignment has one of them
+    dynamic_lookup = DYNAMIC_LOOKUP_RE.search(base_line) if has_sign else None
+    run_assignment = has_sign and not (
+        (is_comment and any(kw in stripped for kw in ('def ', 'async def ', 'class ')))
         or stripped.startswith(('def ', 'async def ', 'class '))
         or dynamic_lookup
     )
