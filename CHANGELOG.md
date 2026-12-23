@@ -27,8 +27,9 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 - `--scan-history` and `--staged` fetch nothing. A partial clone with missing
   objects exits 2 instead of downloading them.
 - Prompts go to stderr when stdout is redirected.
-- Next to a provider token, the login of a URL is replaced in parts and the rest
-  of the URL stays.
+- Next to a provider token, a URL is replaced in parts and the rest of it stays,
+  including short values under a plain name such as `sig=`. 2.7.5 replaced only
+  the token, or the whole URL when it did not know the token.
 - Scans take about 10 to 20 percent longer than with 2.7.5 on Python code.
 
 ### Security

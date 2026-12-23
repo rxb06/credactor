@@ -1368,6 +1368,13 @@ detail; these are the behaviours most likely to surprise.)
 - **URL user names with a slash.** A URL such as `amqp://team/app:<password>@host`
   or `smb://CORP/user:<password>@host` is not matched. With the slash written as
   `%2F`, as the URL standard asks, it is.
+- **Query values under a plain name.** Next to a provider token or a placeholder
+  password, a value under a name such as `key=` or `sig=` is replaced only when
+  it passes the entropy floor. A random value of up to about 13 characters, or a
+  word with digits, stays in the file. Values under a credential name
+  (`client_secret=`, `access_token=`) are replaced from 8 characters on.
+- **A raw `>` in the last query value of a URL** ends the value, since it is
+  usually markup or a shell redirect. The text after it stays.
 - **Webhook URLs in other forms.** Slack and Discord webhook URLs are found with
   or without `https://`, but not with escaped slashes (`https:\/\/`, as some
   JSON writers do), percent-encoding, an upper-case host or a port.
