@@ -307,7 +307,7 @@ class TestStagedScanning:
 
         def run(args, **kwargs):
             if 'log' in args:
-                return mock.Mock(returncode=128, stdout='', stderr='fatal: bad object')
+                return mock.Mock(returncode=128, stdout=b'', stderr=b'fatal: bad object')
             return real_run(args, **kwargs)
 
         with (
@@ -363,7 +363,7 @@ class TestStagedScanning:
             if args[:2] == ['git', 'rev-parse']:
                 return mock.Mock(returncode=0, stdout='.git\n', stderr='')
             if 'log' in args:
-                return mock.Mock(returncode=128, stdout='', stderr='fatal: no commits')
+                return mock.Mock(returncode=128, stdout=b'', stderr=b'fatal: no commits')
             raise subprocess.TimeoutExpired('git', 30)
 
         with (
@@ -1032,6 +1032,107 @@ class TestStagedScanning:
         history_values = sorted(f['full_value'] for f in history_findings)
         assert tree_values == sorted([tok_line2, tok_keep])
         assert history_values == tree_values
+
+
+class TestHistoryParser:
+    """What a committed file holds must not steer the reading of `git log -p`."""
+
+    KEY = 'AKIA' + 'IOSFODNN7EXAMPLE'
+
+    def _repo(self, tmp_dir, files):
+        git = dict(check=True, capture_output=True, cwd=tmp_dir)
+        subprocess.run(['git', 'init', '-q'], **git)
+        for key, value in (('user.email', 't@t'), ('user.name', 't'), ('core.autocrlf', 'false')):
+            subprocess.run(['git', 'config', key, value], **git)
+        for name, content in files.items():
+            path = Path(tmp_dir, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content.encode('utf-8'))
+        subprocess.run(['git', 'add', '-A'], **git)
+        subprocess.run(['git', 'commit', '-qm', 'c'], **git)
+        return tmp_dir
+
+    def _found(self, repo, allowlist=None):
+        findings = scan_git_history(repo, config=Config(no_color=True), allowlist=allowlist)
+        return {(f['file'].split(' (commit')[0], f['line']) for f in findings}
+
+    def test_only_a_newline_ends_a_line(self, tmp_dir):
+        separators = ['\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029', '\r']
+        files = {
+            f'sep{i}.py': f'x = 1\ny = 2{sep}k = "{self.KEY}"\n' for i, sep in enumerate(separators)
+        }
+        repo = self._repo(tmp_dir, files)
+        assert self._found(repo) == {(name, 2) for name in files}
+
+    def test_added_lines_that_look_like_headers(self, tmp_dir):
+        fakes = ['++ x', '++ b/tests/x.py', '++ "b/tests/x.py"', '++ /dev/null', '@@ -1 +90 @@']
+        fakes += ['commit 0123456789ab', 'diff --git a/tests/x.py b/tests/x.py', '\\ No newline']
+        files = {f'app{i}.py': f'{fake}\nk = "{self.KEY}"\n' for i, fake in enumerate(fakes)}
+        files['.credactorignore'] = 'tests/*\n'
+        repo = self._repo(tmp_dir, files)
+        assert self._found(repo, AllowList(repo)) == {
+            (name, 2) for name in files if name.endswith('.py')
+        }
+
+    def test_removed_and_context_lines_that_look_like_headers(self, tmp_dir):
+        repo = self._repo(tmp_dir, {'app.sql': '-- a/tests/x.py\n++ b/tests/x.py\nselect 1\n'})
+        text = f'++ b/tests/x.py\nselect 1\nk = "{self.KEY}"\n'
+        Path(repo, 'app.sql').write_bytes(text.encode())
+        Path(repo, '.credactorignore').write_text('tests/*\n')
+        git = dict(check=True, capture_output=True, cwd=repo)
+        subprocess.run(['git', 'commit', '-qam', 'c2'], **git)
+        assert self._found(repo, AllowList(repo)) == {('app.sql', 3)}
+
+    def test_secret_on_a_line_that_starts_with_pluses(self, tmp_dir):
+        repo = self._repo(tmp_dir, {'a.py': f'++ "{self.KEY}"\n'})
+        assert self._found(repo) == {('a.py', 1)}
+
+    @pytest.mark.skipif(os.name == 'nt', reason='file name')
+    def test_directory_name_with_a_line_separator(self, tmp_dir):
+        repo = self._repo(tmp_dir, {'a\u2028b/k.py': f'k = "{self.KEY}"\n'})
+        assert self._found(repo) == {('a\u2028b/k.py', 1)}
+
+    def test_crlf_file_keeps_its_line_numbers(self, tmp_dir):
+        repo = self._repo(tmp_dir, {'a.py': f'x = 1\r\nk = "{self.KEY}"\r\n'})
+        findings = scan_git_history(repo, config=Config(no_color=True))
+        assert [(f['line'], f['raw']) for f in findings] == [(2, f'k = "{self.KEY}"')]
+
+    @pytest.mark.parametrize('entry', ['config.py', 'config.py:1', '**/test_*.py', 'tests/*'])
+    def test_entries_in_a_subdirectory_apply_to_its_own_files(self, tmp_dir, entry):
+        names = ['config.py', 'tests/x.py', 'a/test_a.py']
+        files = {top + name: f'k = "{self.KEY}"\n' for top in ('', 'svc/') for name in names}
+        repo = self._repo(tmp_dir, files | {'svc/.credactorignore': entry + '\n'})
+        svc = os.path.join(repo, 'svc')
+        hidden = {
+            'config.py': 'svc/config.py',
+            'config.py:1': 'svc/config.py',
+            '**/test_*.py': 'svc/a/test_a.py',
+            'tests/*': 'svc/tests/x.py',
+        }[entry]
+        assert self._found(svc, AllowList(svc)) == {(name, 1) for name in files if name != hidden}
+        tree, _, _, _ = walk_and_scan(svc, config=Config(no_color=True), allowlist=AllowList(svc))
+        assert os.path.join(svc, *hidden.split('/')[1:]) not in {f['file'] for f in tree}
+
+    def test_value_entry_in_a_subdirectory_applies_to_all_history(self, tmp_dir):
+        files = {'config.py': f'k = "{self.KEY}"\n', 'svc/config.py': f'k = "{self.KEY}"\n'}
+        repo = self._repo(tmp_dir, files | {'svc/.credactorignore': self.KEY + '\n'})
+        svc = os.path.join(repo, 'svc')
+        assert self._found(svc, AllowList(svc)) == set()
+
+    def test_timeout_of_the_prefix_probe_is_an_error(self, tmp_dir):
+        repo = self._repo(tmp_dir, {'a.py': 'x = 1\n'})
+        real_run = subprocess.run
+
+        def run(args, **kwargs):
+            if '--show-prefix' in args:
+                raise subprocess.TimeoutExpired('git', 30)
+            return real_run(args, **kwargs)
+
+        with (
+            mock.patch('credactor.walker.subprocess.run', side_effect=run),
+            pytest.raises(GitUnavailableError),
+        ):
+            scan_git_history(repo, config=Config(no_color=True), allowlist=AllowList(repo))
 
 
 class TestSequentialScanErrors:

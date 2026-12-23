@@ -556,6 +556,27 @@ def _flush_history_blocks(
     return block_findings
 
 
+# @@ -start,count +start,count @@ with a count of 1 left out
+_HUNK_RE = re.compile(r'@@ -\d+(?:,(?P<old>\d+))? \+(?P<start>\d+)(?:,(?P<new>\d+))? @@')
+
+
+def _show_prefix(root: str) -> str:
+    """Where *root* stands in its repository ('svc/'), or '' at the top and in a
+    bare repository."""
+    try:
+        out = subprocess.run(
+            ['git', 'rev-parse', '--show-prefix'],
+            capture_output=True,
+            cwd=root,
+            timeout=_GIT_TIMEOUT_S,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        raise GitUnavailableError(f'git rev-parse failed: {exc}') from exc
+    if out.returncode != 0:
+        return ''
+    return out.stdout.decode('utf-8', 'replace').removesuffix('\n')
+
+
 def scan_git_history(
     root: str,
     *,
@@ -571,9 +592,8 @@ def scan_git_history(
     # that stays a non-fatal empty result. See _require_git_repo.
     _require_git_repo(str(root_path))
     try:
-        # encoding='utf-8' + errors='replace': pin the decode so Windows's
-        # ANSI code page can't mojibake paths, and a stray non-UTF-8 byte in
-        # historical diff content degrades to U+FFFD instead of crashing.
+        # Bytes: text mode would turn a lone CR in a file into a line end. Each
+        # line is decoded below, a stray non-UTF-8 byte to U+FFFD.
         result = subprocess.run(
             [
                 'git',
@@ -587,9 +607,6 @@ def scan_git_history(
                 '--format=commit %H',
             ],
             capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
             cwd=str(root_path),
             timeout=_GIT_LOG_TIMEOUT_S,
         )
@@ -599,10 +616,11 @@ def scan_git_history(
         # SR-14: a repository with no commits yet makes git log fail too, and
         # has nothing to scan. Any other failure is an error, not a clean scan:
         # a broken ref, or a HEAD with no commits while other refs have some.
+        error = result.stderr.decode('utf-8', 'replace').strip()
         if _has_no_commits(str(root_path)):
-            logger.info('No commits to scan yet: %s', result.stderr.strip())
+            logger.info('No commits to scan yet: %s', error)
             return []
-        raise GitUnavailableError(f'git log failed: {result.stderr.strip()}')
+        raise GitUnavailableError(f'git log failed: {error}')
 
     # A repo deeper than the window would otherwise produce an all-clear
     # byte-identical to a fully-scanned clean repo. Probe one commit past the
@@ -628,19 +646,20 @@ def scan_git_history(
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
         logger.debug('history depth probe failed: %s', exc)
 
+    if allowlist is not None:
+        allowlist.history_prefix = _show_prefix(str(root_path))
     findings: list[Finding] = []
+    old_left = new_left = 0  # lines of the current hunk still to come
     current_commit = ''
     current_file = ''
     diff_lineno = 0
     long_added = 0
-    in_hunk = False
     hunk_lines: dict[int, str] = {}
     added_linenos: set[int] = set()
     file_findings: list[Finding] = []
     logged_allowlist_lines: set[int] = set()
 
     def _flush() -> None:
-        nonlocal in_hunk
         findings.extend(
             _flush_history_blocks(
                 current_commit,
@@ -653,44 +672,40 @@ def scan_git_history(
                 logged_allowlist_lines=logged_allowlist_lines,
             )
         )
-        in_hunk = False
         hunk_lines.clear()
         added_linenos.clear()
         file_findings.clear()
         logged_allowlist_lines.clear()
 
-    for line in result.stdout.splitlines():
-        if line.startswith('commit '):
-            _flush()
-            current_commit = line.split(' ', 1)[1][:12]
-            current_file = ''
-            continue
-        if line.startswith('diff --git '):
-            _flush()
-            current_file = ''
-            continue
-        if line.startswith('+++ '):
-            parsed = _parse_diff_plus_path(line)
-            if parsed is not None:
+    for raw_line in result.stdout.split(b'\n'):  # nothing else ends a line of a diff
+        line = raw_line.decode('utf-8', 'replace').removesuffix('\r')
+        if old_left <= 0 and new_left <= 0:
+            # Only outside a hunk is a line a header. Inside one it is content,
+            # whatever it looks like.
+            if line.startswith('commit '):
+                _flush()
+                current_commit = line.split(' ', 1)[1][:12]
+                current_file = ''
+            elif line.startswith('diff --git '):
+                _flush()
+                current_file = ''
+            elif (parsed := _parse_diff_plus_path(line)) is not None:
                 _flush()
                 current_file = parsed if parsed and _is_safe_relpath(parsed) else ''
-                in_hunk = False
-                diff_lineno = 0
-                continue
-        if line.startswith('@@'):
-            in_hunk = True
-            # Parse hunk header: @@ -old,count +new,count @@
-            hunk_match = re.search(r'\+(\d+)', line)
-            diff_lineno = int(hunk_match.group(1)) - 1 if hunk_match else 0
+            elif hunk := _HUNK_RE.match(line):
+                old_left = int(hunk['old'] or 1)
+                new_left = int(hunk['new'] or 1)
+                diff_lineno = int(hunk['start']) - 1
             continue
         if line.startswith('\\'):
             continue
-        if line.startswith('+') and not line.startswith('+++'):
+        old_left -= not line.startswith('+')
+        new_left -= not line.startswith('-')
+        if line.startswith('+'):
             diff_lineno += 1
             added_line = line[1:]  # strip the leading '+'
-            if in_hunk:
-                hunk_lines[diff_lineno] = added_line + '\n'
-                added_linenos.add(diff_lineno)
+            hunk_lines[diff_lineno] = added_line + '\n'
+            added_linenos.add(diff_lineno)
             if len(added_line) > _MAX_LINE_LENGTH:
                 long_added += 1
             line_findings = scan_line(
@@ -707,8 +722,7 @@ def scan_git_history(
             findings.extend(line_findings)
         elif not line.startswith('-'):
             diff_lineno += 1
-            if in_hunk:
-                hunk_lines[diff_lineno] = (line[1:] if line.startswith(' ') else line) + '\n'
+            hunk_lines[diff_lineno] = line.removeprefix(' ') + '\n'
 
     _flush()
 
