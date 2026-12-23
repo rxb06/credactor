@@ -236,6 +236,7 @@ tests/
     test_scanner.py
     test_security.py
     test_suppressions.py
+    test_tight_text.py    # Secrets with other text right next to them
     test_utils.py
     test_walker.py
     test_workflows.py

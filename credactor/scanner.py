@@ -919,27 +919,84 @@ def _is_template_code(val: str, filepath: str, min_len: int) -> bool:
     )
 
 
+# A value and a token with a colon between them, and nothing else.
+_PAIR_RE = re.compile(r'[^;,|&\s:="\']+:[^;,|&\s:="\']+')
+# Account names that stand next to a token: 'acme-bot', 'x-access-token'.
+_ACCOUNT_NAME_RE = re.compile(r'[a-z]{1,16}[-_.][a-z]{1,16}')
+_ACCOUNT_NAMES = frozenset(
+    {'oauth2', 'x-access-token', 'x-oauth-basic', 'x-token-auth', 'gitlab-ci-token'}
+)
+_HOST_NAME_RE = re.compile(r'(?:[\w-]+\.)+[a-z]{2,}')
+
+
+def _is_account_name(text: str) -> bool:
+    return text in _ACCOUNT_NAMES or _ACCOUNT_NAME_RE.fullmatch(text) is not None
+
+
+def _is_secret_piece(piece: str, key: str, accept: Callable[..., bool], pair: bool = False) -> bool:
+    """Whether *piece*, a part of a credential value next to a token or a mark, is a
+    secret of its own. Text like that is seldom long enough for the usual checks, so
+    letters with digits count from 6 characters, digits from 8, and in
+    ``<password>:<token>`` (*pair*) any text from 5, unless it is an account name.
+    The redactor replaces and a later scan reports by this one rule."""
+    if accept(piece, key):
+        return True
+    digit = any(c.isdigit() for c in piece)
+    if len(piece) >= 6 and digit and any(c.isalpha() for c in piece):
+        if piece in _ACCOUNT_NAMES or _HOST_NAME_RE.fullmatch(piece):
+            return False
+        # Like the password of a URL: a dot in it does not make it code.
+        return accept(piece, key, weak=True, in_url=True)
+    if pair and len(piece) >= 5:
+        return not _is_account_name(piece) and accept(piece, key, weak=True)
+    # GenieKey is a scheme in front of a token, kQrbXwLe under password is not.
+    mixed = _is_password_family(key) and any(c.isupper() for c in piece[1:])
+    return len(piece) >= 8 and (digit or mixed) and accept(piece, key, weak=True)
+
+
+# Scheme words in front of a token, and a variable as env mode writes it.
+_AUTH_SCHEMES = frozenset({'apikey', 'basic', 'bearer', 'token'})
+_ENV_MARK_RE = re.compile(r'\$\{[A-Z_][A-Z0-9_]*(?:\}|\Z)')
+_REST_PIECE_RE = re.compile(r'[^\s;,|&:=@/?"\']+')
+
+
+def _without_custom_mark(text: str, mark: str) -> str:
+    """*text* without the configured replacement. That can be a word which passwords
+    hold as well (changeme2024, Falcon_secret_41), so it does not count where a
+    letter or digit touches it, or where digits belong to the same piece of text."""
+
+    def cut(piece: re.Match[str]) -> str:
+        rest = piece.group().replace(mark, ' ')
+        own = any(c.isdigit() for c in rest) and sum(c.isalnum() for c in rest) >= 4
+        if own or re.search(r'[^\W_] | [^\W_]', rest):
+            return piece.group()
+        return rest
+
+    return _REST_PIECE_RE.sub(cut, text)
+
+
 def _rest_is_plain(
     value: str, key: str, config: Config | None, accept: Callable[..., bool]
 ) -> bool:
-    """Whether *value* holds a sentinel, the configured replacement or a mask,
-    and none of the text around it would pass as a secret of its own."""
-    marks = {DEFAULT_REPLACEMENT}
-    if config is not None and config.custom_replacement:
-        marks.add(config.custom_replacement)
+    """Whether *value* holds a sentinel, the configured replacement or a mask, or is
+    text such as ``Bearer ${NAME}``, and none of the text around it is a secret of its own."""
     rest = value
     for start, end in reversed(mask_spans(value)):
         rest = rest[:start] + ' ' + rest[end:]
-    for mark in marks:
-        rest = rest.replace(mark, ' ')
-    if rest == value:
-        return False
-    # A longer piece with a digit may be a weak password: still reported.
-    return not any(
-        accept(p, key, weak=len(p) >= 8 and any(c.isdigit() for c in p))
-        for p in re.split(r'[\s;,|&:=@/?"\']+', rest)
-        if p
-    )
+    rest = rest.replace(DEFAULT_REPLACEMENT, ' ')
+    if config is not None and config.custom_replacement:
+        rest = _without_custom_mark(rest, config.custom_replacement)
+    marked = rest != value
+    rest = _ENV_MARK_RE.sub(' ', rest)
+    if not marked:
+        # Text next to a variable alone is a secret unless it is known to be none.
+        word = rest.strip(' :')
+        return rest != value and (
+            word.lower() in _AUTH_SCHEMES
+            or (not _is_password_family(key) and _is_account_name(word))
+        )
+    pair = _PAIR_RE.fullmatch(value) is not None
+    return not any(_is_secret_piece(p, key, accept, pair) for p in _REST_PIECE_RE.findall(rest))
 
 
 def _evaluate_assignment_candidate(
@@ -1330,9 +1387,8 @@ def _value_rest_parts(
     accept: Callable[..., bool],
 ) -> list[tuple[int, int, Finding]]:
     """The secrets of a credential value next to a token kept inside it
-    (a password, a colon and the token), as narrower findings. A piece of 8 or
-    more characters with a digit counts even when it is weak. The parts of a URL
-    are not looked at here."""
+    (a password, a colon and the token), as narrower findings, see
+    ``_is_secret_piece``. The parts of a URL are not looked at here."""
     kind, _, key = finding['type'].partition(':')
     if kind not in ('variable', 'xml-attr') or '://' in finding['full_value']:
         return []
@@ -1341,6 +1397,7 @@ def _value_rest_parts(
     pieces = _VALUE_PIECE_RE if end - start <= _MAX_LINE_LENGTH else _VALUE_GAP_RE
     parts: list[tuple[int, int, Finding]] = []
     text = finding['full_value']
+    pair = _PAIR_RE.fullmatch(text) is not None
     if tag := _CLOSING_TAG_RE.search(text):
         end = start + tag.start()  # markup that an unquoted value ran into
     for gs, ge in _subtract_spans(start, end, kept_spans):
@@ -1352,8 +1409,7 @@ def _value_rest_parts(
                 continue
             if _PARAM_NAME_RE.fullmatch(text, max(0, m.start() - 1), m.end() + 1):
                 continue  # the name of such a key
-            weak = len(piece) >= 8 and any(c.isdigit() for c in piece)
-            if not accept(piece, key, weak=weak) or finding['raw'].find(piece) != ps:
+            if not _is_secret_piece(piece, key, accept, pair) or finding['raw'].find(piece) != ps:
                 continue
             part = finding.copy()
             part['full_value'] = piece
@@ -1690,6 +1746,15 @@ def _is_weak_query_secret(
     )
 
 
+_NEXT_URL_RE = re.compile(r'[,;|](?=[A-Za-z][A-Za-z0-9+.-]{1,20}://)')
+
+
+def _query_value(param: re.Match[str]) -> str:
+    """The value of a _URL_PARAM_RE match, without the punctuation that ends a
+    sentence or list item and without the next URL of a list."""
+    return _NEXT_URL_RE.split(param.group('value'), maxsplit=1)[0].rstrip('.,!?:')
+
+
 def _url_secret_query_parts(
     url: str,
     start: int,
@@ -1705,12 +1770,14 @@ def _url_secret_query_parts(
         key = q.group('key')
         if any(key.lower().endswith(sfx) for sfx in _HASH_VAR_SUFFIXES):
             continue
-        value = q.group('value').rstrip('.,!?:')
+        value = _query_value(q)
         if not value or value == DEFAULT_REPLACEMENT:
             continue
         if config is not None and config.custom_replacement and value == config.custom_replacement:
             continue
         if is_partial_mask(value) or _is_env_url_placeholder(value, accept, key):
+            continue
+        if _rest_is_plain(value, key, config, accept):
             continue
         strong = _is_strong_query_secret(value, key, accept)
         if (
@@ -1970,8 +2037,7 @@ def _connection_secret_parts(
         # value that passes the checks (a signature, a private_token) goes too.
         if any(key.lower().endswith(sfx) for sfx in _HASH_VAR_SUFFIXES):
             continue
-        # Punctuation that ends a sentence or list item is not part of it.
-        value = q.group('value').rstrip('.,!?:')
+        value = _query_value(q)
         if (
             value
             and (
