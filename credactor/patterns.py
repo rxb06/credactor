@@ -340,7 +340,7 @@ _TWILIO_RE = re.compile(
     rf'\bSK[0-9a-f]{{32}}(?::[A-Za-z0-9_-]+)?{_END}'
     rf'|\bAC[0-9a-f]{{32}}:[0-9a-fA-F]{{32,}}{_END}'
 )
-_STRIPE_WEBHOOK_RE = re.compile(r'\bwhsec_[A-Za-z0-9]{32,64}\b')
+_STRIPE_WEBHOOK_RE = re.compile(r'\bwhsec_[A-Za-z0-9+/]{32,88}={0,2}(?![A-Za-z0-9+/=_])')
 _SQUARE_RE = re.compile(rf'\b(?:sq0atp|sq0csp)-[A-Za-z0-9_-]{{22,43}}{_END}')
 # EAAA is a weak prefix: base64 of zero-padded binary data (fonts) often
 # contains it, so this row also needs the line to mention Square or Bearer,
@@ -702,7 +702,7 @@ ASSIGNMENT_RE = re.compile(
             (?P<val_q>(?:(?!(?P=q)).)+)  # value: everything up to matching quote
             (?P=q)                     # closing quote
         |
-            `?                         # unclosed multiline backtick opening
+            `{0,3}                     # unclosed multiline or doubled backtick opening
             (?P<val_u>
                 \$\{[A-Za-z_][A-Za-z0-9_]*\}   # complete ${POSIX_NAME}: keep the
                                                # closing brace so the safe-value

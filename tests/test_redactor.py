@@ -1,5 +1,6 @@
 """Tests for the redaction/replacement logic."""
 
+import base64
 import errno
 import hashlib
 import io
@@ -6310,3 +6311,58 @@ class TestSecondCopyOfUrlPassword:
         assert f':{password}@' not in text
         assert text.count('git clone https://') == copies
         assert text.count('@git.example.com/r') == copies
+
+
+class TestCodeAroundBackticksStays:
+    """--fix-all replaces the value and not the backtick or call around it."""
+
+    @pytest.mark.parametrize(
+        ('name', 'text'),
+        [
+            ('a.js', 'await run(`pg_dump --password={}`);\n'),
+            ('a.go', 'db, err := sql.Open("postgres", `host=h password={}`)\n'),
+            ('a.sh', 'DUMP=$(ssh h `pg_dump --password={}`)\n'),
+            ('a.txt', 'use `password: {}` to log in\n'),
+            ('a.txt', 'password: ``{}`` and ```x```\n'),
+        ],
+    )
+    @pytest.mark.parametrize('password', ['Kq7vR2mZx9LtHn4W', 'Ab1cd9x', 'Ab1cd9'])
+    def test_only_the_value_changes(self, make_file, name, text, password):
+        path = make_file(name, text.format(password))
+        config = Config(no_backup=True)
+        findings = scan_file(path, config=config)
+        after = text.format(password)
+        # A password under eight characters counts only with the code after it,
+        # as in "Ab1cd9`)".
+        if len(password) >= 8 or findings:
+            after = text.format('REDACTED_BY_CREDACTOR')
+        if name == 'a.js':
+            assert findings
+        batch_replace_in_file(path, findings, config)
+        assert Path(path).read_text() == after
+        assert scan_file(path, config=config) == []
+
+    def test_backtick_inside_an_env_value_goes_with_it(self, make_file):
+        path = make_file('.env', 'DB_PASSWORD=Kq7`vR2mZx9LtHn4W\n')
+        config = Config(no_backup=True)
+        batch_replace_in_file(path, scan_file(path, config=config), config)
+        assert Path(path).read_text() == 'DB_PASSWORD=REDACTED_BY_CREDACTOR\n'
+
+
+class TestWholeWebhookSecret:
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    @pytest.mark.parametrize('size', [24, 32, 48, 64])
+    def test_no_tail_stays(self, make_file, size, mode):
+        rng = random.Random(size)
+        secrets = [
+            'whsec_' + base64.b64encode(rng.randbytes(size)).decode('ascii') for _ in range(40)
+        ]
+        assert any('/' in s[38:] or '+' in s[38:] for s in secrets) or size == 24
+        path = make_file('a.py', ''.join(f'webhook_secret = "{s}"\n' for s in secrets))
+        config = Config(no_backup=True, replace_mode=mode)
+        batch_replace_in_file(path, scan_file(path, config=config), config)
+        lines = set(Path(path).read_text().splitlines())
+        value = '"REDACTED_BY_CREDACTOR"'
+        if mode == 'env':
+            value = 'os.environ["STRIPE_WEBHOOK_SECRET"]'
+        assert lines == {f'webhook_secret = {value}'}

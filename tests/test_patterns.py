@@ -1208,7 +1208,7 @@ def _vendor_rule_samples() -> dict[str, tuple[str, list[str], list[str]]]:
             ['whsec_' + 'aB1cD2eF' * 4, 'whsec_' + 'a1b2c3d4' * 8],
             [
                 'whsec_' + 'a' * 31,
-                'whsec_' + 'a' * 65,
+                'whsec_' + 'a' * 89,
                 'whsec_' + 'a' * 16 + '!' + 'a' * 16,
                 'xwhsec_' + 'a' * 32,
             ],

@@ -3461,3 +3461,75 @@ class TestBacktickCommandOrValue:
         value = 'correct horse9 ' + 'Battery staple'
         findings = scan_line(1, f'const password = `{value}`;\n', 'a.js', config=Config())
         assert [f['full_value'] for f in findings] == [value]
+
+    @pytest.mark.parametrize(
+        ('name', 'line'),
+        [
+            ('a.go', 'dsn := `host=h password={} dbname=x`'),
+            ('a.js', 'const cmd = `mysqldump --password={}`;'),
+            ('a.ts', 'const u = `${{base}}/x?access_token={}`;'),
+            ('a.ts', 'const body = `{{"password": "{}", "id": 1}}`;'),
+            ('a.jsx', 'const a = `x`, b = `password={}`, c = `y`;'),
+            ('a.go', 'log := `api_key: {}` + tail'),
+            ('a.js', 'const password = `host=h password={} db=x`;'),
+            ('a.sh', 'D=`mysqldump --password={}`'),
+        ],
+    )
+    def test_secret_inside_a_backtick_string(self, name, line):
+        findings = scan_line(1, line.format(self.SECRET) + '\n', name, config=Config())
+        assert len(findings) == 1
+        assert self.SECRET in findings[0]['full_value']
+        assert '`' not in findings[0]['full_value']
+
+    @pytest.mark.parametrize('ticks', ['``', '```'])
+    @pytest.mark.parametrize(
+        ('name', 'text'),
+        [
+            ('a.txt', 'password: {0}{1}{0}, rotate it\n'),
+            ('a.py', '"""\npassword: {0}{1}{0}\n"""\n'),
+            ('a.py', '# password: {0}{1}{0}\n'),
+        ],
+    )
+    def test_value_in_doubled_backticks(self, make_file, ticks, name, text):
+        path = make_file(name, text.format(ticks, self.SECRET))
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [self.SECRET]
+
+    @pytest.mark.parametrize(
+        'name', ['a.js', 'a.jsx', 'a.ts', 'a.tsx', 'a.js (commit 0123456789ab)']
+    )
+    @pytest.mark.parametrize(
+        'line',
+        [
+            'const token = `Bearer ${session.accessToken}`;',
+            'const token = `Basic ${btoa(`${user}:${pass}`)}`;',
+            'const token = `refresh:${userId}:${deviceId}`;',
+            'const password = `Your password is ${newPassword}`;',
+            'const client_id = `service-${env}-frontend`;',
+            'const password = ``;',
+        ],
+    )
+    def test_template_that_only_inserts_variables(self, name, line):
+        assert scan_line(1, line + '\n', name, config=Config()) == []
+
+    @pytest.mark.parametrize(
+        'value',
+        [
+            'v1:${id}:' + 'd41f8c03b97e4a51' + '96f2c7e80b3da61f',
+            'Bearer ${x}' + 'Kq7vR2mZx9LtHn4WbC3d',
+            '$' + '{x-Kq7vR2mZx9Lt',
+        ],
+    )
+    def test_template_with_a_secret_in_its_fixed_text(self, value):
+        findings = scan_line(1, f'const token = `{value}`;\n', 'a.js', config=Config())
+        assert [f['full_value'] for f in findings] == [value]
+
+    @pytest.mark.parametrize('q', ['"', "'", '`'])
+    def test_code_between_two_strings_is_not_a_value(self, q):
+        line = f'send({q}token={q} + getAccessToken(user) + {q}&v=2{q});\n'
+        assert scan_line(1, line, 'a.js', config=Config()) == []
+
+    def test_password_that_starts_with_a_plus(self):
+        for value in ('+ Kq7vR2mZx9Lt', '+Kq7vR2mZx9Lt', ' +Kq7vR2mZx9Lt'):
+            findings = scan_line(1, f'password = "{value}"\n', 'a.py', config=Config())
+            assert [f['full_value'] for f in findings] == [value.strip()]

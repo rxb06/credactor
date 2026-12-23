@@ -848,6 +848,19 @@ def _scan_xml_attrs(
     return candidates
 
 
+def _is_template_code(val: str, filepath: str, min_len: int) -> bool:
+    """Whether a JS template literal is code around inserted ``${...}`` parts.
+    It holds a secret only when a piece of its fixed text with a digit in it
+    passes the entropy floor."""
+    if '${' not in val or _clean_ext(filepath) not in _BACKTICK_ESCAPE_EXTS:
+        return False
+    fixed = re.sub(r'\$\{[^}]*\}', ' ', val)
+    return not any(
+        len(w) >= min_len and any(c.isdigit() for c in w) and entropy(w) >= PASSWORD_ENTROPY_FLOOR
+        for w in re.split(r'[^A-Za-z0-9!@#$%^&*+=_-]+', fixed)
+    )
+
+
 def _evaluate_assignment_candidate(
     var: str,
     val: str,
@@ -872,6 +885,12 @@ def _evaluate_assignment_candidate(
     # Skip hash/digest/checksum storage: these are derived values
     low_var = var.lower()
     if any(low_var.endswith(s) for s in _HASH_VAR_SUFFIXES):
+        return None
+    opening = full_line[val_start - 1 : val_start]
+    # "token=" + f(x) + "&v=2": the text between two strings is code.
+    if opening in ('"', "'", '`') and re.match(r'\s+\+\s', val):
+        return None
+    if opening == '`' and _is_template_code(val, filepath, min_len):
         return None
     val_stripped = val.strip()
     # H7: a password-family variable gets a lower entropy floor so memorable
@@ -922,18 +941,28 @@ def _evaluate_assignment_candidate(
     )
 
 
-def _iter_assignments(scan_text: str, filepath: str, lineno: int) -> Iterator[re.Match[str]]:
-    """Yield ASSIGNMENT_RE matches. A shell command in backticks is not a
-    secret, so it is skipped and the search goes on inside it: the command
-    itself, or the rest of the line, can still assign one."""
-    pos = 0
-    while (match := ASSIGNMENT_RE.search(scan_text, pos)) is not None:
-        if match.group('q') == '`' and _is_backtick_command(
-            match.group('val_q') or '', scan_text, filepath
-        ):
-            logger.debug('%s:%d shell command substitution is not a value', filepath, lineno)
-            pos = match.start('val_q')
+def _iter_assignments(
+    scan_text: str, filepath: str, lineno: int, pos: int, stop: int
+) -> Iterator[re.Match[str]]:
+    """Yield ASSIGNMENT_RE matches between *pos* and *stop*. A backtick string
+    under a plain name, and a shell command in backticks, is not a value
+    itself, but the text in it can assign one: the search goes on inside it,
+    up to its closing backtick, and then after it."""
+    end = stop
+    while True:
+        match = ASSIGNMENT_RE.search(scan_text, pos, end)
+        if match is None:
+            if end == stop:
+                return
+            pos, end = end, stop
             continue
+        if match.group('q') == '`':
+            command = _is_backtick_command(match.group('val_q'), scan_text, filepath)
+            if command:
+                logger.debug('%s:%d shell command substitution is not a value', filepath, lineno)
+            if command or not CRED_VAR_PATTERNS.search(match.group('var')):
+                pos, end = match.span('val_q')
+                continue
         yield match
         pos = match.end()
 
@@ -958,7 +987,9 @@ def _scan_assignments(
     emitted_spans: set[tuple[int, int]] = set()
     scan_len = len(scan_text)
     full_len = len(full_line)
-    for match in _iter_assignments(scan_text, filepath, lineno):
+    # A credential-named backtick string that gives no finding is searched too.
+    ranges = [(0, scan_len)]
+    for match in (m for r in ranges for m in _iter_assignments(scan_text, filepath, lineno, *r)):
         var = match.group('var')
         # #13 fix: use the correct capture group (quoted vs unquoted)
         grp = 'val_q' if match.group('val_q') else 'val_u'
@@ -979,6 +1010,15 @@ def _scan_assignments(
                     val_end = val_start + tick
                     val = val[:tick]
 
+        # The backtick that closes the string around the value is code.
+        in_ticks = grp == 'val_u' and (
+            scan_text[val_start - 1] == '`' or scan_text.count('`', 0, val_start) % 2
+        )
+        tick = val.find('`') if in_ticks else -1
+        if tick >= min_len:
+            val_end = val_start + tick
+            val = val[:tick]
+
         cand = _evaluate_assignment_candidate(
             var,
             val,
@@ -997,8 +1037,19 @@ def _scan_assignments(
             logged_allowlist_lines=logged_allowlist_lines,
         )
         if cand is not None:
+            if 0 < tick < min_len and full_line.find(val[:tick]) == val_start:
+                # Too short without the code after it, but reported all the
+                # same: replace the value alone.
+                finding = cand[2]
+                finding['full_value'] = val[:tick]
+                finding['value_preview'] = preview(val[:tick])
+                finding['no_sweep'] = True
+                val_end = val_start + tick
+                cand = (val_start, val_end, finding)
             emitted_spans.add((val_start, val_end))
             candidates.append(cand)
+        elif match.group('q') == '`':
+            ranges.append(match.span('val_q'))
 
     if capped and full_len > scan_len:
         for q in ('"', "'"):
