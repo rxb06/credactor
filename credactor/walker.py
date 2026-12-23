@@ -195,6 +195,28 @@ def _is_safe_relpath(p: str) -> bool:
     return not any(part == '..' for part in Path(p).parts)
 
 
+# The scanned repository's own .git/config, and the user's, must not run programs
+# (file monitor, signature check, text conversion, a fetch of missing objects)
+# or change the format the parsers below read.
+_GIT = (
+    'git',
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.quotePath=false',
+    '-c',
+    'log.showRoot=true',
+    '-c',
+    'log.showSignature=false',
+    '-c',
+    'diff.relative=false',
+)
+
+
+def _git_env() -> dict[str, str]:
+    return {**os.environ, 'GIT_NO_LAZY_FETCH': '1', 'GIT_ALLOW_PROTOCOL': 'none'}
+
+
 def _require_git_repo(root: str, *, want_toplevel: bool = False) -> str:
     """Probe that *root* is a usable git repo; raise GitUnavailableError if not.
 
@@ -208,7 +230,8 @@ def _require_git_repo(root: str, *, want_toplevel: bool = False) -> str:
         # encoding='utf-8': git emits UTF-8; bare text=True would decode with
         # the ANSI code page on Windows and mojibake non-ASCII paths.
         probe = subprocess.run(
-            ['git', 'rev-parse', sub],
+            [*_GIT, 'rev-parse', sub],
+            env=_git_env(),
             capture_output=True,
             text=True,
             encoding='utf-8',
@@ -229,7 +252,8 @@ def _has_no_commits(root: str) -> bool:
     ref makes git fail here, which raises: it must not pass for empty."""
     try:
         probe = subprocess.run(
-            ['git', 'rev-list', '-n1', '--all'],
+            [*_GIT, 'rev-list', '-n1', '--all'],
+            env=_git_env(),
             capture_output=True,
             text=True,
             encoding='utf-8',
@@ -271,7 +295,7 @@ def scan_staged_files(
         # replaced by a file) is new content to scan like A and M.
         result = subprocess.run(
             [
-                'git',
+                *_GIT,
                 'diff',
                 '--cached',
                 '--name-only',
@@ -279,6 +303,7 @@ def scan_staged_files(
                 '--diff-filter=ACMRT',
                 '--ignore-submodules=all',
             ],
+            env=_git_env(),
             capture_output=True,
             text=True,
             encoding='utf-8',
@@ -357,7 +382,8 @@ def scan_staged_files(
             # ':0:' names the stage explicitly, so a path such as '1:x.py'
             # is not read as stage 1 of x.py.
             blob = subprocess.run(
-                ['git', 'show', f':0:{line}'],
+                [*_GIT, 'show', '--no-textconv', f':0:{line}'],
+                env=_git_env(),
                 capture_output=True,
                 cwd=str(root_path),
                 timeout=_GIT_TIMEOUT_S,
@@ -565,7 +591,8 @@ def _show_prefix(root: str) -> str:
     bare repository."""
     try:
         out = subprocess.run(
-            ['git', 'rev-parse', '--show-prefix'],
+            [*_GIT, 'rev-parse', '--show-prefix'],
+            env=_git_env(),
             capture_output=True,
             cwd=root,
             timeout=_GIT_TIMEOUT_S,
@@ -596,16 +623,20 @@ def scan_git_history(
         # line is decoded below, a stray non-UTF-8 byte to U+FFFD.
         result = subprocess.run(
             [
-                'git',
-                '-c',
-                'core.quotePath=false',
+                *_GIT,
                 'log',
                 f'-{max_commits}',
                 '-p',
+                '--no-textconv',
+                '--no-ext-diff',
+                '--submodule=short',
+                '--src-prefix=a/',
+                '--dst-prefix=b/',
                 '--diff-filter=ACMRT',
                 '--no-color',
                 '--format=commit %H',
             ],
+            env=_git_env(),
             capture_output=True,
             cwd=str(root_path),
             timeout=_GIT_LOG_TIMEOUT_S,
@@ -628,7 +659,8 @@ def scan_git_history(
     # failure only skips the notice, never affects findings.
     try:
         depth = subprocess.run(
-            ['git', 'rev-list', '--count', f'--max-count={max_commits + 1}', 'HEAD'],
+            [*_GIT, 'rev-list', '--count', f'--max-count={max_commits + 1}', 'HEAD'],
+            env=_git_env(),
             capture_output=True,
             text=True,
             encoding='utf-8',
@@ -659,7 +691,11 @@ def scan_git_history(
     file_findings: list[Finding] = []
     logged_allowlist_lines: set[int] = set()
 
+    by_position = 0
+
     def _flush() -> None:
+        nonlocal by_position
+        by_position += len(logged_allowlist_lines)
         findings.extend(
             _flush_history_blocks(
                 current_commit,
@@ -726,6 +762,12 @@ def scan_git_history(
 
     _flush()
 
+    if by_position:
+        logger.warning(
+            '.credactorignore file:line entries hid a finding on %d line(s) of older commits, '
+            'where the line may have held other content',
+            by_position,
+        )
     if long_added:
         # Same silent-FN class as scan_lines' per-file notice: scan_line
         # truncates before matching, so content past the cap was not scanned.

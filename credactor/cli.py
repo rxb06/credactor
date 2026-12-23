@@ -310,7 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
         help='ingest findings from a Betterleaks JSON report file; same rules '
         'as --from-gitleaks: directory target required, FILE is CWD-relative, '
         'finding paths are target-relative, regenerate after redacting. '
-        'Generate with: betterleaks dir . -f json -r report.json',
+        'Generate with Betterleaks 1.x: betterleaks dir . -f json -r report.json',
     )
 
     return parser
@@ -319,6 +319,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     """Console entry point: run the scan and exit (130 on Ctrl-C, 2 on an
     unexpected error)."""
+    # A redirected stdout on Windows has a narrow code page; a name it cannot
+    # hold is escaped instead of ending the run (stderr does so already).
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors='backslashreplace')
     try:
         _main_inner(argv)
     except KeyboardInterrupt:

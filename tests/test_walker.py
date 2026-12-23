@@ -1,5 +1,6 @@
 """Tests for directory walking and file scanning."""
 
+import logging
 import os
 import shutil
 import subprocess
@@ -275,7 +276,7 @@ class TestStagedScanning:
         ok = mock.Mock(returncode=0, stdout=tmp_dir + '\n', stderr='')
 
         def run(args, **kwargs):
-            if args[:2] == ['git', 'rev-parse']:
+            if 'rev-parse' in args:
                 return ok
             if isinstance(failure, BaseException):
                 raise failure
@@ -1276,3 +1277,86 @@ class TestNonRegularFilesInWalk:
         os.mkfifo(fifo)
         with pytest.raises(OSError, match='not a regular file'):
             scan_file(fifo, config=Config(no_color=True))
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='shell scripts as git helpers')
+class TestGitConfigOfTheScannedRepository:
+    """The scanned repository's .git/config runs no program, and neither it nor the
+    user's own settings change what is found."""
+
+    _KEY = 'AKIA' + 'IOSFODNN7EXAMPLE'
+
+    def _git(self, repo, *args):
+        subprocess.run(
+            ['git', '-c', 'user.email=t@t', '-c', 'user.name=t', *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+
+    def _repo(self, tmp_path):
+        repo = tmp_path / 'repo'
+        (repo / 'svc').mkdir(parents=True)
+        self._git(repo, 'init', '-q')
+        (repo / 'svc' / 'app.py').write_text(f'aws_key = "{self._KEY}"\n')
+        (repo / '.gitattributes').write_text('*.py diff=x\n')
+        self._git(repo, 'add', '.')
+        self._git(repo, 'commit', '-qm', 'one')
+        (repo / 'svc' / 'app.py').write_text(f'# new\naws_key = "{self._KEY}"\n')
+        self._git(repo, 'add', '.')
+        return repo
+
+    def _scan(self, root):
+        config = Config(no_color=True)
+        staged, _ = scan_staged_files(str(root), config=config)
+        history = scan_git_history(str(root), config=config)
+        return [
+            [(f['file'].replace(str(root), ''), f['line']) for f in found]
+            for found in (staged, history)
+        ]
+
+    @pytest.mark.parametrize(
+        'setting',
+        ['core.fsmonitor', 'diff.x.textconv', 'diff.x.command', 'diff.external', 'gpg.program'],
+    )
+    def test_no_program_runs(self, tmp_path, setting):
+        repo = self._repo(tmp_path)
+        clean = self._scan(repo)
+        program = tmp_path / 'program.sh'
+        program.write_text(f'#!/bin/sh\ntouch {tmp_path / "ran"}\ncat "$1" 2>/dev/null\n')
+        program.chmod(0o755)
+        self._git(repo, 'config', setting, str(program))
+        self._git(repo, 'config', 'log.showSignature', 'true')
+        assert self._scan(repo) == clean
+        assert not (tmp_path / 'ran').exists()
+
+    @pytest.mark.parametrize(
+        'setting',
+        [
+            ('log.showRoot', 'false'),
+            ('diff.noprefix', 'true'),
+            ('diff.mnemonicPrefix', 'true'),
+            ('diff.srcPrefix', 'x/'),
+            ('diff.dstPrefix', 'y/'),
+            ('diff.relative', 'true'),
+            ('diff.submodule', 'diff'),
+            ('color.ui', 'always'),
+        ],
+        ids=lambda s: s[0],
+    )
+    @pytest.mark.parametrize('sub', ['', 'svc'])
+    def test_settings_change_nothing(self, tmp_path, setting, sub):
+        repo = self._repo(tmp_path)
+        clean = self._scan(repo / sub)
+        assert all(clean)
+        self._git(repo, 'config', *setting)
+        assert self._scan(repo / sub) == clean
+
+    def test_line_entry_that_hides_an_old_commit_is_counted(self, tmp_path, caplog):
+        repo = self._repo(tmp_path)
+        (repo / '.credactorignore').write_text('svc/app.py:1\n')
+        with caplog.at_level(logging.WARNING, logger='credactor'):
+            scan_git_history(
+                str(repo), config=Config(no_color=True), allowlist=AllowList(str(repo))
+            )
+        assert 'hid a finding on 1 line(s) of older commits' in caplog.text

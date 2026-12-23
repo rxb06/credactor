@@ -118,7 +118,7 @@ def print_report(
         print(_c(f'  FILE: {shown_rel}', 'bold', use_color=color), file=stream)
         if shown_rel != sanitize_for_display(rel):
             print(f'  Note: {_NAME_NOTE}.', file=stream)
-        print(f'  {"─" * 60}', file=stream)
+        print(f'  {"-" * 60}', file=stream)
         unsafe = short.get(filepath, set())
         holds: dict[str, bool] = {}  # by line text: findings on one line share it
         for finding in file_findings:

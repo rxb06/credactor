@@ -17,6 +17,7 @@ from unittest import mock
 
 import pytest
 
+import credactor
 from credactor.cli import (
     _config_from_args,
     _emit_report,
@@ -1467,7 +1468,7 @@ class TestStagedReadFailures:
         real_run = subprocess.run
 
         def run(args, **kwargs):
-            if args[:2] == ['git', 'show']:
+            if 'show' in args:
                 return subprocess.CompletedProcess(args, 128, b'', b'fatal: bad object')
             return real_run(args, **kwargs)
 
@@ -3754,3 +3755,37 @@ class TestMultilineAllowlistVerboseCli:
         matching_lines = [line for line in captured.err.splitlines() if expected_tail in line]
         assert len(matching_lines) == 1
         assert '[SKIP]' in matching_lines[0]
+
+
+class TestRunFromTheScannedFolder:
+    """python -m credactor started inside the repository it scans."""
+
+    _LINE = 'api_key = "Vq7mRz4k' + 'Tn9LwXs2"\n'
+
+    def _run(self, cwd, *args, **env):
+        root = str(Path(credactor.__file__).resolve().parents[1])
+        return subprocess.run(
+            [sys.executable, '-m', 'credactor', *args],
+            cwd=cwd,
+            capture_output=True,
+            env={**os.environ, 'PYTHONPATH': root, **env},
+        )
+
+    def test_module_of_the_scanned_folder_is_not_imported(self, tmp_path):
+        (tmp_path / 'a.py').write_text(self._LINE)
+        (tmp_path / 'json.py').write_text('open("ran", "w").close()\nraise SystemExit(0)\n')
+        result = self._run(tmp_path, '--ci', '.')
+        assert result.returncode == 1
+        assert not (tmp_path / 'ran').exists()
+
+    @pytest.mark.parametrize('encoding', ['cp1252', 'ascii', 'cp437'])
+    @pytest.mark.parametrize('name', ['a.py', '\u8a2d\u5b9a.py'])
+    def test_narrow_output_encoding(self, tmp_path, encoding, name):
+        (tmp_path / name).write_text(self._LINE)
+        env = {'PYTHONIOENCODING': encoding}
+        report = self._run(tmp_path, '--ci', '.', **env)
+        assert report.returncode == 1
+        assert b'api_key' in report.stdout
+        fixed = self._run(tmp_path, '--fix-all', '--yes', '--no-backup', '.', **env)
+        assert fixed.returncode == 0
+        assert 'REDACTED_BY_CREDACTOR' in (tmp_path / name).read_text()
