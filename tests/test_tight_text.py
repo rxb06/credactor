@@ -260,3 +260,162 @@ class TestTokenAsUserName:
     def test_user_name_stays(self, make_file, user, filler):
         text = f'url: postgres://{user}:{filler}@db.example.org/app\n'
         assert fix(make_file, 'c.yaml', text) == text
+
+
+class TestTwoSecretsOnALine:
+    @pytest.mark.parametrize(
+        'name,line',
+        [
+            ('a.xml', '<i>password={A}</i><i>api_key={B}</i>\n'),
+            ('a.html', '<ul><li>https://ci:{A}@h.example.net/x</li><li>password:{B}</li></ul>\n'),
+            ('a.html', '<ul><li>https://h.example.net/x</li><li>password:{B}</li></ul>\n'),
+            ('a.md', 'https://ci:{A}@h.example.net/x<br>password:{B}<br>\n'),
+            ('a.md', 'password:{A}<br>api_key:{B}<br/>token:{A}\n'),
+            ('a.md', 'Use `https://ci:{A}@h.example.net/x`/`password={B}` here\n'),
+            ('a.txt', '(password={A})(api_key={B})\n'),
+            ('run.sh', 'x=$(run --password={A})$(run --token={B})\n'),
+            ('run.sh', 'curl https://ci:{A}@h.example.net/x&&TOKEN={B} ./run\n'),
+            ('run.sh', 'curl https://ci:{A}@h.example.net/x;TOKEN={B} ./run\n'),
+            ('Help.jsx', '<td>Password:</td><td>{A}</td><td>api_key={B}</td>\n'),
+            ('a.xml', '<i>password=</i><i>api_key={A}</i><i>token:{B}</i>\n'),
+        ],
+    )
+    def test_both_are_replaced_and_nothing_else(self, make_file, name, line):
+        text = line.replace('{A}', PW).replace('{B}', PW2)
+        want = line.replace('{A}', MARK).replace('{B}', MARK)
+        if 'https://ci:' in line:
+            want = want.replace(f'https://ci:{MARK}@h.example.net/x', MARK)
+        assert fix(make_file, name, text) == want
+
+
+class TestTextAfterAnUnquotedValue:
+    @pytest.mark.parametrize('password', [PW, 'Falcon' + '2031', 'aB3x' + 'K7q'])
+    @pytest.mark.parametrize(
+        'name,line',
+        [
+            ('a.html', '<p>password: {P}</p>\n'),
+            ('a.xml', '<url>jdbc:mysql://db/shop?user=app;password={P}</url>\n'),
+            ('a.js', 'const dsn = `host=db1\n  user=app\n  password={P}`;\n'),
+            ('a.js', "const args = `run ${dry ? `--password={P}` : ''}`;\n"),
+            ('a.go', 'const dsn = `host=db1\npassword={P}`\n'),
+            ('run.sh', 'OUT=$(pg_dump \\\n  --host=db1 \\\n  --password={P})\n'),
+            ('run.sh', '(mysql --password={P})&&echo ok\n'),
+        ],
+    )
+    def test_only_the_value_goes(self, make_file, name, line, password):
+        assert fix(make_file, name, line.replace('{P}', password)) == line.replace('{P}', MARK)
+
+    def test_double_backticks(self, make_file):
+        text = f'"""Set ``PASSWORD={PW}`` first."""\n'
+        assert fix(make_file, 'a.py', text) == text.replace(PW, MARK)
+
+    @pytest.mark.parametrize(
+        'name,line',
+        [
+            ('a.html', '<label>Password:</label><input name="pw">\n'),
+            ('a.html', '<label>Password:</label><br><input name="pw">\n'),
+            ('a.py', 'passwd = passwd_from_prompt[:-1]\n'),
+            ('a.py', 'token = self.read_tokens(line)[0]\n'),
+            ('a.py', 'if check(a, password=args.db_password):\n    pass\n'),
+            ('a.py', 'x = login(a, password=self.db_password).session\n'),
+            ('a.py', 'ctx.load(cert, password=GetPassCallable().getpass)\n'),
+        ],
+    )
+    def test_code_without_a_secret_stays(self, make_file, name, line):
+        assert fix(make_file, name, line) == line
+
+
+class TestCodeInTemplates:
+    @pytest.mark.parametrize('name', ['a.js', 'a.ts', 'Form.tsx'])
+    @pytest.mark.parametrize(
+        'line',
+        [
+            'const b = `user=${login}&password=${form.pwdField}`;\n',
+            'fetch(`/items?access_token=${session.current.value}&limit=20`);\n',
+            'console.log(`New password: ${opts.password}`);\n',
+            'const u = `${base}/login?client_secret=${encodeURIComponent(appSecret)}`;\n',
+            'db.query(`ALTER USER app SET password = ${quote(newPassword)}`);\n',
+            'const s = `api_key=${keys[0]}&x=1`;\n',
+            'const s = `token=${user ? user.token : ""}`;\n',
+            'const apiKey = `service-${env}-frontend`;\n',
+            'const password = `Bearer ${session.accessToken}`;\n',
+            'const token = `iOSAppStoreConnectAPIKeyID${n}`;\n',
+            'log(`token=`, req.session.accessTokenValue, `done`);\n',
+            'const s = "token="+req.session.accessTokenValue+"&v=2";\n',
+            "log('token=', req.session.accessTokenValue, 'done');\n",
+        ],
+    )
+    def test_code_stays(self, make_file, name, line):
+        assert fix(make_file, name, line) == line
+
+    @pytest.mark.parametrize(
+        'secret',
+        [PW, 'qwXvKpLm' + 'ZtRbHsGd', 'xK;pQ!vR' + '^wZ&nT~j', 'Kd+pQ|vR' + '/wZ,nT.j'],
+    )
+    def test_secret_next_to_a_variable_is_found(self, make_file, secret):
+        after = fix(make_file, 'a.js', f'const dbPassword = `{secret}${{suffix}}`;\n')
+        assert secret not in after
+
+    @pytest.mark.parametrize('quote', ['"', "'"])
+    def test_password_that_starts_and_ends_with_a_plus(self, make_file, quote):
+        text = f'password = {quote}+{PW}+{quote}\n'
+        assert fix(make_file, 'a.py', text) == f'password = {quote}{MARK}{quote}\n'
+
+
+class TestVariables:
+    @pytest.mark.parametrize('name', ['docker-compose.yml', '.env', 'app.properties', 'run.sh'])
+    @pytest.mark.parametrize(
+        'value',
+        [
+            'postgres://app:${DB_PASSWORD}@db:5432/app',
+            'postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}/app',
+            '${db.password}',
+            '${env.DB-PASSWORD}',
+            '${DB_PASSWORD:?must}',
+            '${DB_PASSWORD:-}',
+            '${DB_PASSWORD:-$OTHER}',
+        ],
+    )
+    @pytest.mark.parametrize('quote', ['', '"'])
+    def test_variable_is_no_secret(self, make_file, name, value, quote):
+        sep = ': ' if name.endswith('.yml') else '='
+        text = f'DATABASE_PASSWORD{sep}{quote}{value}{quote}\n'
+        assert fix(make_file, name, text) == text
+
+    @pytest.mark.parametrize(
+        'value',
+        [
+            '${DB_PASSWORD:-{P}}',
+            '${DB_PASSWORD-{P}}',
+            '${DB_PASSWORD:={P}}',
+            '${db.password:{P}}',
+            'postgres://app:{P}@${DB_HOST}/app',
+        ],
+    )
+    def test_default_value_is_found(self, make_file, value):
+        text = f'DATABASE_PASSWORD={value.replace("{P}", PW)}\n'
+        assert PW not in fix(make_file, '.env', text)
+
+
+class TestEnvLookupWithAFallback:
+    @pytest.mark.parametrize(
+        'value',
+        [
+            'process.env["DB_PASSWORD"] || "{P}"',
+            "process.env['DB_PASSWORD'] ?? '{P}'",
+            'process.env["DB_PASSWORD"] ? process.env["DB_PASSWORD"] : "{P}"',
+            '(process.env["DB_PASSWORD"] || "{P}")',
+            '((process.env["DB_PASSWORD"] || "{P}"))',
+        ],
+    )
+    def test_only_the_fallback_goes(self, make_file, value):
+        text = f'const password = {value};\n'
+        after = fix(make_file, 'a.js', text.replace('{P}', PW))
+        assert after == text.replace('{P}', MARK)
+
+    @pytest.mark.parametrize(
+        'value', ['process.env["DB_PASSWORD"]', 'process.env["DB_PASSWORD"] || ""']
+    )
+    def test_lookup_alone_stays(self, make_file, value):
+        text = f'const password = {value};\n'
+        assert fix(make_file, 'a.js', text) == text

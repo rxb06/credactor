@@ -14,6 +14,7 @@ import stat
 import string
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import NamedTuple
 
 from ._log import logger
 from .config import DEFAULT_REPLACEMENT, ENTROPY_DEFAULT, MIN_LEN_DEFAULT, Config
@@ -906,16 +907,37 @@ def _scan_xml_attrs(
     return candidates
 
 
-def _is_template_code(val: str, filepath: str, min_len: int) -> bool:
-    """Whether a JS template literal is code around inserted ``${...}`` parts.
-    It holds a secret only when a piece of its fixed text with a digit in it
-    passes the entropy floor."""
+def _is_random_text(word: str) -> bool:
+    """Whether *word* has no digit but reads as random: capitals and small letters
+    that are not made of words or names. Letters alone need more length than letters
+    with other signs."""
+    if len(word) < (16 if word.isalpha() else 10) or word.islower() or word.isupper():
+        return False
+    words = sum(len(w) for w in re.findall(r'[A-Za-z][a-z]{2,}', word))
+    # iOSAppStoreConnectAPIKeyID has 18 letters of 26 in words.
+    share = 0.65 if word.isalpha() else 0.5
+    return words < len(word) * share and entropy(word) >= PASSWORD_ENTROPY_FLOOR
+
+
+def _is_template_code(val: str, filepath: str, min_len: int, var: str) -> bool:
+    """Whether a JS template literal is code around inserted ``${...}`` parts. It
+    holds a secret only when a piece of its fixed text passes the entropy floor and
+    has a digit in it or reads as random."""
     if '${' not in val or _clean_ext(filepath) not in _BACKTICK_ESCAPE_EXTS:
         return False
-    fixed = re.sub(r'\$\{[^}]*\}', ' ', val)
-    return not any(
+    # Up to the last '}': looking for one after every '${' would take time with the
+    # square of the length.
+    end = val.rfind('}') + 1
+    fixed = re.sub(r'\$\{[^}]*\}', ' ', val[:end]) + val[end:]
+    pieces = re.split(r'[^A-Za-z0-9!@#$%^&*+=_-]+', fixed)
+    random = [w for w in pieces if w.isalpha() and _is_random_text(w)]
+    if _is_password_family(var) and '://' not in fixed and not fixed.lstrip().startswith('/'):
+        words = fixed.split()  # a password can hold any sign
+        pieces += words
+        random += [w for w in words if _is_random_text(w)]
+    return not random and not any(
         len(w) >= min_len and any(c.isdigit() for c in w) and entropy(w) >= PASSWORD_ENTROPY_FLOOR
-        for w in re.split(r'[^A-Za-z0-9!@#$%^&*+=_-]+', fixed)
+        for w in pieces
     )
 
 
@@ -999,6 +1021,11 @@ def _rest_is_plain(
     return not any(_is_secret_piece(p, key, accept, pair) for p in _REST_PIECE_RE.findall(rest))
 
 
+_BETWEEN_STRINGS_RE = re.compile(r'\s*[+,].*[+,]\s*')
+# ${NAME:?text}, ${NAME:-} and ${NAME:-$OTHER}. An unquoted value ends before the '}'.
+_VARIABLE_WITHOUT_SECRET_RE = re.compile(r'\$\{\w+(?::?[-=](?:\$\w+|\$\{\w+\}?)?|:?\?[^}]*)\}?')
+
+
 def _evaluate_assignment_candidate(
     var: str,
     val: str,
@@ -1025,12 +1052,21 @@ def _evaluate_assignment_candidate(
     if any(low_var.endswith(s) for s in _HASH_VAR_SUFFIXES):
         return None
     opening = full_line[val_start - 1 : val_start]
-    # "token=" + f(x) + "&v=2": the text between two strings is code.
-    if opening in ('"', "'", '`') and re.match(r'\s+\+\s', val):
+    # "token=" + f(x) + "&v=2" and log("token=", x, "done"): the text between two
+    # strings is code, when the quote in front of it closes a string.
+    if opening in ('"', "'", '`') and (
+        re.match(r'\s+\+\s', val)
+        or (
+            _BETWEEN_STRINGS_RE.fullmatch(val)
+            and full_line.count(opening, 0, val_start - 1) % 2 == 1
+        )
+    ):
         return None
-    if opening == '`' and _is_template_code(val, filepath, min_len):
+    if opening == '`' and _is_template_code(val, filepath, min_len, var):
         return None
     val_stripped = val.strip()
+    if _VARIABLE_WITHOUT_SECRET_RE.fullmatch(val_stripped):
+        return None
     # H7: a password-family variable gets a lower entropy floor so memorable
     # weak passwords (e.g. "Summer2024!") are not silently dropped.
     floor = (
@@ -1081,13 +1117,24 @@ def _evaluate_assignment_candidate(
     )
 
 
+class _Assignment(NamedTuple):
+    """An assigned value in [start:end] of the line, and code or markup after it, which
+    the pattern took as well, in [end:stop]. *end* is *start* where no value is."""
+
+    var: str
+    quote: str
+    start: int
+    end: int
+    stop: int
+
+
 def _iter_assignments(
-    scan_text: str, filepath: str, lineno: int, pos: int, stop: int
-) -> Iterator[re.Match[str]]:
-    """Yield ASSIGNMENT_RE matches between *pos* and *stop*. A backtick string
-    under a plain name, and a shell command in backticks, is not a value
-    itself, but the text in it can assign one: the search goes on inside it,
-    up to its closing backtick, and then after it."""
+    scan_text: str, full_line: str, filepath: str, lineno: int, pos: int, stop: int
+) -> Iterator[_Assignment]:
+    """Yield the assignments between *pos* and *stop*. A backtick string under a plain
+    name, and a shell command in backticks, is not a value itself, but the text in
+    it can assign one: the search goes on inside it, up to its closing backtick,
+    and then after it. It also goes on in the text after an unquoted value."""
     end = stop
     while True:
         match = ASSIGNMENT_RE.search(scan_text, pos, end)
@@ -1096,32 +1143,132 @@ def _iter_assignments(
                 return
             pos, end = end, stop
             continue
-        if match.group('q') == '`':
-            command = _is_backtick_command(match.group('val_q'), scan_text, filepath)
-            if command:
-                logger.debug('%s:%d shell command substitution is not a value', filepath, lineno)
-            if command or not CRED_VAR_PATTERNS.search(match.group('var')):
-                pos, end = match.span('val_q')
-                continue
-        yield match
-        pos = match.end()
+        var, quote = match.group('var'), match.group('q') or ''
+        if quote:
+            if quote == '`':
+                command = _is_backtick_command(match.group('val_q'), scan_text, filepath)
+                if command:
+                    logger.debug(
+                        '%s:%d shell command substitution is not a value', filepath, lineno
+                    )
+                if command or not CRED_VAR_PATTERNS.search(var):
+                    pos, end = match.span('val_q')
+                    continue
+            pos = match.end()
+            start, val_end = match.span('val_q')
+            yield _Assignment(var, quote, start, val_end, val_end)
+            continue
+        found = _unquoted_value(match, scan_text, full_line, filepath)
+        yield found
+        if CRED_VAR_PATTERNS.search(var):
+            pos = max(found.end, match.start('val_u') + 1)
+        else:
+            # url: https://host/x</li><li>password: ...
+            more = _MARKUP_RE.search(scan_text, match.start('val_u') + 1, match.end())
+            pos = more.start() if more else match.end()
 
 
-# A complete closing tag, and what may follow the ')' that ends a call.
-_END_TAG_RE = re.compile(r'</[A-Za-z][\w:.-]*>')
-_AFTER_CALL_RE = re.compile(r'\)*(?:\.[A-Za-z_][\w.]*\(.*)?\Z')
+_MARKUP_RE = re.compile(r'[<>`)|]|&&')
+_LEADING_TAGS_RE = re.compile(r'(?:</?[A-Za-z][^<>]{0,256}>)+')
+_AFTER_TAGS_RE = re.compile(r"""[^\s#;,\]}"'`<][^\s#;,\]}"'<]*""")
+_NEXT_NAME_RE = re.compile(r"""["']?(?P<name>[\w.-]{1,128})["']?\s*[:=]""")
+_AFTER_BRACE_RE = re.compile(r"""\}[^\s#;,\]}"']*""")
+# A dash only after a dot (${env.DB-PASSWORD}): ${NAME-text} has a default value.
+_OPEN_VARIABLE_RE = re.compile(r'\$\{[A-Za-z_]\w{0,128}(?:\.[\w-]{1,128}){0,8}')
+# ${user.password, ${encode(x) and ${keys[0]: code that a template inserts.
+_INSERTED_CODE_RE = re.compile(r'\$\{\s*!?[A-Za-z_$][\w$]*(?:\?\.|[.(\[])[^}:]*')
+# process.env['X'] || 'secret': the value is the text after the lookup.
+_ENV_FALLBACK_RE = re.compile(
+    r'\({0,4}process\.env\[[^\]\n]{1,130}\][^|?;,\n]{0,40}(?:\|\||\?\?|\?[^:\n]{0,130}:)\s{0,8}'
+    r'(?P<q>["\'`])(?P<val>(?:(?!(?P=q)).)+)(?P=q)'
+)
+_CODE_EXTS = frozenset(
+    {'.py', '.js', '.jsx', '.ts', '.tsx', '.go', '.java', '.kt', '.rb', '.php', '.cs', '.swift'}
+)
 
 
-def _code_after(val: str, scan_text: str, val_start: int) -> int:
-    """Where the code after an unquoted value begins in *val*, or 0 if it holds
-    none: the backtick that closes the string around it, a closing tag, or the
-    ')' of a '(' opened before it, as in $(cmd --password=x)."""
+def _unquoted_value(
+    match: re.Match[str], scan_text: str, full_line: str, filepath: str
+) -> _Assignment:
+    """The value of an unquoted assignment. The pattern takes everything up to a
+    space, a quote or a closing sign, so what stands in front of the value (tags) and
+    behind it (see ``_code_after``) is told apart here."""
+    var = match.group('var')
+    start, stop = match.span('val_u')
+    if fallback := _ENV_FALLBACK_RE.match(scan_text, start):
+        start, stop = fallback.span('val')
+        return _Assignment(var, fallback.group('q'), start, stop, stop)
+    if tags := _LEADING_TAGS_RE.match(scan_text, start):
+        # Password:</label><input ...> has no value. A table can hold it in the next
+        # cell, unless that one starts with a name of its own.
+        start = tags.end()
+        rest = _AFTER_TAGS_RE.match(scan_text, start)
+        name = _NEXT_NAME_RE.match(scan_text, start)
+        if rest is None or (name and CRED_VAR_PATTERNS.search(name.group('name'))):
+            return _Assignment(var, '', start, start, start)
+        stop = rest.end()
+    # postgres://app:${DB_PASSWORD}@db and ${db.password} go on after the '}'.
+    while (at := scan_text.rfind('${', start, stop)) >= 0:
+        rest = _AFTER_BRACE_RE.match(scan_text, stop)
+        if rest is None or not _OPEN_VARIABLE_RE.fullmatch(scan_text, at, stop):
+            break
+        stop = rest.end()
+    if (
+        stop == len(scan_text) < len(full_line)
+        and full_line[stop - 1] != '}'
+        and (tail := _UNQUOTED_VAL_TAIL_RE.match(full_line, stop))
+    ):
+        # The value runs past the part of a long line that is searched.
+        stop = tail.end()
+    val = full_line[start:stop]
+    ext = _clean_ext(filepath)
+    commented = re.search(r'#|//', scan_text[:start]) is not None
+    inserted = (
+        (ext in _BACKTICK_ESCAPE_EXTS or scan_text.count('`', 0, start) % 2 == 1)
+        and _INSERTED_CODE_RE.fullmatch(val) is not None
+        and '}' in full_line[stop : stop + 1024]
+    )
+    # name = name[:-1]
+    indexed = (
+        (ext in _CODE_EXTS and not commented)
+        and val.count('[') > val.count(']')
+        and full_line[stop : stop + 1] == ']'
+    )
+    if inserted or indexed:
+        return _Assignment(var, '', start, start, stop)
+    end = start + (_code_after(val, scan_text, start, ext, commented=commented) or len(val))
+    if end == stop and scan_text[stop : stop + 1] == '`':
+        stop += 1  # the search stopped in front of the closing backtick
+    return _Assignment(var, '', start, end, stop)
+
+
+# Tags that end the text in front of them, and what may follow the ')' of a call.
+_END_TAG_RE = re.compile(
+    r'</[A-Za-z][\w:.-]*>|<(?:br|hr|li|p|td|th|tr|div|span)(?:/?>|\Z)', re.IGNORECASE
+)
+_AFTER_CALL_RE = re.compile(r'\)*(?:(?:\.[A-Za-z_]|\$?\(|\[|:|&&|\|\|).*)?\Z')
+_CLOSING_BACKTICK_RE = re.compile(r'`[)\];,}.]*\Z')
+
+
+def _code_after(val: str, scan_text: str, start: int, ext: str, *, commented: bool) -> int:
+    """Where the code after an unquoted value begins in *val*, or 0 if it holds none:
+    the backtick that closes the string around it, a tag, or the ')' of a '(' opened
+    before it, as in $(cmd --password=x). In source code the string or the '(' can
+    be opened on another line."""
     ends = []
-    if '`' in val and (scan_text[val_start - 1] == '`' or scan_text.count('`', 0, val_start) % 2):
-        ends.append(val.index('`'))
+    if (tick := val.find('`')) >= 0 and (
+        scan_text[start - 1] == '`'
+        or scan_text.count('`', 0, start) % 2
+        or (val.startswith('``', tick) and scan_text.count('``', 0, start) % 2)
+        or (ext in _BACKTICK_STRING_EXTS and _CLOSING_BACKTICK_RE.match(val, tick))
+    ):
+        ends.append(tick)
     if tag := _END_TAG_RE.search(val):
         ends.append(tag.start())
-    if ')' in val and scan_text.count('(', 0, val_start) > scan_text.count(')', 0, val_start):
+    if ')' in val and (
+        scan_text.count('(', 0, start) > scan_text.count(')', 0, start)
+        or (not commented and (ext in _CODE_EXTS or ext in _SHELL_EXTS))
+    ):
         depth = 0
         for i, ch in enumerate(val):
             depth += (ch == '(') - (ch == ')')
@@ -1152,39 +1299,13 @@ def _scan_assignments(
     emitted_spans: set[tuple[int, int]] = set()
     scan_len = len(scan_text)
     full_len = len(full_line)
-    # A credential-named backtick string that gives no finding is searched too.
-    ranges = [(0, scan_len)]
-    for match in (m for r in ranges for m in _iter_assignments(scan_text, filepath, lineno, *r)):
-        var = match.group('var')
-        # #13 fix: use the correct capture group (quoted vs unquoted)
-        grp = 'val_q' if match.group('val_q') else 'val_u'
-        val_start = match.start(grp)
-        if val_start >= _MAX_LINE_LENGTH:
-            continue
-        val = match.group(grp) or ''
-        val_end = match.end(grp)
-        if grp == 'val_u' and capped and val_end == scan_len < full_len and not val.endswith('}'):
-            ext_m = _UNQUOTED_VAL_TAIL_RE.match(full_line, val_end)
-            if ext_m is not None:
-                val_end = ext_m.end()
-                val = full_line[val_start:val_end]
-                # The closing backtick of a literal that runs past the cap is
-                # code, not part of the value.
-                tick = val.find('`') if scan_text[val_start - 1] == '`' else -1
-                if tick > 0:
-                    val_end = val_start + tick
-                    val = val[:tick]
 
-        code = _code_after(val, scan_text, val_start) if grp == 'val_u' else 0
-        if code >= min_len:
-            val_end = val_start + code
-            val = val[:code]
-
-        cand = _evaluate_assignment_candidate(
+    def judge(var: str, start: int, end: int) -> tuple[int, int, Finding] | None:
+        return _evaluate_assignment_candidate(
             var,
-            val,
-            val_start,
-            val_end,
+            full_line[start:end],
+            start,
+            end,
             full_line=full_line,
             capped=capped,
             filepath=filepath,
@@ -1197,20 +1318,40 @@ def _scan_assignments(
             accept_part=accept_part,
             logged_allowlist_lines=logged_allowlist_lines,
         )
-        if cand is not None:
-            if 0 < code < min_len and full_line.find(val[:code]) == val_start:
-                # Too short without the code after it, but reported all the
-                # same: replace the value alone.
+
+    # A credential-named backtick string that gives no finding is searched too.
+    ranges = [(0, scan_len)]
+    for found in (
+        a for r in ranges for a in _iter_assignments(scan_text, full_line, filepath, lineno, *r)
+    ):
+        var, quote, start, end, stop = found
+        if start >= _MAX_LINE_LENGTH or start == end:
+            continue
+        if end < stop and _FUNC_CALL_RE.match(full_line[start:stop]):
+            continue  # f(password=Reader().read)
+        cand = judge(var, start, end)
+        if cand is None and end < stop:
+            # The value alone is too short or below the entropy floor. It is taken all
+            # the same when it would have passed with the text after it.
+            value = full_line[start:end].strip()
+            weak = end - start < min_len or any(c.isdigit() for c in value)
+            if (
+                weak
+                and accept_part(value, var, weak=True)
+                and not _rest_is_plain(value, var, config, accept_part)
+            ):
+                cand = judge(var, start, stop)
+            if cand is not None and full_line.find(value) == start:
                 finding = cand[2]
-                finding['full_value'] = val[:code]
-                finding['value_preview'] = preview(val[:code])
+                finding['full_value'] = value
+                finding['value_preview'] = preview(value)
                 finding['no_sweep'] = True
-                val_end = val_start + code
-                cand = (val_start, val_end, finding)
-            emitted_spans.add((val_start, val_end))
+                cand = (start, end, finding)
+        if cand is not None:
+            emitted_spans.add(cand[:2])
             candidates.append(cand)
-        elif match.group('q') == '`':
-            ranges.append(match.span('val_q'))
+        elif quote == '`':
+            ranges.append((start, end))
 
     if capped and full_len > scan_len:
         for q in ('"', "'"):
@@ -1598,15 +1739,16 @@ def _trim_conn_tail(url: str, before: str = '', filepath: str = '') -> str:
             argument = before.endswith(' ') and opener not in ('"', '=', '`')
             stop = not in_value or command or opener == '<' or argument
             stop = stop and not (in_value and _MORE_QUERY_RE.match(url, i))
-        elif ch in ',;|&' and 0 <= path < i:
-            # A command or a plain URL comes next (curl https://.../job|sh), unless
-            # what follows can still belong to this URL or hold a secret.
+        elif ch in ',;|&':
             pipe = ch == '|' or url.startswith('&&', i)
-            if in_value:
-                stop = ch == closer or (command and pipe)
-                stop = stop or (i > last_sign and _NEXT_URL_RE.match(url, i) is not None)
+            if command and (pipe or ch == ';'):
+                stop = True
+            elif in_value:
+                stop = ch == closer or (i > last_sign and _NEXT_URL_RE.match(url, i) is not None)
             else:
-                stop = i > last_sign and (pipe or ch == ',')
+                # Text or a plain URL comes next, unless what follows can still belong
+                # to this URL (the hosts of a list) or hold a secret.
+                stop = 0 <= path < i and i > last_sign and (pipe or ch == ',')
         if stop:
             break
         if ch in '([{':

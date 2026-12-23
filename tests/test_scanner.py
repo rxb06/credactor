@@ -3767,10 +3767,10 @@ class TestRedactedValuesAreNotReportedAgain:
         assert len(scan_line(1, line, 'a.js', config=Config())) == 1
 
     def test_fallback_of_an_env_lookup_is_found(self):
-        line = 'const password = process.env["X"] || "Vq7mRz4k' + 'Tn9LwXs2";\n'
-        plain = line.replace('["X"]', '.X')
-        found = [len(scan_line(1, text, 'a.js', config=Config())) for text in (line, plain)]
-        assert found[0] == found[1]
+        secret = 'Vq7mRz4k' + 'Tn9LwXs2'
+        line = f'const password = process.env["X"] || "{secret}";\n'
+        found = scan_line(1, line, 'a.js', config=Config())
+        assert [f['full_value'] for f in found] == [secret]
 
 
 class TestCommentedUrlWithToken:
