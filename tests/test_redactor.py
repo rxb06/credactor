@@ -6688,3 +6688,96 @@ class TestCommentedUrlInABlock:
         for secret in (_PW, _WEAK, _GITHUB, _SHOPIFY):
             url = url.replace(secret, _MARK)
         assert after == text.format(url)
+
+
+class TestCodeAfterAnUnquotedValue:
+    @pytest.mark.parametrize('pw', [_PW, 'Falcon' + '1', 'db_password', 'Vq7(mRz)4kTn9LwXs2'])
+    @pytest.mark.parametrize(
+        ('name', 'text'),
+        [
+            ('a.sh', 'OUT=$(mysql --password={})\n'),
+            ('a.sh', '(export DB_PASSWORD={})\n'),
+            ('a.sh', 'OUT=$(curl $(cmd --password={}))\n'),
+            ('a.py', 'c = connect(host, password={})\n'),
+            ('a.py', 'login(password={}).start(1)\n'),
+            ('a.html', '<p>password={}</p><b>keep</b>\n'),
+            ('a.xml', '<note>token: {}</note>\n'),
+        ],
+    )
+    def test_code_stays(self, make_file, name, text, pw):
+        after = _fixed(make_file, name, text.format(pw))
+        assert after in (text.format(_MARK), text.format(pw))
+        if pw == _PW:
+            assert after == text.format(_MARK)
+
+    @pytest.mark.parametrize('line', ['password=Vq7mRz4k)Tn9LwXs2', '(password=Vq7mRz4k)Tn9LwXs2'])
+    def test_bracket_inside_a_password_goes_with_it(self, make_file, line):
+        assert 'Tn9LwXs2' not in _fixed(make_file, 'a.txt', line + '\n')
+
+
+class TestQuerySecretWithTheSamePasswordEarlier:
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    @pytest.mark.parametrize('pw', ['Fa' + '229', _WEAK, _PW])
+    def test_all_three_go(self, make_file, pw, mode):
+        text = (
+            f'urls = ["amqp://app:{pw}@mq/x", '
+            f'"https://{_GITHUB}:{pw}@api.example.com/x?client_secret={_PW[::-1]}"]\n'
+        )
+        after = _fixed(make_file, 'a.py', text, replace_mode=mode)
+        for secret in (pw, _GITHUB, _PW[::-1]):
+            assert secret not in after
+
+
+@pytest.mark.skipif(shutil.which('bash') is None or os.name == 'nt', reason='needs bash')
+class TestEnvModeInShellScripts:
+    """The rewritten script prints the variable where it printed the secret, or
+    holds the sentinel where a variable would not expand."""
+
+    _VALUE = 'a b$c"d'
+
+    def _run(self, path, env):
+        return subprocess.run(
+            ['bash', path], capture_output=True, text=True, check=True, env={**os.environ, **env}
+        ).stdout
+
+    @pytest.mark.parametrize(
+        'script',
+        [
+            "cat <<EOF\npassword = '{}'\nEOF\n",
+            "cat <<-EOF\n\tpassword = '{}'\n\tEOF\necho done\n",
+            "cat <<EOF | cat\npassword = '{}'\nEOF\n",
+            "printf '%s\\n' \"line\npassword = '{}'\nend\"\n",
+            "password='{}'\nprintf '%s\\n' \"$password\"\n",
+            'password="{}"\nprintf \'%s\\n\' "$password"\n',
+            "# don't stop\npassword='{}'\nprintf '%s\\n' \"$password\"\n",
+            'OUT="$(\n  password=\'{}\'; printf \'%s\' "$password"\n)"\nprintf \'%s\\n\' "$OUT"\n',
+            'X="a\nb"; password=\'{}\'; printf \'%s\\n\' "$X$password"\n',
+            'cat <<< "x"\npassword=\'{}\'\nprintf \'%s\\n\' "$password"\n',
+            "n=$((1 << 3))\npassword='{}'\nprintf '%s\\n' \"$n$password\"\n",
+            "cat <<EOF\nx ' y\nEOF\npassword='{}'\nprintf '%s\\n' \"$password\"\n",
+        ],
+    )
+    def test_variable_expands(self, make_file, script):
+        path = make_file('a.sh', script.format(_PW))
+        before = self._run(path, {})
+        config = Config(no_backup=True, replace_mode='env')
+        batch_replace_in_file(path, scan_file(path, config=config), config)
+        assert '${PASSWORD}' in Path(path).read_text()
+        assert self._run(path, {'PASSWORD': self._VALUE}) == before.replace(_PW, self._VALUE)
+
+    @pytest.mark.parametrize(
+        'script',
+        [
+            "cat <<'EOF'\npassword = '{}'\nEOF\n",
+            "cat <<\\EOF\npassword = '{}'\nEOF\n",
+            "printf '%s\\n' 'line\npassword = \"{}\"\nend'\n",
+        ],
+    )
+    def test_text_that_does_not_expand_gets_the_sentinel(self, make_file, script):
+        after = _fixed(make_file, 'a.sh', script.format(_PW), replace_mode='env')
+        assert after == script.format(_MARK)
+
+    def test_quote_that_never_closes_changes_nothing_below(self, make_file):
+        script = "echo it's\npassword='{}'\n"
+        after = _fixed(make_file, 'a.sh', script.format(_PW), replace_mode='env')
+        assert after == 'echo it\'s\npassword="${PASSWORD}"\n'

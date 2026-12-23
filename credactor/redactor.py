@@ -267,21 +267,99 @@ def _single_quote_span(line: str, pos: int) -> tuple[int, int] | None:
     return None
 
 
-def _replace_env_in_shell(original: str, value: str, replacement: str, at: int) -> str:
+_HEREDOC_RE = re.compile(r"""<<(-?)[ \t]*(\\?)(['"]?)([A-Za-z_]\w*)\3""")
+
+
+def _shell_multiline_states(lines: list[str]) -> list[str]:
+    """For each line of a shell script, what it starts inside of: '"' or "'" for a
+    quoted string opened on a line above, 'text' for a heredoc in which variables
+    expand, 'raw' for one with a quoted end word, or '' for plain code. All are ''
+    when a string or a heredoc never ends: the script was then not read right."""
+    states: list[str] = []
+    stack: list[str] = []  # open quotes and '$(' groups, innermost last
+    end_word, strip_tabs, expands = '', False, True
+    waiting: tuple[str, bool, bool] | None = None
+    for line in lines:
+        if end_word:
+            text = line.rstrip('\r\n')
+            states.append('text' if expands else 'raw')
+            if (text.lstrip('\t') if strip_tabs else text) == end_word:
+                end_word = ''
+            continue
+        states.append(stack[-1] if stack and stack[-1] != ')' else '')
+        i = 0
+        while i < len(line):
+            ch, top = line[i], stack[-1] if stack else ''
+            step = 1
+            if top == "'":
+                if ch == "'":
+                    stack.pop()
+            elif ch == '\\':
+                step = 2
+            elif line.startswith('$(', i):
+                stack.append(')')
+                step = 2
+            elif ch == '"':
+                if top == '"':
+                    stack.pop()
+                else:
+                    stack.append('"')
+            elif top == '"':
+                pass
+            elif ch == "'":
+                stack.append("'")
+            elif ch == '(' and top == ')':
+                stack.append(')')
+            elif ch == ')' and top == ')':
+                stack.pop()
+            elif ch == '#' and (i == 0 or line[i - 1] in ' \t;&|('):
+                break
+            elif line.startswith('<<<', i):
+                step = 3
+            elif ch == '<' and (m := _HEREDOC_RE.match(line, i)):
+                waiting = (m.group(4), bool(m.group(1)), not (m.group(2) or m.group(3)))
+                step = m.end() - i
+            i += step
+        if waiting is not None:
+            end_word, strip_tabs, expands = waiting
+            waiting = None
+    return [''] * len(states) if stack or end_word else states
+
+
+def _replace_env_in_shell(
+    original: str, value: str, replacement: str, at: int, state: str = ''
+) -> str:
     """Insert an env placeholder into a shell or dotenv line.
 
     POSIX single quotes suppress ``${VAR}`` expansion, so a standalone
     single-quoted secret is rewritten with double quotes around the placeholder.
     A secret embedded inside a larger single-quoted string uses the sentinel so
-    surrounding literal text keeps its single-quoted semantics.
+    surrounding literal text keeps its single-quoted semantics. *state* is what
+    the line starts inside of (see _shell_multiline_states): there a single quote
+    can be plain text, or the variable would not expand at all.
     """
+    plain = original[:at] + replacement + original[at + len(value) :]
+    sentinel = original[:at] + DEFAULT_REPLACEMENT + original[at + len(value) :]
+    if state == 'text':
+        return plain
+    if state == 'raw':
+        return sentinel
+    if state:
+        # The line starts inside a string: look for the quote that ends it.
+        end = re.compile(r'(?:\\.|[^"\\])*"' if state == '"' else r"[^']*'").match(original)
+        if end is None or at < end.end():
+            return plain if state == '"' else sentinel
+        head = end.end()
+        return original[:head] + _replace_env_in_shell(
+            original[head:], value, replacement, at - head
+        )
     span = _single_quote_span(original, at)
     if span is None:
-        return original[:at] + replacement + original[at + len(value) :]
+        return plain
     qs, qe = span
     if qs == at - 1 and qe == at + len(value):
         return original[:qs] + '"' + replacement + '"' + original[qe + 1 :]
-    return original[:at] + DEFAULT_REPLACEMENT + original[at + len(value) :]
+    return sentinel
 
 
 def _value_position(line: str, finding: Finding) -> int | None:
@@ -353,12 +431,14 @@ def _replace_one(
     config: Config,
     filepath: str,
     marker_lines: dict[int, bool],
+    shell_states: list[str],
 ) -> str:
     """Replace *finding* in *lines*, warning when it cannot be. Returns
     'replaced', 'failed', or 'refused' for a replacement refused on purpose.
     *marker_lines* caches, per line index, whether the line holds a key marker
     (a replacement never adds one, and a marker line is only ever changed when
-    the whole key goes)."""
+    the whole key goes). *shell_states* is filled once per shell script, for env
+    mode."""
     lineno = finding['line']
     value = finding['full_value']
     idx = lineno - 1
@@ -407,7 +487,10 @@ def _replace_one(
         and replacement.startswith('${')
         and _is_shell_or_env_file(filepath)
     ):
-        new_line = _replace_env_in_shell(original, value, replacement, at)
+        if not shell_states and Path(filepath).suffix.lower() in ('.sh', '.bash'):
+            shell_states.extend(_shell_multiline_states(lines))
+        state = shell_states[idx] if shell_states else ''
+        new_line = _replace_env_in_shell(original, value, replacement, at, state)
     else:
         replacement = _format_url_part_replacement(finding, value, replacement)
         new_line = original[:at] + replacement + original[at + len(value) :]
@@ -1339,6 +1422,7 @@ def _apply_findings(
     replaced_values: set[str] = set()
     refused_values: set[str] = set()
     marker_lines: dict[int, bool] = {}
+    shell_states: list[str] = []
     orig_lines: dict[int, str] = {}
     replaced_spans: dict[int, list[tuple[int, int]]] = {}
 
@@ -1356,7 +1440,7 @@ def _apply_findings(
             replaced_values.add(finding['full_value'])
             replaced_lines.add(finding['line'])
             continue
-        outcome = _replace_one(lines, finding, config, filepath, marker_lines)
+        outcome = _replace_one(lines, finding, config, filepath, marker_lines, shell_states)
         if outcome == 'replaced':
             replaced += 1
             replaced_values.add(finding['full_value'])
