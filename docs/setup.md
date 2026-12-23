@@ -231,6 +231,7 @@ tests/
     test_patterns.py
     test_redactor.py
     test_redactor_properties.py
+    test_regressions.py   # Single shapes that broke once
     test_report.py
     test_safe_values.py
     test_scanner.py

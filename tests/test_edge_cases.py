@@ -3,6 +3,7 @@ no other test noticed. Every secret is made up and built from parts."""
 
 from __future__ import annotations
 
+import base64
 import io
 import random
 import subprocess
@@ -473,14 +474,14 @@ def test_setup_guide_lists_every_file():
 
 
 def test_history_finds_a_key_added_to_a_list(tmp_path):
-    keys = [random.Random(n).randbytes(48).hex()[:64] for n in range(3)]
-    rows = [f'{name} {key}\n' for name, key in zip(('alpha', 'beta', 'gamma'), keys, strict=True)]
+    # Three rows count as one block, which is reported at the first row a commit adds.
+    keys = [base64.b64encode(random.Random(n).randbytes(48)).decode() for n in range(3)]
     repo = _repo(tmp_path)
     for count in (2, 3):
-        body = ''.join(rows[:count])
-        (repo / 'a.py').write_text(f'KEYS = """\n{body}"""\n', encoding='utf-8')
+        rows = '\n'.join(keys[:count])
+        (repo / 'a.py').write_text(f'KEYS = """\n{rows}\n"""\n', encoding='utf-8')
         _commit(repo, f'{count} keys')
     found = scan_git_history(str(repo), config=Config(no_color=True))
     assert sorted((f['line'], f['full_value']) for f in found) == [
-        (n + 2, key) for n, key in enumerate(keys)
+        (line, key) for line, key in enumerate(keys, start=2)
     ]

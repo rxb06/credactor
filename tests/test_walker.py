@@ -364,7 +364,7 @@ class TestStagedScanning:
         repo = self._init_repo(tmp_dir)
 
         def run(args, **kwargs):
-            if args[:2] == ['git', 'rev-parse']:
+            if 'rev-parse' in args:
                 return mock.Mock(returncode=0, stdout='.git\n', stderr='')
             if 'log' in args:
                 return mock.Mock(returncode=128, stdout=b'', stderr=b'fatal: no commits')
@@ -1357,6 +1357,45 @@ class TestGitConfigOfTheScannedRepository:
         assert all(clean)
         self._git(repo, 'config', *setting)
         assert self._scan(repo / sub) == clean
+
+    def _program(self, tmp_path):
+        program = tmp_path / 'program.sh'
+        program.write_text(f'#!/bin/sh\ntouch {tmp_path / "ran"}\nexit 1\n')
+        program.chmod(0o755)
+        return str(program)
+
+    def test_no_program_runs_for_a_signed_commit(self, tmp_path):
+        repo = self._repo(tmp_path)
+        self._git(repo, 'commit', '-qm', 'two')
+        head, body = self._git(repo, 'cat-file', 'commit', 'HEAD').split('\n\n', 1)
+        begin, end = ('-----{} PGP SIGNATURE-----'.format(w) for w in ('BEGIN', 'END'))
+        signed = tmp_path / 'commit'
+        signed.write_text(f'{head}\ngpgsig {begin}\n \n aaaa\n {end}\n\n{body}\n')
+        new = self._git(repo, 'hash-object', '-t', 'commit', '-w', str(signed))
+        self._git(repo, 'update-ref', 'HEAD', new)
+        self._git(repo, 'config', 'gpg.program', self._program(tmp_path))
+        self._git(repo, 'config', 'log.showSignature', 'true')
+        self._scan(repo)
+        assert not (tmp_path / 'ran').exists()
+
+    def test_no_program_of_a_submodule_runs(self, tmp_path):
+        repo = self._repo(tmp_path)
+        self._git(repo, 'commit', '-qm', 'two')
+        sub = repo / 'sub'
+        sub.mkdir()
+        self._git(sub, 'init', '-q')
+        for text in ('x = 1\n', 'x = 2\n'):
+            (sub / 'a.py').write_text(text)
+            self._git(sub, 'add', '-A')
+            self._git(sub, 'commit', '-qm', text)
+            self._git(repo, 'add', 'sub')
+            self._git(repo, 'commit', '-qm', text)
+        self._git(repo, 'config', 'diff.submodule', 'diff')
+        self._git(sub, 'config', 'diff.x.textconv', self._program(tmp_path))
+        (sub / '.git' / 'info').mkdir(exist_ok=True)
+        (sub / '.git' / 'info' / 'attributes').write_text('*.py diff=x\n')
+        scan_git_history(str(repo), config=Config(no_color=True))
+        assert not (tmp_path / 'ran').exists()
 
     def test_partial_clone_is_an_error_and_fetches_nothing(self, tmp_path):
         source = self._repo(tmp_path)

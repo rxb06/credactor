@@ -1520,7 +1520,7 @@ class TestStagedEntries:
         real_run = subprocess.run
 
         def run(args, **kwargs):
-            if args[:2] == ['git', 'show'] and args[2].endswith('lib/three.js'):
+            if 'show' in args and args[-1].endswith('lib/three.js'):
                 return subprocess.CompletedProcess(args, 128, b'', b'fatal: bad object')
             return real_run(args, **kwargs)
 

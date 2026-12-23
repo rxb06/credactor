@@ -6547,20 +6547,28 @@ class TestUrlFixesStayQuick:
     @pytest.mark.parametrize(
         'line',
         [
-            LOGIN + ',' * 60_000 + '1' + LOGIN,
-            LOGIN + 'x://:1/' * 9_000,
-            LOGIN + ''.join(f',http://h{i}:8080/p' for i in range(3_500)),
-            'a://b:1/' + 'pass=' * 12_000,
-            LOGIN + '?' + '&token=ab12cd34' * 4_000,
-            LOGIN + '(' * 30_000 + ')' * 30_000,
+            lambda n: ',' * n + '1' + TestUrlFixesStayQuick.LOGIN,
+            lambda n: 'x://:1/' * (n // 7),
+            lambda n: ''.join(f',http://h{i}:8080/p' for i in range(n // 18)),
+            lambda n: 'pass=' * (n // 5),
+            lambda n: '?' + '&token=ab12cd34' * (n // 15),
+            lambda n: '(' * (n // 2) + ')' * (n // 2),
+            lambda n: '&&' * (n // 2),
+            lambda n: '${' * (n // 2),
         ],
-        ids=['commas', 'schemes', 'hosts', 'keys', 'query', 'brackets'],
+        ids=['commas', 'schemes', 'hosts', 'keys', 'query', 'brackets', 'ands', 'variables'],
     )
-    def test_scan(self, line):
-        started = time.perf_counter()
-        scan_line(1, line + '\n', 'a.py', config=Config())
-        # Well under a second. Quadratic time takes 30 seconds and more.
-        assert time.perf_counter() - started < 10
+    @pytest.mark.parametrize('name', ['a.py', 'a.js', 'a.sh'])
+    def test_scan(self, line, name):
+        def seconds(size):
+            text = self.LOGIN + line(size) + '\n'
+            started = time.perf_counter()
+            scan_line(1, text, name, config=Config())
+            return time.perf_counter() - started
+
+        # Eight times the length takes eight times as long, not 64 times. Below half a
+        # second the difference is noise.
+        assert seconds(160_000) < max(0.5, 25 * seconds(20_000))
 
     def test_long_list_of_urls_is_reported_in_full(self):
         urls = [f'https://u{i}:Vq7mRz4k{i:05}@h.example.com/x' for i in range(1_500)]
@@ -6761,24 +6769,24 @@ class TestCommentedUrlInABlock:
 
 
 class TestCodeAfterAnUnquotedValue:
-    @pytest.mark.parametrize('pw', [_PW, 'Falcon' + '1', 'db_password', 'Vq7(mRz)4kTn9LwXs2'])
+    _CALL = 'Vq7(mRz)4kTn9LwXs2'  # without quotes this is a call in a script
+
+    @pytest.mark.parametrize('pw', [_PW, 'Falcon' + '1', 'db_password', _CALL])
     @pytest.mark.parametrize(
-        ('name', 'text'),
+        ('name', 'text', 'stay'),
         [
-            ('a.sh', 'OUT=$(mysql --password={})\n'),
-            ('a.sh', '(export DB_PASSWORD={})\n'),
-            ('a.sh', 'OUT=$(curl $(cmd --password={}))\n'),
-            ('a.py', 'c = connect(host, password={})\n'),
-            ('a.py', 'login(password={}).start(1)\n'),
-            ('a.html', '<p>password={}</p><b>keep</b>\n'),
-            ('a.xml', '<note>token: {}</note>\n'),
+            ('a.sh', 'OUT=$(mysql --password={})\n', [_CALL]),
+            ('a.sh', '(export DB_PASSWORD={})\n', [_CALL]),
+            ('a.sh', 'OUT=$(curl $(cmd --password={}))\n', [_CALL, 'Falcon1']),
+            ('a.py', 'c = connect(host, password={})\n', [_CALL]),
+            ('a.py', 'login(password={}).start(1)\n', [_CALL]),
+            ('a.html', '<p>password={}</p><b>keep</b>\n', []),
+            ('a.xml', '<note>token: {}</note>\n', ['db_password']),
         ],
     )
-    def test_code_stays(self, make_file, name, text, pw):
-        after = _fixed(make_file, name, text.format(pw))
-        assert after in (text.format(_MARK), text.format(pw))
-        if pw == _PW:
-            assert after == text.format(_MARK)
+    def test_code_stays(self, make_file, name, text, stay, pw):
+        want = text.format(pw if pw in stay else _MARK)
+        assert _fixed(make_file, name, text.format(pw)) == want
 
     @pytest.mark.parametrize('line', ['password=Vq7mRz4k)Tn9LwXs2', '(password=Vq7mRz4k)Tn9LwXs2'])
     def test_bracket_inside_a_password_goes_with_it(self, make_file, line):
