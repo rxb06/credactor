@@ -64,7 +64,7 @@ with `-f json` and read the `severity` field):
 
 | Severity | What earns it | Examples (verified) |
 |----------|---------------|---------------------|
-| **critical** | Deterministic provider prefixes and PEM private-key blocks: unambiguous, **no entropy floor** | AWS `AKIA…`/`ASIA…`/`ABIA…`/`ACCA…`, GCP `AIza…`, Google OAuth `GOCSPX-…`, Azure AD `…Q~…` and storage `AccountKey=…`, OpenAI `sk-proj-…`/`sk-svcacct-…`/`sk-admin-…`, Anthropic `sk-ant-…`, Hugging Face `hf_…`/`api_org_…`, Groq `gsk_…`, GitHub `ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`/`github_pat_`, GitLab `glpat-`/`gldt-`/`glrt-`/`glft-`/`glsoat-`/`glffct-`/`glimt-`/`glagent-`/`gloas-`/`glcbt-`/`glptt-`, Atlassian `ATATT3…`, Docker Hub `dckr_pat_…`/`dckr_oat_…`, DigitalOcean `doo_v1_…`/`dop_v1_…`/`dor_v1_…`, Vercel `vcp_…`/`vca_…`/`vcr_…`/`vci_…`/`vck_…`, Cloudflare `cfut_…`/`cfat_…`, Databricks `dapi…`, Vault `hvs.…`/`hvb.…`, Terraform Cloud `….atlasv1.…`, Slack tokens `xox…`/`xapp-…`, Telegram `…:AA…`, SendGrid `SG.…`, Twilio `SK…`, `SK…:secret`, `AC…:secret` (32+ hex), Stripe live `sk_live_…`/`rk_live_…` and webhook `whsec_…`, Square `sq0atp-…`/`sq0csp-…`/`EAAA…` (the last only on a line that mentions Square or `Bearer`), Shopify `shpat_…`/`shpca_…`/`shppa_…`/`shpss_…`, Sentry `sntryu_…`/`sntrys_…`, New Relic `NRAK-…`/`NRII-…`/`NRJS-…`, Grafana `glsa_…`/`glc_…`, Postman `PMAK-…`, Notion `ntn_…`, npm `npm_`, PyPI `pypi-AgE…`, `-----BEGIN … PRIVATE KEY-----` (encrypted ones included), `-----BEGIN PGP PRIVATE KEY BLOCK-----` |
+| **critical** | Deterministic provider prefixes and PEM private-key blocks: unambiguous, **no entropy floor** | AWS `AKIA…`/`ASIA…`/`ABIA…`/`ACCA…`, GCP `AIza…`, Google OAuth `GOCSPX-…`, Azure AD `…Q~…` and storage `AccountKey=…`, OpenAI `sk-proj-…`/`sk-svcacct-…`/`sk-admin-…`, Anthropic `sk-ant-…`, Hugging Face `hf_…`/`api_org_…`, Groq `gsk_…`, GitHub `ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`/`github_pat_`, GitLab `glpat-`/`gldt-`/`glrt-`/`glft-`/`glsoat-`/`glffct-`/`glimt-`/`glagent-`/`gloas-`/`glcbt-`/`glptt-`, Atlassian `ATATT3…`, Docker Hub `dckr_pat_…`/`dckr_oat_…`, DigitalOcean `doo_v1_…`/`dop_v1_…`/`dor_v1_…`, Vercel `vcp_…`/`vca_…`/`vcr_…`/`vci_…`/`vck_…`, Cloudflare `cfut_…`/`cfat_…`, Databricks `dapi…`, Vault `hvs.…`/`hvb.…`/`hvr.…`, Terraform Cloud `….atlasv1.…`, Slack tokens `xox…`/`xapp-…`, Telegram `…:AA…`, SendGrid `SG.…`, Twilio `SK…`, `SK…:secret`, `AC…:secret` (32+ hex), Stripe live `sk_live_…`/`rk_live_…` and webhook `whsec_…`, Square `sq0atp-…`/`sq0csp-…`/`EAAA…` (the last only on a line that mentions Square or `Bearer`), Shopify `shpat_…`/`shpca_…`/`shppa_…`/`shpss_…`, Sentry `sntryu_…`/`sntrys_…`, New Relic `NRAK-…`/`NRII-…`/`NRJS-…`, Grafana `glsa_…`/`glc_…`, Postman `PMAK-…`, Notion `ntn_…`, npm `npm_`, PyPI `pypi-AgE…`, `-----BEGIN … PRIVATE KEY-----` (encrypted ones included), `-----BEGIN PGP PRIVATE KEY BLOCK-----` |
 | **high** | JWTs, connection strings, webhook URLs (scoped to one channel rather than a whole account), and credential variables whose name implies a secret | `eyJ…` JWT, `postgresql://user:pass@host`, Slack `hooks.slack.com/…`, Discord `discord.com/api/…/webhooks/…`, `password`/`api_key`/`token`/`secret_key`/`access_key` `= …` |
 | **medium** | Heuristic value matches and generic credential variables | quoted hex (32 to 64 chars), Stripe **test** key `sk_test_…`, `webhook_secret = …` |
 | **low** | Weak heuristics and ID-type variables | quoted Base64 (≥60 chars), `client_id` / `tenant_id` / `app_id` |
@@ -245,6 +245,8 @@ A bare value inside a multi-line string is found only when both the opening
 and closing quotes are inside the diff hunk (3 lines of context), so one added
 in the middle of a long docstring is not seen. Provider tokens and named
 credentials on added lines are found either way.
+Files that git treats as binary are not scanned, and a `[WARN]` names them.
+Changes made while resolving a merge are not scanned.
 `.credactorignore` filename and `file:line` rules apply to history findings.
 A `file:line` rule matches by line number in every scanned commit, where that
 line may have held something else. A `[WARN]` says how many lines of older
@@ -445,7 +447,7 @@ Residual risks to weigh before keeping fragments in files:
   both sees 4 + 2 characters of a 12-to-23-character secret and 5 of 8
   characters of an 8-character secret.
 - Human-chosen passwords of letters and digits from 8 characters up (such as
-  `Winter2024` -> `W....4`) pass the entropy rule and are masked unless they hold punctuation or spaces.
+  `Winter2024` -> `W....4`) usually pass the entropy rule and are then masked, unless they hold punctuation or spaces.
 - Short tiers collide more often, especially when provider tokens share a
   prefix. Identical masks do not prove identical secrets, and different masks
   do not prove a secret is live.
@@ -1300,8 +1302,13 @@ detail; these are the behaviours most likely to surprise.)
   allowlist), and an explicit report also beats `.gitignore` and skip-dir
   exclusions; redaction then leaves plaintext `.bak` files inside those
   trees (see Backup & safety).
+- **Random text in multi-line strings.** Encoded files, checksum lists, commit ids,
+  links and names that look random are reported but not rewritten, and the run
+  exits 1. The same goes for a list of three or more bare keys, since it looks like
+  an encoded file. A key on one or two lines is replaced, and so is one that an
+  ingested report names.
 - **False positives are rewritten under `--fix-all`.** Redaction acts on every
-  finding, so a non-secret that matches a pattern (a git commit SHA, an example
+  other finding, so a non-secret that matches a pattern (a git commit SHA, an example
   key, a format-valid placeholder) is replaced with the sentinel, silently
   changing correct code. `--dry-run` and allowlist first.
 - **No verification.** Unlike some scanners, Credactor does not confirm a finding
@@ -1312,12 +1319,21 @@ detail; these are the behaviours most likely to surprise.)
   shared, rotate it, and rewrite history (for example with `git filter-repo`)
   if it must be gone from there too.
 - **`.bak` backups hold plaintext** (use `--secure-delete`/`--secure-backup-dir`).
+- **An existing `.bak` is overwritten.** Each run writes `<name>.bak` anew, so a
+  second run replaces the backup of the first, and `--secure-delete` removes a file
+  of that name that you made yourself.
 - **Partial masks leave edge characters in the file.** Up to 8 characters stay
   visible (and short-tier masks combined with the first 4 characters in scan
   reports reveal up to 5 of 8 characters). Alphanumeric passwords of 8 or more
   characters and space-free phrases are masked too, short tiers can collide,
   and any string shaped like `abcd....wxyz`, including space-padded mask
   shapes inside quotes, is treated as a safe mask.
+- **Not every credential name is known.** `password`, `DB_PASSWORD`,
+  `REDIS_PASSWORD` and `SECRET_KEY` are, but `ADMIN_PASSWORD`, `PGPASSWORD`,
+  `admin_password` and `user_password` are not. Neither is a name with a type
+  (`token: str = "<secret>"`), nor the default of a lookup
+  (`os.getenv("DB_PASSWORD", "<secret>")`, `process.env.X || "<secret>"`). Provider
+  tokens and passwords in URLs are found under any name.
 - **Unprefixed keys rely on variable names.** Keys that are plain hex, a UUID
   or unprefixed Base64 (such as AWS secret access keys, Datadog keys and
   Twilio auth tokens) are still found only through the variable name. Pair
@@ -1356,7 +1372,7 @@ detail; these are the behaviours most likely to surprise.)
   placeholder; `$NAME`, `{{name}}`, and `${{name}}` (without spaces inside the
   braces) count as placeholders only when the inner name fails the password
   checks, so `$DB_PASSWORD`, `{{DB_PASSWORD}}`, and `${{DB_PASSWORD}}` are
-  still reported (with spaces around `name`, `{{ name }}` never matches the
+  still reported, though not next to a provider token (with spaces around `name`, `{{ name }}` never matches the
   connection-string regex because URL passwords exclude whitespace). Other
   template placeholders (`{pw}`, `%s`, `<password>`, `****`) are also left. A
   password starting with 1 to 5 digits and `/` followed immediately by `@`, or
@@ -1368,19 +1384,38 @@ detail; these are the behaviours most likely to surprise.)
 - **URL user names with a slash.** A URL such as `amqp://team/app:<password>@host`
   or `smb://CORP/user:<password>@host` is not matched. With the slash written as
   `%2F`, as the URL standard asks, it is.
-- **Query values under a plain name.** Next to a provider token or a placeholder
-  password, a value under a name such as `key=` or `sig=` is replaced only when
-  it passes the entropy floor. A random value of up to about 13 characters, or a
-  word with digits, stays in the file. Values under a credential name
-  (`client_secret=`, `access_token=`) are replaced from 8 characters on.
-- **A raw `>` in the last query value of a URL** ends the value, since it is
-  usually markup or a shell redirect. The text after it stays.
+- **Secrets in the query of a URL.** Without `user:password@` in the URL, a secret
+  in its query (`https://host/x?api_key=<secret>`,
+  `jdbc:mysql://host/db?user=app&password=<password>`) is not found, unless it is a
+  provider token. This holds for URLs in backticks too.
+- **Query values next to a provider token or a placeholder password.** Under a plain
+  name such as `key=` or `sig=`, a value is replaced only when it looks random. Of
+  random letters and digits, all values of up to 10 characters stay in the file,
+  about 7 in 10 at 12, 1 in 3 at 13, 1 in 10 at 15 and up to 1 in 20 at 16. So do
+  1 in 5 hex values of 32 characters, and all numbers. Under a credential name
+  (`client_secret=`, `access_token=`) random values are replaced from 8 characters
+  on. Next to a placeholder password, shorter ones stay, and so do most values of
+  small letters only up to 12 characters. Values of capitals only can stay in both
+  cases.
+- **Secrets in the path of a URL with a placeholder password**
+  (`https://app:${PW}@host/hook/<secret>`), or after its `#`, are not found.
+- **A password after a variable, or in a quoted `"$(...)"`.** In
+  `DB_PASSWORD="${ENV}-<password>"` and `OUT="$(cmd --password=<password> x)"` it is
+  not found. In front of a variable, and in `OUT=$(cmd --password=<password> x)`, it is.
+- **Text right after a URL without a path.** In a row such as
+  `https://user:<password>@host,name,2` the text up to the next space goes with the
+  URL. An f-string field in the query of a URL goes with it as well.
 - **Webhook URLs in other forms.** Slack and Discord webhook URLs are found with
   or without `https://`, but not with escaped slashes (`https:\/\/`, as some
   JSON writers do), percent-encoding, an upper-case host or a port.
 - **Unquoted values end at `#`, `;`, `,`, `]`, `}` or a quote, and quoted values
   at the first matching quote.** The rest of a password that holds one of these,
-  or an escaped quote, stays in the file.
+  or an escaped quote, stays in the file. When the part in front is too short, the
+  password is not reported at all. That is so for about half of the random
+  16-character passwords with punctuation in a `.env` file. Put quotes around them.
+- **The first argument of a call.** In `db = connect(password="<password>")` the
+  password is not found. It is found as a later argument, and when the call is not
+  assigned to a name.
 - **Overlap-tail artifacts.** When any scanner (native or ingested) reports a
   shorter substring of a longer on-disk secret (overlapping rules, or a
   connection string truncated at the port), redacting the substring leaves a
@@ -1397,7 +1432,11 @@ detail; these are the behaviours most likely to surprise.)
   scanned as a whole only when both the opening and closing quotes
   are inside the diff hunk (3 lines of context), so a bare value
   added in the middle of an existing long docstring is not seen
-  (provider tokens and named credentials on added lines are still found).
+  (provider tokens and named credentials on added lines are still found). A
+  `diff.context` setting below 3 narrows that further. Changes made while
+  resolving a merge are not scanned. Files that git treats as binary (a NUL byte,
+  UTF-16, or `-diff` or `binary` in `.gitattributes`) are not scanned either. A
+  `[WARN]` names them.
 - **Pathological content scans slowly.** Files made of very long
   low-diversity lines (wrapped base64 blobs, repeated-character runs, some
   minified/log content) can scan at ~0.1 MB/s (content-dependent, up to

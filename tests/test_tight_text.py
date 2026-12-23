@@ -117,7 +117,12 @@ class TestCustomReplacementInsideAPassword:
 class TestSecondRun:
     @pytest.mark.parametrize(
         'line',
-        ['AUTH_TOKEN="Bearer {T}"\n', 'AUTH_TOKEN="acme-bot:{T}"\n', 'AUTH_TOKEN="{T}:{P}"\n'],
+        [
+            'AUTH_TOKEN="Bearer {T}"\n',
+            'AUTH_TOKEN="token={T}"\n',
+            'AUTH_TOKEN="acme-bot:{T}"\n',
+            'AUTH_TOKEN="{T}:{P}"\n',
+        ],
     )
     @pytest.mark.parametrize('name', ['run.sh', '.env'])
     def test_env_mode_is_stable(self, make_file, name, line):
@@ -419,3 +424,56 @@ class TestEnvLookupWithAFallback:
     def test_lookup_alone_stays(self, make_file, value):
         text = f'const password = {value};\n'
         assert fix(make_file, 'a.js', text) == text
+
+
+class TestKnownLimits:
+    """Secrets that are not found. The manual names each of these under Limitations:
+    when one is found after a change, change the text there too."""
+
+    @pytest.mark.parametrize(
+        'name,line',
+        [
+            # The query of a URL without user:password@.
+            ('a.py', 'u = "https://h.example.com/x?api_key={S}"\n'),
+            ('a.js', 'const apiKey = `https://h.example.com/x?api_key={S}`;\n'),
+            ('a.properties', 'url=jdbc:mysql://h.example.com/db?user=app&password={S}\n'),
+            # The path and the fragment behind a placeholder password.
+            ('a.py', 'u = "https://app:${PW}@h.example.com/hook/{S}"\n'),
+            ('a.py', 'u = "https://app:${PW}@h.example.com/x#{S}"\n'),
+            # A slash in the user name.
+            ('a.sh', 'PROXY=http://CORP/user:{S}@proxy.example.com\n'),
+            # Names that are not known, a name with a type, the default of a lookup.
+            ('.env', 'ADMIN_PASSWORD={S}\n'),
+            ('.env', 'PGPASSWORD={S}\n'),
+            ('a.py', 'user_password = "{S}"\n'),
+            ('a.py', 'token: str = "{S}"\n'),
+            ('a.py', 'x = os.getenv("DB_PASSWORD", "{S}")\n'),
+            ('a.js', 'const password = process.env.X || "{S}";\n'),
+            # Behind a variable, in a quoted $(...), and the first argument of a call.
+            ('.env', 'DB_PASSWORD="${STAGE}-{S}"\n'),
+            ('a.sh', 'OUT="$(cmd --password={S} x)"\n'),
+            ('a.py', 'db = connect(password="{S}")\n'),
+        ],
+    )
+    def test_not_found(self, make_file, name, line):
+        path = make_file(name, line.replace('{S}', PW))
+        assert scan_file(path, config=Config()) == []
+
+    @pytest.mark.parametrize(
+        'query',
+        [
+            'sig=' + 'aB3xK7qLm2',
+            'key=' + '4920175538',
+            'client_secret=' + 'qmzkvtrw',
+            'client_secret=' + 'aB3xK7q',
+            'client_secret=' + 'QMZKVTRW',
+        ],
+    )
+    def test_query_value_next_to_a_placeholder(self, make_file, query):
+        path = make_file('a.py', f'u = "https://app:${{PW}}@h.example.com/x?{query}"\n')
+        assert scan_file(path, config=Config()) == []
+
+    @pytest.mark.parametrize('sign', ['#', ';', ',', ']', '}'])
+    def test_unquoted_password_with_a_closing_sign(self, make_file, sign):
+        after = fix(make_file, '.env', f'DB_PASSWORD={PW}{sign}{PW2}\n')
+        assert after == f'DB_PASSWORD={MARK}{sign}{PW2}\n'

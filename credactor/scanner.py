@@ -1023,7 +1023,11 @@ def _rest_is_plain(
 
 _BETWEEN_STRINGS_RE = re.compile(r'\s*[+,].*[+,]\s*')
 # ${NAME:?text}, ${NAME:-} and ${NAME:-$OTHER}. An unquoted value ends before the '}'.
-_VARIABLE_WITHOUT_SECRET_RE = re.compile(r'\$\{\w+(?::?[-=](?:\$\w+|\$\{\w+\}?)?|:?\?[^}]*)\}?')
+# "token=${NAME}" is what env mode leaves of a token.
+_VARIABLE_WITHOUT_SECRET_RE = re.compile(
+    r'\$\{\w+(?::?[-=](?:\$\w+|\$\{\w+\}?)?|:?\?[^}]*)\}?'
+    r'|(?i:apikey|basic|bearer|token)=\$\{\w+\}'
+)
 
 
 def _evaluate_assignment_candidate(
