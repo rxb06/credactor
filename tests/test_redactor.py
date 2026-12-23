@@ -6575,3 +6575,116 @@ class TestUrlFixesStayQuick:
         print_report(findings, os.path.dirname(path), stream=io.StringIO(), no_color=True)
         batch_replace_in_file(path, findings, config)
         assert time.perf_counter() - started < 10
+
+
+def _pem(kind, size, seed=3):
+    body = base64.b64encode(random.Random(seed).randbytes(size)).decode('ascii')
+    rows = [body[i : i + 64] for i in range(0, len(body), 64)]
+    return '\n'.join([f'-----BEGIN {kind}-----', *rows, f'-----END {kind}-----'])
+
+
+def _ssh_key(size, prefix, seed=4):
+    body = base64.b64encode(random.Random(seed).randbytes(size)).decode('ascii')
+    return f'{prefix}{body} me@example.com'
+
+
+_IMAGE = '\n'.join(
+    base64.b64encode(random.Random(i).randbytes(57)).decode('ascii') for i in range(20)
+)
+
+
+class TestPublicDataInBlocks:
+    """Certificates, public keys, images and names pass for secrets in a
+    multi-line string. They are reported, but a rewrite would break them."""
+
+    @pytest.mark.parametrize(
+        'data',
+        [
+            _pem('CERTIFICATE', 900),
+            _pem('PUBLIC KEY', 294),
+            _pem('PUBLIC KEY', 91),
+            _pem('PUBLIC KEY', 44),
+            _pem('RSA PUBLIC KEY', 270),
+            _ssh_key(33, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA'),
+            _ssh_key(279, 'ssh-rsa AAAAB3NzaC1yc2E'),
+            _IMAGE,
+        ],
+        ids=['cert', 'rsa', 'ec', 'ed25519', 'pkcs1', 'ssh_ed25519', 'ssh_rsa', 'image'],
+    )
+    @pytest.mark.parametrize(
+        ('name', 'text'),
+        [
+            ('a.py', 'DATA = """\n{}\n"""\n'),
+            ('a.py', 'DATA = """{}"""\n'),
+            ('a.js', 'const data = `\n{}\n`;\n'),
+            ('a.go', 'var data = `{}\n`\n'),
+        ],
+    )
+    def test_reported_once_and_left_alone(self, make_file, credactor_caplog, data, name, text):
+        path = make_file(name, text.format(data))
+        config = Config(no_backup=True)
+        findings = scan_file(path, config=config)
+        # One for the block, and one if the line pass sees its opening line.
+        assert len({f['type'] for f in findings}) == len(findings) <= 2
+        assert batch_replace_in_file(path, findings, config) == (0, len(findings))
+        assert Path(path).read_text() == text.format(data)
+        assert any('not rewritten' in r.getMessage() for r in credactor_caplog.records)
+
+    def test_name_in_code_is_left_alone(self, make_file):
+        name = 'someVeryLongMemberNameThatGoesOnAndOnForEverAndEverAgainAndMore'
+        text = f'// a stray ` here\nconst x = this.{name};\nrun(x.{name});\n// `\n'
+        path = make_file('a.js', text)
+        config = Config(no_backup=True)
+        replaced, _failed = batch_replace_in_file(path, scan_file(path, config=config), config)
+        assert replaced == 0
+        assert Path(path).read_text() == text
+
+    @pytest.mark.parametrize('count', [1, 2])
+    def test_keys_on_one_or_two_lines_are_replaced(self, make_file, count):
+        rows = [base64.b64encode(random.Random(i).randbytes(48)).decode() for i in range(count)]
+        after = _fixed(make_file, 'a.py', 'KEYS = """\n' + '\n'.join(rows) + '\n"""\n')
+        assert after == 'KEYS = """\n' + f'{_MARK}\n' * count + '"""\n'
+
+    def test_token_and_private_key_next_to_a_certificate(self, make_file):
+        cert, key = _pem('CERTIFICATE', 900), _pem('PRIVATE KEY', 121)
+        path = make_file('a.py', f'D = """\ntoken: {_GITHUB}\n{cert}\n{key}\n"""\n')
+        config = Config(no_backup=True)
+        findings = scan_file(path, config=config)
+        assert sorted(f['type'].partition(':')[2] for f in findings) == [
+            'GitHub token',
+            'high-entropy string',
+            'private key block',
+        ]
+        batch_replace_in_file(path, findings, config)
+        after = Path(path).read_text()
+        assert _GITHUB not in after
+        assert cert in after
+
+    def test_random_value_in_dotted_text_is_replaced(self, make_file):
+        secret = base64.urlsafe_b64encode(random.Random(8).randbytes(48)).decode()
+        after = _fixed(make_file, 'a.py', f'D = """\nid7.{secret}\n"""\n')
+        assert secret not in after
+
+
+class TestCommentedUrlInABlock:
+    @pytest.mark.parametrize(
+        ('name', 'text'),
+        [
+            ('a.py', '"""\n# url: {}\n"""\n'),
+            ('a.js', 'const t = `\n  // {}\n`;\n'),
+        ],
+    )
+    @pytest.mark.parametrize(
+        'url',
+        [
+            f'https://svc:{_PW}@h.example.com/x?key={_GITHUB}',
+            f'https://{_GITHUB}:{_PW}@h.example.com/x',
+            f'https://svc:{_WEAK}@h.example.com/x?token={_SHOPIFY}',
+        ],
+        ids=['query', 'user', 'weak'],
+    )
+    def test_password_goes_with_the_token(self, make_file, name, text, url):
+        after = _fixed(make_file, name, text.format(url))
+        for secret in (_PW, _WEAK, _GITHUB, _SHOPIFY):
+            url = url.replace(secret, _MARK)
+        assert after == text.format(url)

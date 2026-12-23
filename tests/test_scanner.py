@@ -12,6 +12,7 @@ import os
 import random
 import string
 import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -3611,3 +3612,31 @@ class TestConnectionStringForms:
         path = make_file('a.py', f'u = "{url}"\n')
         findings = scan_file(path, config=Config(no_color=True))
         assert [f['full_value'] for f in findings] == [url]
+
+
+class TestBlockScanLimits:
+    AWS = 'AKIA' + 'Q7RT2MZX5LHN4WBC'
+
+    @pytest.mark.parametrize('mark', ['', '  # credactor:ignore'])
+    @pytest.mark.parametrize('name', ['a.py', 'a.go'])
+    def test_key_header_without_an_end_does_not_hide_later_blocks(self, make_file, mark, name):
+        q = '"""' if name == 'a.py' else '`'
+        head = '-----BEGIN RSA PRIVATE KEY-----'
+        path = make_file(name, f'H = "{head}"{mark}\nx = 1\nT = {q}\n{self.AWS}\n{q}\n')
+        findings = scan_file(path, config=Config(no_color=True))
+        assert (4, self.AWS) in {(f['line'], f['full_value']) for f in findings}
+        assert len(findings) == (1 if mark else 2)
+
+    def test_many_values_on_one_line_do_not_copy_the_line(self):
+        rng = random.Random(5)
+        values = [''.join(rng.sample('0123456789abcdef' * 3, k=40)) for _ in range(3_000)]
+        line = ''.join(f'a(`{v}`);' for v in values) + '\n'
+        tracemalloc.start()
+        try:
+            findings = scan_lines('a.js', [line], config=Config(no_color=True))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert len(findings) == 3_000
+        # About 10 MB. A copy of the line for each value takes over 400 MB.
+        assert peak < 60_000_000

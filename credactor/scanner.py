@@ -11,6 +11,7 @@ from __future__ import annotations
 import bisect
 import re
 import stat
+import string
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -2076,10 +2077,10 @@ def _block_value_copies(
 ) -> list[tuple[int, bool, str]]:
     """``(line, hash_keyed, line_text)`` for each copy of *val* in *block*, in
     order. *prefix* is the opening line's text before the block. The line text
-    is the line's part inside the block (with *prefix* on the opening line). A
+    is the line's part inside the block, and empty for the opening line. A
     value that spans lines gives one copy, at the opening line."""
     if '\n' in val:
-        return [(block_lineno, False, prefix)]
+        return [(block_lineno, False, '')]
     copies: list[tuple[int, bool, str]] = []
     pos = block.find(val)
     while pos >= 0:
@@ -2093,7 +2094,9 @@ def _block_value_copies(
             text = prefix + text
         col = pos - nl - 1 + (len(prefix) if nl < 0 else 0)
         lineno = block_lineno + block.count('\n', 0, pos)
-        copies.append((lineno, _hash_keyed(text, col) and not _known_format(val, text), text))
+        hashed = _hash_keyed(text, col) and not _known_format(val, text)
+        # The opening line is not kept: it can be long, with many values on it.
+        copies.append((lineno, hashed, '' if nl < 0 else text))
         pos = block.find(val, pos + len(val))
     return copies
 
@@ -2117,6 +2120,32 @@ def _overlaps_line_finding(
                 rest = rest.replace(ev, ' ')
         return val not in rest
     return label == 'connection string' and any(ev in val for ev in existing_vals)
+
+
+def _comment_url_parts(
+    url: str,
+    line_text: str,
+    known: list[str],
+    filepath: str,
+    lineno: int,
+    accept: Callable[..., bool],
+) -> list[Finding]:
+    """The password and query secrets of a *url* that overlaps the *known*
+    findings of a comment line. The line pass splits such a URL itself, but it
+    does not look for connection strings on comment lines."""
+    at = line_text.find(url)
+    if at < 0 or not line_text.lstrip().startswith(('#', '//')):
+        return []
+    whole = _make_finding(
+        filepath,
+        lineno,
+        type='pattern:connection string',
+        severity='high',
+        value=url,
+        raw=line_text.rstrip(),
+    )
+    spans = [(s, s + len(v)) for v in known if (s := line_text.find(v)) >= 0]
+    return [part for _s, _e, part in _connection_secret_parts(at, whole, spans, accept)]
 
 
 def _multiline_placeholder_conn_parts(
@@ -2549,6 +2578,87 @@ def _find_delim_blocks(full_text: str, open_delim: str, close_delim: str) -> lis
     return spans
 
 
+_ENCODED_REASON = 'the value is one line of a longer encoded block'
+_PUBLIC_REASON = 'the value is part of a public key or certificate'
+_PUBLIC_HEADER_RE = re.compile(r'-----BEGIN (?![A-Z0-9 ]*PRIVATE)[A-Z0-9 ]+-----\s*\Z')
+_SSH_PUBLIC_RE = re.compile(r'(?:\bssh-(?:rsa|dss|ed25519)|\becdsa-sha2-\w+|@openssh\.com)\s+\Z')
+_ENCODED_LINE_RE = re.compile(r'\s*[A-Za-z0-9+/=_-]{40,}\s*')
+_ENCODED_FIRST_RE = re.compile(r'.*["\'`]\s*[A-Za-z0-9+/=_-]{40,}\s*')
+_ENCODED_LAST_RE = re.compile(r'\s*[A-Za-z0-9+/=_-]{40,}["\'`].*\s*')
+
+
+def _encoded_run(lines: list[str], idx: int) -> range:
+    """The indexes of the adjacent lines at *idx* that hold encoded text only (a
+    certificate, a public key or an image wrapped as Base64), with the line that
+    opens the string and the one that closes it."""
+
+    def fits(i: int, pattern: re.Pattern[str]) -> bool:
+        # A wrapped line is short. The bound keeps one long line cheap.
+        return 0 <= i < len(lines) and len(lines[i]) < 512 and bool(pattern.fullmatch(lines[i]))
+
+    if not fits(idx, _ENCODED_LINE_RE):
+        idx += 1 if fits(idx, _ENCODED_FIRST_RE) else -1
+    before = after = idx
+    while fits(before, _ENCODED_LINE_RE):
+        before -= 1
+    while fits(after, _ENCODED_LINE_RE):
+        after += 1
+    if before == after:
+        return range(0)
+    return range(
+        before + (not fits(before, _ENCODED_FIRST_RE)), after + fits(after, _ENCODED_LAST_RE)
+    )
+
+
+_DOTTED_CHARS = string.ascii_letters + string.digits + '_.-'
+
+
+def _is_name_in_code(val: str, text: str) -> bool:
+    """Whether *val* on the line *text* is an identifier: a member or a key. A
+    random value next to a dot (<id>.<secret>, a part of a JWT) is not: it holds
+    more digits than a name does, or its dotted text starts like a JWT."""
+    at = text.find(val) if val.isidentifier() else -1
+    if at < 0 or sum(c.isdigit() for c in val) > 3:
+        return False
+    before = text[max(0, at - _MAX_LINE_LENGTH) : at]
+    if (before[len(before.rstrip(_DOTTED_CHARS)) :] + val).startswith('eyJ'):
+        return False
+    return before.endswith('.') or re.compile(r'\s*[:(.]').match(text, at + len(val)) is not None
+
+
+def _no_rewrite_reason(
+    val: str, at: int, copies: set[int], lines: list[str], in_runs: set[int]
+) -> str | None:
+    """Why the high-entropy string *val* on line index *at* must not be rewritten,
+    '' when it may be, or None when the encoded block it belongs to is reported
+    already. Public data (a certificate, an image) and names in code pass for a
+    secret here, and replacing them breaks the file. *copies* are the indexes of
+    all lines that hold *val*, *in_runs* those of the blocks reported so far."""
+    if at in in_runs:
+        return None
+    pos = lines[at].find(val)
+    if _SSH_PUBLIC_RE.search(lines[at], max(0, pos - 64), pos):
+        return _PUBLIC_REASON
+    run = _encoded_run(lines, at)
+    if at in run:
+        # A public key can be one or two lines long.
+        public = run.start > 0 and _PUBLIC_HEADER_RE.search(lines[run.start - 1][-128:])
+        if public or len(run) >= 3:
+            in_runs.update(run)
+            return _PUBLIC_REASON if public else _ENCODED_REASON
+    if any(_is_name_in_code(val, lines[i]) for i in copies):
+        return 'the value is a name in code'
+    return ''
+
+
+def _refuse_encoded_lines(findings: list[Finding], block_lines: set[int]) -> None:
+    """Refuse the rewrite of what the line pass found on the opening line of a
+    reported encoded block: the rest of the block stays, so it would break."""
+    for f in findings:
+        if f['line'] in block_lines and f['type'] == 'pattern:high-entropy string':
+            f['refuse_reason'] = _ENCODED_REASON
+
+
 def _scan_multiline_strings(
     filepath: str,
     lines: list[str],
@@ -2643,6 +2753,8 @@ def _scan_multiline_strings(
     # at such a copy, and a hash field copy elsewhere is reported on its own.
     found.sort(key=lambda c: all(h for _ln, h, _t in c[5]))
     logged_lines = logged_allowlist_lines if logged_allowlist_lines is not None else set()
+    in_runs: set[int] = set()  # lines of the encoded blocks reported so far
+    raws: dict[int, str] = {}  # one copy of a line for all findings on it
     for block, block_lineno, label, severity, val, copies in found:
         if val not in secrets:
             continue  # only in hash fields (SR-21)
@@ -2658,13 +2770,32 @@ def _scan_multiline_strings(
         # carries an inline ignore marker is skipped.
         first = True
         for lineno, hashed, text in copies:
-            if skip_lines and lineno in skip_lines:
+            # Lines after an ignored key header can be the key's own body, but only
+            # in a string that holds the header, and only for the generic rules.
+            if (
+                skip_lines
+                and lineno in skip_lines
+                and label in _HEURISTIC_VALUE_LABELS
+                and '-----BEGIN' in block
+            ):
                 continue
             if lineno in taken.setdefault(val, set()):
                 continue
-            if _overlaps_line_finding(
-                val, label, lines[lineno - 1 - line_offset], line_existing.get(lineno, [])
-            ):
+            line_text = lines[lineno - 1 - line_offset]
+            known = line_existing.setdefault(lineno, [])
+            if _overlaps_line_finding(val, label, line_text, known):
+                if label == 'connection string':
+                    accept = _make_accept_part(
+                        ent_threshold=ent_threshold,
+                        min_len=min_len,
+                        filepath=filepath,
+                        lineno=lineno,
+                        allowlist=allowlist,
+                        safe_set=safe_set,
+                    )
+                    parts = _comment_url_parts(val, line_text, known, filepath, lineno, accept)
+                    existing_findings += parts
+                    known += [p['full_value'] for p in parts]
                 continue
             if lineno != block_lineno:
                 if allowlist and allowlist.is_line_suppressed(filepath, lineno):
@@ -2675,13 +2806,17 @@ def _scan_multiline_strings(
             if not (first or hashed):
                 continue
             first = False
+            refuse: str | None = ''
+            if label == 'high-entropy string':
+                at_lines = {ln - 1 - line_offset for ln, _h, _t in copies}
+                refuse = _no_rewrite_reason(val, lineno - 1 - line_offset, at_lines, lines, in_runs)
+            if refuse is None:
+                continue
             covered.add(val)
             taken[val].add(lineno)
-            raw = (
-                val.replace('\n', '\\n')
-                if '\n' in val
-                else lines[lineno - 1 - line_offset].rstrip()
-            )
+            if lineno not in raws:
+                raws[lineno] = lines[lineno - 1 - line_offset].rstrip()
+            raw = val.replace('\n', '\\n') if '\n' in val else raws[lineno]
             existing_findings.append(
                 _make_finding(
                     filepath,
@@ -2692,6 +2827,9 @@ def _scan_multiline_strings(
                     raw=raw,
                 )
             )
+            if refuse:
+                existing_findings[-1]['refuse_reason'] = refuse
+    _refuse_encoded_lines(existing_findings, {i + 1 + line_offset for i in in_runs})
 
 
 def should_scan_file(
