@@ -4514,3 +4514,11 @@ class TestExternalDuplicateOfUrlPasswordIsSwept:
         assert unresolved == 0
         assert pw not in app.read_text(encoding='utf-8')
         assert pw[:4] not in out.out + out.err
+
+
+def test_betterleaks_2_report_names_the_version(tmp_path):
+    target, _ = _make_bl_target(tmp_path)
+    report = tmp_path / 'bl2.json'
+    report.write_text(json.dumps({'schema_version': '1', 'findings': []}), encoding='utf-8')
+    with pytest.raises(ValueError, match=r'2\.x report'):
+        ingest_betterleaks(str(report), str(target))
