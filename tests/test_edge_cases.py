@@ -4,6 +4,7 @@ no other test noticed. Every secret is made up and built from parts."""
 from __future__ import annotations
 
 import io
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -469,3 +470,17 @@ def test_setup_guide_lists_every_file():
     text = guide.read_text(encoding='utf-8')
     files = [*(root / 'credactor').glob('*.py'), *(root / 'tests').glob('*.py')]
     assert [f.name for f in files if f'    {f.name}' not in text] == []
+
+
+def test_history_finds_a_key_added_to_a_list(tmp_path):
+    keys = [random.Random(n).randbytes(48).hex()[:64] for n in range(3)]
+    rows = [f'{name} {key}\n' for name, key in zip(('alpha', 'beta', 'gamma'), keys, strict=True)]
+    repo = _repo(tmp_path)
+    for count in (2, 3):
+        body = ''.join(rows[:count])
+        (repo / 'a.py').write_text(f'KEYS = """\n{body}"""\n', encoding='utf-8')
+        _commit(repo, f'{count} keys')
+    found = scan_git_history(str(repo), config=Config(no_color=True))
+    assert sorted((f['line'], f['full_value']) for f in found) == [
+        (n + 2, key) for n, key in enumerate(keys)
+    ]

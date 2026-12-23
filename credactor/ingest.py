@@ -1642,6 +1642,13 @@ def deduplicate_findings(
             # TruffleHog Verified duplicate may carry 'critical'; merge to the
             # higher severity so the escalation is honoured (count unchanged).
             survivor = result[seen[key]]
+            if survivor.get('refuse_reason') and not f.get('refuse_reason'):
+                # The scan refused to rewrite the value by its look alone, and a report
+                # names it. Keep both: this one is replaced, the other still stands
+                # for the rest of its block.
+                seen[key] = len(result)
+                result.append(f)
+                continue
             if survivor.get('no_sweep') and not f.get('no_sweep'):
                 # The survivor is a part cut out of a URL, and this finding
                 # (native or from an external report) names the same value on

@@ -2999,6 +2999,7 @@ def _find_delim_blocks(full_text: str, open_delim: str, close_delim: str) -> lis
 _ENCODED_REASON = 'the value is one line of a longer encoded block'
 _PUBLIC_REASON = 'the value is part of a public key or certificate'
 _PUBLIC_HEADER_RE = re.compile(r'-----BEGIN (?![A-Z0-9 ]*PRIVATE)[A-Z0-9 ]+-----\s*\Z')
+_ENCODED_CERT = 'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS'  # "-----BEGIN CERTIFICATE" as Base64
 _SSH_PUBLIC_RE = re.compile(r'(?:\bssh-(?:rsa|dss|ed25519)|\becdsa-sha2-\w+|@openssh\.com)\s+\Z')
 _ENCODED_LINE_RE = re.compile(r'\s*[A-Za-z0-9+/=_-]{40,}\s*')
 _ENCODED_FIRST_RE = re.compile(r'.*["\'`]\s*[A-Za-z0-9+/=_-]{40,}\s*')
@@ -3028,6 +3029,32 @@ def _encoded_run(lines: list[str], idx: int) -> range:
     )
 
 
+_HEX_VALUE_RE = re.compile(r'[0-9a-fA-F]{32,128}')
+_HASH_OF_FILE_RE = re.compile(r'\s*[0-9a-fA-F]{32,128}(?: [ *]|\t)\S')  # as sha256sum prints it
+_HASH_ROW_RE = re.compile(r'\s*[0-9a-fA-F]{32,128}(?P<text>[ \t]+\S.*)?\s*')
+_COMMIT_BEFORE_RE = re.compile(r'\b(?:commit|revision|rev|tree|parent|blob)s?[ \t:=/]+\Z', re.I)
+_LINK_BEFORE_RE = re.compile(r'://[^\s"\'`<>]*\Z')
+
+
+def _is_hash_row(lines: list[str], idx: int) -> bool:
+    """Whether the line at *idx* belongs to a list of checksums or commits, or to a
+    hex dump: a hash with a file name behind it, two adjacent lines that open with
+    a hash and go on with text, or three that hold nothing but a hash."""
+
+    def row(i: int) -> re.Match[str] | None:
+        return _HASH_ROW_RE.fullmatch(lines[i][:512]) if 0 <= i < len(lines) else None
+
+    here = row(idx)
+    if here is None:
+        return False
+    if _HASH_OF_FILE_RE.match(lines[idx]):
+        return True
+    near = [row(i) is not None for i in range(idx - 2, idx + 3)]
+    if here['text']:
+        return near[1] or near[3]
+    return any(all(near[i : i + 3]) for i in range(3))
+
+
 _DOTTED_CHARS = string.ascii_letters + string.digits + '_.-'
 
 
@@ -3035,6 +3062,9 @@ def _is_name_in_code(val: str, text: str) -> bool:
     """Whether *val* on the line *text* is an identifier: a member or a key. A
     random value next to a dot (<id>.<secret>, a part of a JWT) is not: it holds
     more digits than a name does, or its dotted text starts like a JWT."""
+    left, sign, right = val.partition('=')
+    if sign and left == right and left.isidentifier():
+        return True  # f(name=name)
     at = text.find(val) if val.isidentifier() else -1
     if at < 0 or sum(c.isdigit() for c in val) > 3:
         return False
@@ -3047,15 +3077,16 @@ def _is_name_in_code(val: str, text: str) -> bool:
 def _no_rewrite_reason(
     val: str, at: int, copies: set[int], lines: list[str], in_runs: set[int]
 ) -> str | None:
-    """Why the high-entropy string *val* on line index *at* must not be rewritten,
-    '' when it may be, or None when the encoded block it belongs to is reported
-    already. Public data (a certificate, an image) and names in code pass for a
-    secret here, and replacing them breaks the file. *copies* are the indexes of
-    all lines that hold *val*, *in_runs* those of the blocks reported so far."""
+    """Why the random value *val* on line index *at* must not be rewritten, '' when it
+    may be, or None when the encoded block it belongs to is reported already. Only its
+    look makes it a finding, so public data (a certificate, an image, a checksum), a
+    link and a name in code pass for a secret here, and replacing them breaks the
+    file. *copies* are the indexes of all lines that hold *val*, *in_runs* those of
+    the blocks reported so far."""
     if at in in_runs:
         return None
     pos = lines[at].find(val)
-    if _SSH_PUBLIC_RE.search(lines[at], max(0, pos - 64), pos):
+    if val.startswith(_ENCODED_CERT) or _SSH_PUBLIC_RE.search(lines[at], max(0, pos - 64), pos):
         return _PUBLIC_REASON
     run = _encoded_run(lines, at)
     if at in run:
@@ -3064,8 +3095,20 @@ def _no_rewrite_reason(
         if public or len(run) >= 3:
             in_runs.update(run)
             return _PUBLIC_REASON if public else _ENCODED_REASON
+    if len(val) >= 512 or lines[at].endswith(';base64,', 0, pos):
+        return 'the value is an encoded file'
     if any(_is_name_in_code(val, lines[i]) for i in copies):
         return 'the value is a name in code'
+    if sum(c.isdigit() for c in val) <= 3:
+        return 'the value reads as text, a path or a name'
+    is_hex = _HEX_VALUE_RE.fullmatch(val) is not None
+    for i in copies:
+        start = lines[i].find(val)
+        before = lines[i][max(0, start - 512) : max(0, start)]
+        if _LINK_BEFORE_RE.search(before):
+            return 'the value is part of a link'
+        if is_hex and (_COMMIT_BEFORE_RE.search(before[-32:]) or _is_hash_row(lines, i)):
+            return 'the value is in a list of checksums or names a commit'
     return ''
 
 
@@ -3086,10 +3129,12 @@ def _scan_multiline_strings(
     line_offset: int = 0,
     skip_lines: set[int] | None = None,
     logged_allowlist_lines: set[int] | None = None,
+    only_lines: set[int] | None = None,
 ) -> None:
     """Detect credentials inside triple-quoted strings and JS template literals.
     This is a best-effort heuristic: it concatenates the contents of multi-line
-    string blocks and runs the value-pattern scan on the combined text.
+    string blocks and runs the value-pattern scan on the combined text. With
+    *only_lines* (the lines a commit adds), a value counts on those lines alone.
     """
     # A value already reported (by the line scan, for a token on a normal line
     # inside the block, or by another rule here) is not reported again at the
@@ -3201,6 +3246,8 @@ def _scan_multiline_strings(
                 continue
             if lineno in taken.setdefault(val, set()):
                 continue
+            if only_lines is not None and lineno not in only_lines:
+                continue
             line_text = lines[lineno - 1 - line_offset]
             known = line_existing.setdefault(lineno, [])
             if _overlaps_line_finding(val, label, line_text, known):
@@ -3227,7 +3274,7 @@ def _scan_multiline_strings(
                 continue
             first = False
             refuse: str | None = ''
-            if label == 'high-entropy string':
+            if label in _HEURISTIC_VALUE_LABELS:
                 at_lines = {ln - 1 - line_offset for ln, _h, _t in copies}
                 refuse = _no_rewrite_reason(val, lineno - 1 - line_offset, at_lines, lines, in_runs)
             if refuse is None:

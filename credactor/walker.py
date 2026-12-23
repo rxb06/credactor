@@ -574,6 +574,7 @@ def _flush_history_blocks(
             allowlist,
             line_offset=start_ln - 1,
             logged_allowlist_lines=logged_allowlist_lines,
+            only_lines=added_linenos,
         )
         for f in run_findings[before:]:
             if f['line'] in added_linenos:

@@ -22,6 +22,7 @@ from unittest import mock
 import pytest
 
 from credactor.config import Config
+from credactor.ingest import deduplicate_findings
 from credactor.masking import MASK_FILL, partial_mask
 from credactor.redactor import (
     _derive_env_var_name,
@@ -6593,6 +6594,12 @@ _IMAGE = '\n'.join(
 )
 
 
+_HEX = [random.Random(n).randbytes(32).hex() for n in range(3)]
+_LONG_PATH = 'windows/win32/api/shlobj_core/nf-shlobj_core-shgetknownfolderpath-overview'
+_BASE64_150 = base64.b64encode(random.Random(9).randbytes(150)).decode()
+_BASE64_CERT = base64.b64encode(b'-----BEGIN CERTIFICATE-----\n' + _BASE64_150.encode()).decode()
+
+
 class TestPublicDataInBlocks:
     """Certificates, public keys, images and names pass for secrets in a
     multi-line string. They are reported, but a rewrite would break them."""
@@ -6659,6 +6666,69 @@ class TestPublicDataInBlocks:
         after = Path(path).read_text()
         assert _GITHUB not in after
         assert cert in after
+
+    @pytest.mark.parametrize(
+        'body',
+        [
+            f'{_HEX[0]}  pkg-1.0.tar.gz\n',
+            f'{_HEX[0]} *pkg-1.0.zip\n',
+            f'{_HEX[0]} Fix a typo\n{_HEX[1]} Add a test\n',
+            f'{_HEX[0]}\n{_HEX[1]}\n{_HEX[2]}\n',
+            f'Behaves as in\ncommit {_HEX[0]} of upstream.\n',
+            f'commit {_HEX[0]}\nAuthor: A <a@example.com>\n',
+            f'https://git.example.com/a/b/blob/{_HEX[0]}/lib/ssl.py#L10\n',
+            f'https://docs.example.com/{_LONG_PATH}.html\n',
+            f'https://docs.example.com/v2/r2024/{_LONG_PATH}\n',
+            f'<img src="data:image/png;base64,{_BASE64_150}">\n',
+            f'caBundle: {_BASE64_CERT}\n',
+            f'icon: {_BASE64_150 * 3}\n',
+            'f(allow_typed_dict_special_forms=allow_typed_dict_special_forms)\n',
+        ],
+    )
+    @pytest.mark.parametrize(
+        ('name', 'text'), [('a.py', 'D = """\n{}"""\n'), ('a.js', 'const d = `\n{}`;\n')]
+    )
+    def test_checksums_links_and_files_are_left_alone(self, make_file, body, name, text):
+        path = make_file(name, text.format(body))
+        config = Config(no_backup=True)
+        findings = scan_file(path, config=config)
+        assert findings
+        assert batch_replace_in_file(path, findings, config) == (0, len(findings))
+        assert Path(path).read_text() == text.format(body)
+
+    @pytest.mark.parametrize(
+        'body',
+        [
+            f'{_HEX[0]}\n',
+            f'{_HEX[0]}\n{_HEX[1]}\n',
+            f'token {_HEX[0]}\n',
+            f'alpha {_HEX[0]}\nbeta {_HEX[1]}\n',
+        ],
+    )
+    def test_hex_keys_are_replaced(self, make_file, body):
+        after = _fixed(make_file, 'a.py', f'D = """\n{body}"""\n')
+        assert not any(h in after for h in _HEX)
+
+    def test_key_of_a_long_list_named_by_a_report_is_replaced(self, make_file):
+        rows = [base64.b64encode(random.Random(n).randbytes(48)).decode() for n in range(4)]
+        path = make_file('a.py', 'KEYS = """\n' + '\n'.join(rows) + '\n"""\n')
+        config = Config(no_backup=True)
+        found = scan_file(path, config=config)
+        assert [f['line'] for f in found] == [2]
+        for line in (2, 3):
+            named = {**found[0], 'line': line, 'full_value': rows[line - 2], 'type': 'gitleaks:key'}
+            del named['refuse_reason']
+            found.append(named)
+        assert batch_replace_in_file(path, deduplicate_findings(found), config) == (2, 1)
+        assert Path(path).read_text().splitlines()[1:5] == [_MARK, _MARK, *rows[2:]]
+
+    def test_name_after_a_stray_backtick_still_parses(self, make_file):
+        name = 'allow_typed_dict_special_forms'
+        text = f'# a stray ` here\nf({name}={name})\n# and ` one\n'
+        path = make_file('a.py', text)
+        config = Config(no_backup=True)
+        batch_replace_in_file(path, scan_file(path, config=config), config)
+        assert Path(path).read_text() == text
 
     def test_random_value_in_dotted_text_is_replaced(self, make_file):
         secret = base64.urlsafe_b64encode(random.Random(8).randbytes(48)).decode()
