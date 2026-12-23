@@ -202,6 +202,7 @@ credactor/
     config.py            # .credactor.toml loading
     gitignore.py         # .gitignore matching
     ingest.py            # external scanner ingestion (Gitleaks, TruffleHog, Betterleaks)
+    masking.py           # partial masks
     patterns.py          # regexes, constants
     redactor.py          # file modification, backups
     report.py            # text/JSON/SARIF output
@@ -214,6 +215,7 @@ scripts/
     audit_wheel.py       # supply chain: verify wheel matches repo
 tests/
     __init__.py
+    _straddle_samples.py           # tokens for the line limit tests
     conftest.py
     benchmark/                     # detection benchmark corpus
     differential/                  # differential snapshot tests
@@ -222,8 +224,10 @@ tests/
     test_cli.py
     test_config.py
     test_detection_benchmark.py
+    test_edge_cases.py
     test_gitignore.py
     test_ingest.py
+    test_masking.py
     test_patterns.py
     test_redactor.py
     test_redactor_properties.py

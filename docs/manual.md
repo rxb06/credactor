@@ -246,6 +246,11 @@ and closing quotes are inside the diff hunk (3 lines of context), so one added
 in the middle of a long docstring is not seen. Provider tokens and named
 credentials on added lines are found either way.
 `.credactorignore` filename and `file:line` rules apply to history findings.
+A `file:line` rule matches by line number in every scanned commit, where that
+line may have held something else. A `[WARN]` says how many lines of older
+commits such rules hid.
+Git runs with fixed settings and fetches nothing, so a partial clone
+(`--filter=blob:none`) with missing objects exits 2. Scan a full clone.
 **Read-only: it forces dry-run even with `--fix-all`**: history findings
 reference committed content, not files on disk, so they cannot be redacted in
 place. To purge a committed secret, rewrite history (e.g. `git filter-repo`)
@@ -325,7 +330,10 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   goes inside the existing quotes (`token = "${GITHUB_TOKEN}"`). In `.sh`,
   `.bash`, `.env`, and `.env.*` files, a secret in its own single quotes
   becomes `"${VAR}"` so it expands at runtime, while a secret inside a longer
-  single-quoted string becomes `REDACTED_BY_CREDACTOR`. Backtick-quoted values
+  single-quoted string becomes `REDACTED_BY_CREDACTOR`. In `.sh` and `.bash`
+  files, a secret inside a heredoc or a string that spans lines becomes
+  `${VAR}` where the shell expands it and `REDACTED_BY_CREDACTOR` where it does
+  not. Backtick-quoted values
   in Go raw strings and JS template literals keep their backticks across
   replacement modes.
   Such findings still count as *replaced*. `${VAR}` is a real lookup only
@@ -878,7 +886,7 @@ credactor --from-gitleaks gl.json --fix-all --yes .
 trufflehog filesystem . --no-verification --json > th.json
 credactor --from-trufflehog th.json --ci .
 
-betterleaks dir . -f json -r bl.json
+betterleaks dir . -f json -r bl.json   # Betterleaks 1.x
 credactor --from-betterleaks bl.json --dry-run .
 ```
 
@@ -900,6 +908,7 @@ credactor --from-betterleaks bl.json --dry-run .
 > `--redact` flag (see [Stale reports](#stale-reports)), and note that
 > `--validation` is opt-in and makes live provider API calls, so a plain
 > `betterleaks dir` stays offline. Verified against Betterleaks 1.8.1 and 1.10.1.
+> Betterleaks 2.x writes another report format, which is refused with exit 2.
 
 Verified behaviour and **requirements**:
 
@@ -1356,6 +1365,15 @@ detail; these are the behaviours most likely to surprise.)
   `postgres://admin:2024/<alnum>@db.example.com/app` is reported. Under
   `--replace-with env` and `--replace-with mask`, URL password and query parts
   always take `REDACTED_BY_CREDACTOR`.
+- **URL user names with a slash.** A URL such as `amqp://team/app:<password>@host`
+  or `smb://CORP/user:<password>@host` is not matched. With the slash written as
+  `%2F`, as the URL standard asks, it is.
+- **Webhook URLs in other forms.** Slack and Discord webhook URLs are found with
+  or without `https://`, but not with escaped slashes (`https:\/\/`, as some
+  JSON writers do), percent-encoding, an upper-case host or a port.
+- **Unquoted values end at `#`, `;`, `,`, `]`, `}` or a quote, and quoted values
+  at the first matching quote.** The rest of a password that holds one of these,
+  or an escaped quote, stays in the file.
 - **Overlap-tail artifacts.** When any scanner (native or ingested) reports a
   shorter substring of a longer on-disk secret (overlapping rules, or a
   connection string truncated at the port), redacting the substring leaves a

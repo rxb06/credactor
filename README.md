@@ -220,7 +220,7 @@ credactor --from-gitleaks gl.json --fix-all --yes .
 trufflehog filesystem . --no-verification --json > th.json
 credactor --from-trufflehog th.json --fix-all --yes .
 
-betterleaks dir . -f json -r bl.json
+betterleaks dir . -f json -r bl.json   # Betterleaks 1.x
 credactor --from-betterleaks bl.json --fix-all --yes .
 ```
 

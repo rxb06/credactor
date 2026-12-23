@@ -9,7 +9,9 @@ credactor --dry-run /path/to/project
 ```
 
 Shows findings without touching files. If you installed with pip into the
-active environment, `python -m credactor` works too.
+active environment, `python -P -m credactor` works too. Without `-P`, Python
+looks for modules in the current directory first, so do not leave it out inside
+a repository you do not trust.
 
 Gitignored files, usually including a local `.env`, are skipped when walking a
 directory. The text report lists them under "not scanned -- covered by
@@ -447,7 +449,7 @@ credactor --from-gitleaks gitleaks.json --fix-all --yes .
 trufflehog filesystem . --no-verification --json > trufflehog.json
 credactor --from-trufflehog trufflehog.json --ci .
 
-# Betterleaks JSON report (use `betterleaks dir`, not `betterleaks detect`)
+# Betterleaks 1.x JSON report (use `betterleaks dir`, not `betterleaks detect`)
 betterleaks dir . -f json -r bl.json
 credactor --from-betterleaks bl.json --dry-run .
 ```

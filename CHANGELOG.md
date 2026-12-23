@@ -14,6 +14,34 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 
 ## [2.8.0] - 2026-12-22
 
+### Upgrade impact
+
+`--ci` can start to fail on files that passed with 2.7.5, because more is found:
+
+- More secrets are found inside multi-line strings, in backtick strings and in
+  URLs, and there are rules for many more vendors.
+- A secret inside a multi-line string is reported at its own line, not at the
+  line that opens the string. `file:line` entries in `.credactorignore` may
+  need the new line number.
+- `--scan-history` applies `.credactorignore`, so it can report less than before.
+- `--scan-history` and `--staged` fetch nothing. A partial clone with missing
+  objects exits 2 instead of downloading them.
+- Prompts go to stderr when stdout is redirected.
+- Next to a provider token, the login of a URL is replaced in parts and the rest
+  of the URL stays.
+- Scans take about 10 to 20 percent longer than with 2.7.5 on Python code.
+
+### Security
+
+- **Git settings of the scanned repository.** `--staged` and `--scan-history`
+  could run a program named in the `.git/config` of the repository they scan,
+  for example as its file monitor or text converter. They now call git with
+  fixed settings. Older versions are affected: do not use these two options on
+  a repository whose `.git` folder you did not create yourself.
+- **Modules in the current directory.** `python -m credactor` started inside a
+  repository could import a `json.py` from it. The current directory is now
+  dropped first. The docs recommend `python -P -m credactor`.
+
 ### Added
 
 - **Partial mask replacement mode (`--replace-with mask`, #33).** Rewrites plain
@@ -54,10 +82,12 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 
 ### Changed
 
-- **Keyword gate on value patterns.** Pre-screens each line and multi-line
-  block with literal substrings before running value regexes, reducing scan
-  time by 7.7% on Python 3.14 stdlib (15.109 s to 13.945 s median) and 7.6% on
-  `.venv/lib` (8.857 s to 8.188 s median) with all the new rules active.
+- **Keyword gate on value patterns.** Each line and multi-line block is checked
+  for a few literal strings before the value regexes run, which makes up for
+  part of the time the new rules take.
+- **Public data in multi-line strings.** Certificates, public keys, checksums,
+  encoded images and similar long blocks inside a multi-line string are reported
+  but not rewritten by `--fix-all`, which counts them as failed and exits 1.
 
 ### Fixed
 
@@ -74,7 +104,7 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   where found (with `REDACTED_BY_CREDACTOR` under `--replace-with env` and
   `--replace-with mask`), not swept from the rest of the file unless it is
   also reported on its own, and the rest of the URL is kept. Placeholders such
-  as `${VAR}`, `{pw}` or `****` are left. `$NAME` and `{{name}}` are left only
+  as `${VAR}`, `{pw}`, `%s`, `<password>` or `****` are left. `$NAME` and `{{name}}` are left only
   when the name does not look like a secret. A password that holds an `@` is
   taken up to the last `@` before the path.
 - **URLs joined without a space.** In a list such as
@@ -93,9 +123,10 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   macaroon prefix (`pypi-AgEIcHlwaS5vcmc` or `pypi-AgENdGVzdC5weXBpLm9yZw`) so
   package names such as `pypi-simple-repository-browser` are no longer
   flagged or rewritten under `--fix-all`.
-- **Prefixed token names.** Unquoted `.env` and YAML values under names such as
-  `SLACK_BOT_TOKEN`, `GITHUB_OAUTH_TOKEN` or `GOOGLE_REFRESH_TOKEN` were not
-  reported.
+- **Prefixed token names.** Values under names such as `SLACK_BOT_TOKEN`,
+  `GITHUB_OAUTH_TOKEN` or `GOOGLE_REFRESH_TOKEN` were not reported, neither
+  unquoted in `.env` and YAML nor quoted in code. A constant that only holds a
+  name, such as `X_ACCESS_TOKEN = "X-Access-Token-Header"`, can now be reported.
 - **Provider tokens containing a placeholder word.** A real token was ignored
   when one of its segments was a word such as `todo` or `change`. It is now
   ignored only when the whole token body is placeholder words or a run of `x`.
@@ -120,7 +151,7 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   single-quoted string becomes `REDACTED_BY_CREDACTOR`.
 - **Backtick-quoted values.** Replacing a value in a JavaScript template
   literal or Go raw string removed the backticks and broke the code. They now
-  stay.
+  stay. A value in backticks that holds a space or a `;` is now found.
 - **`--scan-history` paths and lines.** Findings in a file with non-ASCII
   characters in its path were listed under another file, and line numbers were
   off after a `\ No newline at end of file` marker.
@@ -137,6 +168,30 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   as a secret. A value in backticks in a shell comment still is.
 - **Ingested findings inside a wider one.** When the wider finding is
   replaced, the one inside it counts as resolved instead of failed.
+- **Text around a value stays.** `--fix-all` no longer removes the code or markup
+  after a URL (a backtick, a closing tag, `)` or `;`), the closing `)` of a call
+  or of `$(...)` after an unquoted value, or a closing tag.
+- **Whole tokens.** GitHub installation tokens that hold a JWT and GitLab tokens
+  with a dot and a checksum were cut at the first dot, and the rest stayed in
+  the file.
+- **Passwords hidden by other text.** A word such as `todo`, many slashes or
+  padding in the host, path or query of a URL no longer hides its password, and
+  neither does a variable in front of it. A commented URL loses its password
+  together with its token.
+- **Fixing from a report.** A reported plain word such as `postgres` is replaced
+  only as the value of a credential name, not in every line that holds it, and
+  quotes in the file are kept.
+- **Redacted values.** `Bearer REDACTED_BY_CREDACTOR`, `process.env["NAME"]` and
+  similar results of `--fix-all` are no longer reported by the next run.
+- **`--scan-history` reads every added line.** A line that looks like a diff
+  header, or a form feed or similar separator in a line, no longer hides the
+  secrets after it. `file:line` ignore entries still
+  match by line number in every commit; a `[WARN]` now counts the lines of older
+  commits they hid.
+- **Redirected output on Windows.** The text report stopped with an error when
+  stdout could not hold a character. Such characters are now escaped.
+- **Slow lines.** Some crafted lines of a few kilobytes took from seconds to
+  minutes. All tested ones of 64 KB now take under half a second.
 
 ## [2.7.5] - 2026-10-22
 
