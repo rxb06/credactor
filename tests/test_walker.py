@@ -1352,6 +1352,15 @@ class TestGitConfigOfTheScannedRepository:
         self._git(repo, 'config', *setting)
         assert self._scan(repo / sub) == clean
 
+    def test_partial_clone_is_an_error_and_fetches_nothing(self, tmp_path):
+        source = self._repo(tmp_path)
+        self._git(source, 'config', 'uploadpack.allowFilter', 'true')
+        self._git(source, 'commit', '-qm', 'two')
+        url = f'file://{source}'
+        self._git(tmp_path, 'clone', '-q', '--filter=blob:none', url, 'part')
+        with pytest.raises(GitUnavailableError, match='scan a full clone'):
+            scan_git_history(str(tmp_path / 'part'), config=Config(no_color=True))
+
     def test_line_entry_that_hides_an_old_commit_is_counted(self, tmp_path, caplog):
         repo = self._repo(tmp_path)
         (repo / '.credactorignore').write_text('svc/app.py:1\n')

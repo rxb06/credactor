@@ -651,6 +651,9 @@ def scan_git_history(
         if _has_no_commits(str(root_path)):
             logger.info('No commits to scan yet: %s', error)
             return []
+        if 'promisor' in error:
+            # Objects a partial clone left out are not fetched: see _git_env.
+            error += ' (this is a partial clone: scan a full clone instead)'
         raise GitUnavailableError(f'git log failed: {error}')
 
     # A repo deeper than the window would otherwise produce an all-clear

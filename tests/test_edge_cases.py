@@ -459,3 +459,13 @@ def test_history_same_value_in_two_files_is_found_in_both(tmp_path):
     (repo / 'b.py').write_text(f'B = """\n{HEX}\n"""\nw = 4\n')
     _commit(repo, 'one')
     assert _history(repo) == [('a.py', 2, HEX), ('b.py', 2, HEX)]
+
+
+def test_setup_guide_lists_every_file():
+    root = Path(__file__).resolve().parents[1]
+    guide = root / 'docs' / 'setup.md'
+    if not guide.exists():
+        pytest.skip('docs are not part of this tree')
+    text = guide.read_text(encoding='utf-8')
+    files = [*(root / 'credactor').glob('*.py'), *(root / 'tests').glob('*.py')]
+    assert [f.name for f in files if f'    {f.name}' not in text] == []
