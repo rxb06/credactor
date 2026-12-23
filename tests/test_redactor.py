@@ -6555,8 +6555,19 @@ class TestUrlFixesStayQuick:
             lambda n: '(' * (n // 2) + ')' * (n // 2),
             lambda n: '&&' * (n // 2),
             lambda n: '${' * (n // 2),
+            lambda n: '`' + '${a password=b9 ' * (n // 16),
         ],
-        ids=['commas', 'schemes', 'hosts', 'keys', 'query', 'brackets', 'ands', 'variables'],
+        ids=[
+            'commas',
+            'schemes',
+            'hosts',
+            'keys',
+            'query',
+            'brackets',
+            'ands',
+            'variables',
+            'open_variables',
+        ],
     )
     @pytest.mark.parametrize('name', ['a.py', 'a.js', 'a.sh'])
     def test_scan(self, line, name):

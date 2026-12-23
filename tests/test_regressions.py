@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import random
 import string
 import subprocess
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -19,6 +21,7 @@ from credactor.redactor import batch_replace_in_file
 from credactor.scanner import scan_file, scan_line
 from credactor.suppressions import AllowList
 from credactor.utils import _HiddenParts
+from credactor.walker import scan_git_history, scan_staged_files
 
 MARK = 'REDACTED_BY_CREDACTOR'
 ALNUM = string.ascii_letters + string.digits
@@ -30,6 +33,8 @@ def made_up(seed: str, size: int, alphabet: str = ALNUM) -> str:
 
 PW, PW2 = made_up('pw', 18), made_up('pw2', 20)
 HEX = made_up('hex', 32, '0123456789abcdef')
+HEX2 = made_up('hex2', 32, '0123456789abcdef')
+HEX3 = made_up('hex3', 32, '0123456789abcdef')
 VAULT = 'hv' + 's.' + made_up('v', 24)
 GITHUB = 'gh' + 'p_' + made_up('g', 36)
 GITLAB = 'gl' + 'pat-' + made_up('l', 20)
@@ -219,3 +224,142 @@ class TestReports:
     def test_end_of_a_hidden_value_is_hidden(self, size):
         secret = made_up('hidden', 40)
         assert _HiddenParts({secret}).cover(secret[-size:] + '@api.acme.io')
+
+
+def test_words_with_dashes_in_front_of_a_token_are_no_account_name(tmp_path):
+    text = 'client_secret: "{}:{}"\n'
+    assert fixed(tmp_path, 'c.yaml', text.format('lamp-oil-red', GITHUB)) == text.format(MARK, MARK)
+
+
+@pytest.mark.parametrize('name', ['oauth2', 'x-access-token', 'x-oauth-basic', 'x-token-auth'])
+def test_account_name_in_front_of_a_token_stays(tmp_path, name):
+    text = 'client_secret: "{}:{}"\n'
+    assert fixed(tmp_path, 'c.yaml', text.format(name, GITHUB)) == text.format(name, MARK)
+
+
+@pytest.mark.parametrize('scheme', ['ApiKey', 'Basic', 'token', 'Bearer'])
+def test_scheme_in_front_of_a_variable_with_a_digit_stays(tmp_path, scheme):
+    text = f'token="{scheme} ${{DB2_PW}}"\n'
+    assert fixed(tmp_path, 'run.sh', text) == text
+
+
+def test_host_name_in_front_of_a_token_stays(tmp_path):
+    text = 'client_id: "db1.example.com:{}"\n'
+    assert fixed(tmp_path, 'c.yaml', text.format(GITHUB)) == text.format(MARK)
+
+
+@pytest.mark.parametrize('sign', ['+', ' +', '+ ', ' + ', ', '])
+def test_code_between_two_strings_stays(tmp_path, sign):
+    text = f'log("token="+req.session.accessTokenValue{sign}"x");\n'
+    assert fixed(tmp_path, 'a.js', text) == text
+
+
+@pytest.mark.parametrize('value', ['${DB_PW=}', '${DB_PW:=}', '${DB_PW:=$OTHER}'])
+def test_variable_with_an_empty_default_stays(tmp_path, value):
+    text = f'DATABASE_PASSWORD={value}\n'
+    assert fixed(tmp_path, 'c.properties', text) == text
+
+
+@pytest.mark.parametrize(
+    'ext', ['py', 'js', 'jsx', 'ts', 'tsx', 'go', 'java', 'kt', 'php', 'rb', 'cs']
+)
+def test_part_of_a_list_stays_in_code(tmp_path, ext):
+    text = 'auth_token = session.accessTokenValue[1:]\n'
+    assert fixed(tmp_path, f'a.{ext}', text) == text
+
+
+@pytest.mark.parametrize('mark', ['#', '//'])
+def test_password_with_a_bracket_in_a_comment_is_replaced(tmp_path, mark):
+    name = 'a.py' if mark == '#' else 'a.js'
+    assert PW[:6] not in fixed(tmp_path, name, f'{mark} password={PW[:6]}[{PW[6:]}]\n')
+
+
+@pytest.mark.parametrize('tag', ['br', 'hr', 'li', 'p', 'td', 'th', 'tr', 'div', 'span', 'LI'])
+def test_opening_tag_ends_a_value(tmp_path, tag):
+    text = f'<p>password={{}}<{tag}>token:{{}}</p>\n'
+    assert fixed(tmp_path, 'a.html', text.format(PW, PW2)) == text.format(MARK, MARK)
+
+
+def test_short_key_in_front_of_a_tag(tmp_path):
+    text = '<p>api_key={}</p><b>keep</b>\n'
+    assert fixed(tmp_path, 'a.html', text.format('k3Vq7mRz')) == text.format(MARK)
+
+
+def test_comment_about_classes_is_searched(tmp_path):
+    assert PW not in fixed(tmp_path, 'a.js', f'// classes password = "{PW}"\n')
+
+
+def test_token_with_a_prefix_as_user_name(tmp_path):
+    text = 'u = "https://ci-{}:{}@git.example.org/a"\n'
+    assert PW[:12] not in fixed(tmp_path, 'a.py', text.format(PW[:12], 'x'))
+    plain = text.format(PW[:12], '${PW}')
+    assert fixed(tmp_path, 'a.py', plain) == plain
+
+
+def test_full_stop_after_a_query_secret_stays(tmp_path):
+    text = '# see https://{}@h.example.com/x?key={}. Then go on\n'
+    after = fixed(tmp_path, 'a.py', text.format('svc:' + GITHUB, PW))
+    assert after == text.format('svc:' + MARK, MARK)
+
+
+@pytest.mark.parametrize(
+    'body',
+    [
+        f'{HEX * 4}  pkg-1.0.tar.gz\n',
+        f'{HEX} *pkg-1.0.zip\n',
+        f'{HEX.upper()}  pkg-1.0.zip\n',
+        f'{(HEX * 2).upper()}  \n{(HEX2 * 2).upper()}\n{(HEX3 * 2).upper()}\n',
+        f'{HEX}\n{HEX2}\n{HEX3}\n',
+        f'tree:\t{HEX}\n',
+        f'https/a/blob/{HEX}\n',
+        f'parent {HEX}\n',
+        f'Revision: {HEX}\n',
+    ],
+)
+def test_more_checksums_are_left_alone(tmp_path, body):
+    text = f'D = """\n{body}"""\n'
+    assert fixed(tmp_path, 'a.py', text) == text
+
+
+def test_heredoc_that_never_ends_is_not_read_as_text(tmp_path):
+    text = "cat <<EOF\nx\nTOKEN='{}'\n"
+    after = fixed(tmp_path, 'run.sh', text.format(GITHUB), replace_mode='env')
+    assert after == 'cat <<EOF\nx\nTOKEN="${GITHUB_TOKEN}"\n'
+
+
+def _git(repo, *args):
+    subprocess.run(
+        ['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_long_list_of_binary_files_is_cut(tmp_path, caplog):
+    _git(tmp_path, 'init', '-q')
+    for n in range(12):
+        (tmp_path / f'f{n:02}.py').write_bytes(b'\0')
+    (tmp_path / 'g.zz').write_bytes(b'\0')
+    _git(tmp_path, 'add', '-A')
+    _git(tmp_path, 'commit', '-qm', 'c')
+    with caplog.at_level(logging.WARNING, logger='credactor'):
+        scan_git_history(str(tmp_path), config=Config(no_color=True, extra_extensions={'.zz'}))
+    assert '13 file(s) were NOT scanned' in caplog.text
+    assert 'f09.py, ...' in caplog.text
+
+
+def test_git_that_goes_missing_before_show_is_an_error(tmp_path):
+    _git(tmp_path, 'init', '-q')
+    (tmp_path / 'a.py').write_text('x = 1\n')
+    _git(tmp_path, 'add', '-A')
+    real = subprocess.run
+
+    def run(args, **kwargs):
+        if 'show' in args:
+            raise FileNotFoundError('git')
+        return real(args, **kwargs)
+
+    with mock.patch('credactor.walker.subprocess.run', side_effect=run):
+        _found, errors = scan_staged_files(str(tmp_path), config=Config(no_color=True))
+    assert len(errors) == 1
