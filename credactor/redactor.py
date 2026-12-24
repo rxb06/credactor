@@ -324,17 +324,21 @@ _BESIDE_KEY_REASON = (
 )
 
 
+def _values_by_line(findings: list[Finding]) -> dict[tuple[str, int], list[str]]:
+    """The values found on each (file, line), without the headers of keys."""
+    values: dict[tuple[str, int], list[str]] = {}
+    for f in findings:
+        if not _is_key_header(f):
+            values.setdefault((f['file'], f['line']), []).append(f['full_value'])
+    return values
+
+
 def _secret_beside_key(
-    header: Finding, findings: list[Finding], config: Config, allowlist: AllowList | None
+    header: Finding, on_line: list[str], config: Config, allowlist: AllowList | None
 ) -> bool:
     """Whether the line of *header*, the scan's own finding with the whole line
-    as its value, still holds a secret without the values that *findings* name."""
+    as its value, still holds a secret without the values *on_line*."""
     text = header['full_value']
-    on_line = [
-        f['full_value']
-        for f in findings
-        if (f['file'], f['line']) == (header['file'], header['line']) and not _is_key_header(f)
-    ]
     for value in sorted(on_line, key=len, reverse=True):
         text = text.replace(value, DEFAULT_REPLACEMENT)
     if _holds_key_marker(text):
@@ -1300,8 +1304,12 @@ _BACKUP_REASON = (
 
 def _refuse_reason(filepath: str, finding: Finding) -> str | None:
     """Why *finding* is reported but never written to *filepath*, or None."""
-    name = Path(filepath).name.casefold().rstrip('. ')
-    return _BACKUP_REASON if name.endswith('.bak') else finding.get('refuse_reason')
+    return _BACKUP_REASON if is_backup(filepath) else finding.get('refuse_reason')
+
+
+def is_backup(filepath: str) -> bool:
+    """Whether *filepath* has the name of a backup, which is never rewritten."""
+    return Path(filepath).name.casefold().rstrip('. ').endswith('.bak')
 
 
 def _writable_findings(
@@ -1321,6 +1329,7 @@ def _writable_findings(
         return [], len(file_findings)
     writable: list[Finding] = []
     whole_keys = _whole_key_lines(file_findings)
+    values = _values_by_line(file_findings) if whole_keys else {}
     for f in file_findings:
         if reason := _refuse_reason(filepath, f):
             # A backup, or marked at ingest: reported, never written.
@@ -1335,9 +1344,10 @@ def _writable_findings(
             # value holding the whole block (BEGIN to END on one line) takes
             # the key with it, so it may be replaced. When a report names the
             # whole key on the same line, _apply_findings decides.
-            if (f['file'], f['line']) not in whole_keys:
+            at = (f['file'], f['line'])
+            if at not in whole_keys:
                 _warn_key_header(filepath, f['line'])
-            elif _secret_beside_key(f, file_findings, config, allowlist):
+            elif _secret_beside_key(f, values.get(at, []), config, allowlist):
                 logger.warning('%s:%d: not resolved: %s.', filepath, f['line'], _BESIDE_KEY_REASON)
             else:
                 writable.append(f)
@@ -1611,9 +1621,11 @@ def _one_per_value(
     seen: dict[tuple[str, int, str], int] = {}
     kept: list[Finding] = []
     whole_keys = _whole_key_lines(findings)
+    values = _values_by_line(findings) if whole_keys else {}
     for f in findings:
-        if _is_key_header(f) and (f['file'], f['line']) in whole_keys:
-            if _secret_beside_key(f, findings, config, allowlist):
+        at = (f['file'], f['line'])
+        if _is_key_header(f) and at in whole_keys:
+            if _secret_beside_key(f, values.get(at, []), config, allowlist):
                 kept.append({**f, 'refuse_reason': _BESIDE_KEY_REASON})
             continue
         key = (f['file'], f['line'], f['full_value'])
