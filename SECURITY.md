@@ -66,7 +66,7 @@ For the full security model, trust boundaries, hardening measures, and known lim
 
 ## Defensive measures by ID
 
-This table lists each hardening measure by ID, with a one-line summary and the function or constant that holds it. The SEC IDs are the ones used in [docs/security.md](docs/security.md) and the changelog. These IDs used to appear as comment prefixes in the source; most have been removed, and this table is now the record of why each of those defences exists. Hardening added later (SEC-41 to SEC-68 in 2.7.5) and items that never had an inline marker, such as SEC-08 and SEC-21, are documented only in [docs/security.md](docs/security.md), which is the full list.
+This table lists each hardening measure by ID, with a one-line summary and the function or constant that holds it. The SEC IDs are the ones used in [docs/security.md](docs/security.md), except SEC-40b and SEC-40c, which are listed only here. The changelog uses some of them. These IDs used to appear as comment prefixes in the source; most have been removed, and this table is now the record of why each of those defences exists. Hardening added later (SEC-41 to SEC-68 in 2.7.5) and items that never had an inline marker, such as SEC-08 and SEC-21, are documented only in [docs/security.md](docs/security.md), which is the full list.
 
 Where a defence guards an invariant that is not obvious from the code, the source keeps an explanatory comment next to it.
 

@@ -94,9 +94,9 @@ The Homebrew formula already includes it.
 
 ### Config File
 
-`.credactor.toml` in your project root, or a parent directory up to the repository root (the tool walks upward from the scan target, at most 5 levels). A config discovered **above** the repository root is refused: it is skipped with an `[ERROR]` on stderr ("Refusing to load config from outside project root"), not silently, and the scan continues with defaults. Pointing `--config` at it explicitly loads it with a warning, except under `--ci`, where an outside-root `--config` is refused and the run stops with exit 2.
+`.credactor.toml` in your project root, or a parent directory up to the repository root (the tool walks upward from the scan target, at most 5 levels). Outside a git repository only a config in the scanned directory itself is loaded. One in a parent directory, or beside a single file you name as the target, is refused with an `[ERROR]`, and you have to name it with `--config` (not under `--ci`). A config discovered **above** the repository root is refused: it is skipped with an `[ERROR]` on stderr ("Refusing to load config from outside project root"), not silently, and the scan continues with defaults. Pointing `--config` at it explicitly loads it with a warning, except under `--ci`, where an outside-root `--config` is refused and the run stops with exit 2.
 
-The nearest file wins, and parent configs are not merged. A config you name with `--config` must load: if it is missing, unreadable or not valid TOML, the run exits 2. A discovered config that fails to parse only prints a warning, and the scan uses the defaults.
+The nearest file wins, and parent configs are not merged. A config you name with `--config` must load: if it is missing, unreadable or not valid TOML, the run exits 2. A discovered config with invalid TOML only prints a warning, and the scan uses the defaults. A config that is not UTF-8 stops the run with exit 2.
 
 ```toml
 # .credactor.toml

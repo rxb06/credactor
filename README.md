@@ -98,7 +98,7 @@ credactor --dry-run .
 ======================================================================
 
   FILE: config.py
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line    3  [HIGH]  [variable:db_password]
            db_password = "h8Tq[REDACTED]"
   Line    4  [CRITICAL]  [pattern:AWS access key]
@@ -126,7 +126,9 @@ as `winpty credactor .`.
 
 **3. Check, then clean up the backups.** Each `.bak` still holds the original
 secret, and Credactor never edits your `.gitignore`, so a plain `git add .`
-would stage it.
+would stage it. The backup of a `.env` file (`.env.bak`) is scanned like any
+`.env.*` file: until you delete it or ignore `*.bak`, the next scan reports it
+and the next `--fix-all` rewrites it.
 
 ```bash
 diff config.py.bak config.py         # check what changed
@@ -257,7 +259,8 @@ comments and whatever their randomness. Heuristic matches must also look
 random enough, and a bare hex or Base64 value is reported only when it is
 quoted or assigned to a credential-named variable, which spares git SHAs and
 checksums. Placeholders such as `changeme`, environment lookups and template
-references are not flagged.
+references are not flagged. A plain word such as `changeme` as the password in
+a URL (`postgres://admin:changeme@localhost/app`) is flagged.
 
 **Good to know:**
 
@@ -273,11 +276,17 @@ references are not flagged.
 - **Gitignored files are skipped when walking a directory**, and that usually
   includes a local `.env`. The text report lists them, but `-f json` and
   `-f sarif` say nothing about them. To check one, name it directly:
-  `credactor --dry-run .env`.
-- **Unprefixed keys are matched by variable name only**, for example AWS secret
-  access keys, Datadog keys and Twilio auth tokens (plain hex, UUIDs or
-  unprefixed Base64). Secrets built at runtime and values under 8 characters
-  are out of scope.
+  `credactor --dry-run .env`. Some folders, such as `build`, `dist` and
+  `node_modules`, are also skipped when walking a directory, and no report lists
+  them. `--staged` and `--scan-history` do scan them, and so does naming one as
+  the target.
+- **Most unprefixed keys are matched by variable name only**: AWS secret access
+  keys (unprefixed Base64), UUIDs and unquoted hex. Quoted hex of 32 to 64
+  characters is also reported under other names when it looks random enough, but
+  not under names for checksums and commits such as `sha256` or `git_sha`.
+- **Not every variable name is known**: `DB_PASSWORD` is, `ADMIN_PASSWORD` and
+  `user_password` are not (see the limitations in the manual).
+- **Out of scope:** secrets built at runtime and values under 8 characters. A password in a URL is reported even when it is shorter.
 
 The full rules are in the
 [Manual](https://github.com/rxb06/credactor/blob/main/docs/manual.md#detection--severity),

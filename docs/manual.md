@@ -53,7 +53,7 @@ credactor path/to/file.py   # scan one file
 | `--verbose`, `-v` | config | Log scan/suppression activity on stderr |
 | `--from-gitleaks FILE` | ingest | Ingest a Gitleaks JSON report |
 | `--from-trufflehog FILE` | ingest | Ingest a TruffleHog NDJSON report |
-| `--from-betterleaks FILE` | ingest | Ingest a Betterleaks JSON report |
+| `--from-betterleaks FILE` | ingest | Ingest a Betterleaks 1.x JSON report (a 2.x report exits 2) |
 
 ---
 
@@ -66,8 +66,12 @@ with `-f json` and read the `severity` field):
 |----------|---------------|---------------------|
 | **critical** | Deterministic provider prefixes and PEM private-key blocks: unambiguous, **no entropy floor** | AWS `AKIA…`/`ASIA…`/`ABIA…`/`ACCA…`, GCP `AIza…`, Google OAuth `GOCSPX-…`, Azure AD `…Q~…` and storage `AccountKey=…`, OpenAI `sk-proj-…`/`sk-svcacct-…`/`sk-admin-…`, Anthropic `sk-ant-…`, Hugging Face `hf_…`/`api_org_…`, Groq `gsk_…`, GitHub `ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`/`github_pat_`, GitLab `glpat-`/`gldt-`/`glrt-`/`glft-`/`glsoat-`/`glffct-`/`glimt-`/`glagent-`/`gloas-`/`glcbt-`/`glptt-`, Atlassian `ATATT3…`, Docker Hub `dckr_pat_…`/`dckr_oat_…`, DigitalOcean `doo_v1_…`/`dop_v1_…`/`dor_v1_…`, Vercel `vcp_…`/`vca_…`/`vcr_…`/`vci_…`/`vck_…`, Cloudflare `cfut_…`/`cfat_…`, Databricks `dapi…`, Vault `hvs.…`/`hvb.…`/`hvr.…`, Terraform Cloud `….atlasv1.…`, Slack tokens `xox…`/`xapp-…`, Telegram `…:AA…`, SendGrid `SG.…`, Twilio `SK…`, `SK…:secret`, `AC…:secret` (32+ hex), Stripe live `sk_live_…`/`rk_live_…` and webhook `whsec_…`, Square `sq0atp-…`/`sq0csp-…`/`EAAA…` (the last only on a line that mentions Square or `Bearer`), Shopify `shpat_…`/`shpca_…`/`shppa_…`/`shpss_…`, Sentry `sntryu_…`/`sntrys_…`, New Relic `NRAK-…`/`NRII-…`/`NRJS-…`, Grafana `glsa_…`/`glc_…`, Postman `PMAK-…`, Notion `ntn_…`, npm `npm_`, PyPI `pypi-AgE…`, `-----BEGIN … PRIVATE KEY-----` (encrypted ones included), `-----BEGIN PGP PRIVATE KEY BLOCK-----` |
 | **high** | JWTs, connection strings, webhook URLs (scoped to one channel rather than a whole account), and credential variables whose name implies a secret | `eyJ…` JWT, `postgresql://user:pass@host`, Slack `hooks.slack.com/…`, Discord `discord.com/api/…/webhooks/…`, `password`/`api_key`/`token`/`secret_key`/`access_key` `= …` |
-| **medium** | Heuristic value matches and generic credential variables | quoted hex (32 to 64 chars), Stripe **test** key `sk_test_…`, `webhook_secret = …` |
+| **medium** | Heuristic value matches and generic credential variables | quoted hex (32 to 64 chars), Stripe **test** key `sk_test_…`, and names such as `secret`, `client_secret`, `webhook_secret`, `pwd`, `signing_key`, `ssh_key`, `encryption_key`, `database_url` `= …` |
 | **low** | Weak heuristics and ID-type variables | quoted Base64 (≥60 chars), `client_id` / `tenant_id` / `app_id` |
+
+Also critical: AWS `AROA…`, `AIDA…`, `ANPA…`, `ANVA…` and `AIPA…` ids, the older
+OpenAI `sk-…T3BlbkFJ…` key, and GitHub `ghs_<number>_<JWT>` tokens. `rk_test_…` is
+medium, like `sk_test_…`.
 
 In text output, severities are colour-coded: critical **bright magenta**
 (distinct from high so the top two severities differ at a glance), high
@@ -81,13 +85,14 @@ default rule sets.
 
 - **Deterministic matches have no entropy floor.** Provider prefixes and PEM
   blocks flag regardless of randomness, so most *format-valid example keys also
-  flag* (suppress via `.credactorignore`). The exception is a token whose whole
-  body is placeholder words (`your-token-here`) or a run of `x`. Verified: a `ghp_…` token is found even with
-  `entropy_threshold = 6.0`. These are also scanned **inside comments**, so a
-  commented-out live-shaped key is still caught. Slack and Discord webhook URLs
-  are deterministic too, so they are scanned with no entropy floor and found
-  inside comments. The finding covers the whole URL, `https://` included, so
-  `--replace-with env` swaps it for a single variable.
+  flag* (suppress via `.credactorignore`). The exceptions are a token whose whole
+  body is placeholder words (`your-token-here`) or a run of `x`, and an `ACCA…`
+  key whose body holds only the letters A, C, G and T (it reads as DNA). Verified:
+  a `ghp_…` token is found even with `entropy_threshold = 6.0`. These are also
+  scanned **inside comments**, so a commented-out live-shaped key is still caught.
+  Slack and Discord webhook URLs are deterministic too, so they are scanned with
+  no entropy floor and found inside comments. The finding covers the whole URL,
+  `https://` included, so `--replace-with env` swaps it for a single variable.
 - **Each heuristic value detector has its own fixed floor, independent of the
   config threshold:** JWT 3.3, connection string 2.5, hex 3.5, Base64 3.8,
   Stripe-test 3.0 (bits/char). Verified: a JWT and a connection string are still
@@ -95,14 +100,18 @@ default rule sets.
   are **not** scanned inside comments, where "comment" means a **full line
   starting with `#` or `//`**: a value in a `/* … */` block, on a ` * `
   continuation line, or in a trailing comment after code still flags.
+  Assignments to a credential name (`# password = "…"`) are reported in full-line
+  comments too.
 - **`entropy_threshold` (default 3.5) gates only variable-assignment and
   XML-attribute findings**: those caught by the *variable name* rather than a
-  value pattern. Password-family **variable assignments** (`password`,
-  `passwd`, `passphrase`, `private_key`, `secret_key`; the clamp does *not*
-  apply to XML attributes) use a lower floor of `min(entropy_threshold, 3.0)`:
-  verified, `password = "Summer2024!"` (entropy ≈ 3.1) is flagged **high** even at
-  `entropy_threshold = 6.0` (the floor clamps at 3.0), so a memorable password
-  below the default 3.5 is still caught.
+  value pattern. Password-family **variable assignments** (`password`, `passwd`,
+  `passphrase`, `private_key`, `secret_key`, and names such as `db_password`,
+  `DB_PASSWORD` and `smtp_password`, but not `pwd`; the clamp does *not* apply to
+  XML pairs such as `<add key="Password" value="…"/>`, but it does to an attribute
+  that has such a name itself, `<user password="…"/>`) use a lower floor of
+  `min(entropy_threshold, 3.0)`: verified, `password = "Summer2024!"` (entropy ≈
+  3.1) is flagged **high** even at `entropy_threshold = 6.0` (the floor clamps at
+  3.0), so a memorable password below the default 3.5 is still caught.
 
 Standalone hex/Base64 fires **only when the value is quoted**; an unquoted
 high-entropy value is caught only when assigned to a credential-named variable
@@ -120,13 +129,12 @@ Exactly one *behaviour* applies per run; the precedence/forcing rules are in
 
 `credactor <target>` with no mode flag walks each finding and prompts
 `Replace? [y/N]`. `y` redacts that finding (creating a `.bak`), `n`/Enter skips.
-Requires a TTY once there are findings to prompt for: piped stdin is then
-rejected with exit 1, while a clean tree still reports and exits 0 (use `--dry-run`/`--ci`
+Requires a TTY once there are findings to prompt for: piped stdin is then rejected
+with exit 1, while a clean tree still reports and exits 0 (use `--dry-run`/`--ci`
 to report, or `--fix-all --yes` to redact unattended; mask mode cannot run
-unattended). Git Bash/mintty on
-Windows is seen as a pipe by native Python; run `winpty credactor …` there.
-Exit code is **1** if any finding is left unresolved, and **0** if all are
-resolved or none were found.
+unattended). Git Bash/mintty on Windows is seen as a pipe by native Python; run
+`winpty credactor …` there. Exit code is **1** if any finding is left unresolved,
+and **0** if all are resolved or none were found.
 
 Each finding is shown before its prompt (verified output):
 
@@ -139,18 +147,18 @@ Each finding is shown before its prompt (verified output):
   Replace? [y/N]:
 ```
 
-`y`/`yes` prints `-> Replaced.`; `n`/Enter prints `-- Skipped.`; any other
-answer re-prompts (`Please enter 'y' or 'n'.`); Ctrl-C or EOF stops and
-reports how many replacements were already applied. The session opens with a
-banner naming the prompt count (deduplicated, so it can be lower than the
-report's finding count) and closes with a `Summary: X replaced | Y skipped |
-Z total` block plus a rotate-credentials reminder; the first approval also
-prints a `[WARN] Plaintext backup created…` pointer at
-`--secure-delete`/`--secure-backup-dir`. Answering `y` on a **private key
-block** finding is refused (see [Multi-line findings](#multi-line-findings)):
-it prints `-> Replacement failed -- skipping.`, is counted under `skipped` in
-the summary (`--fix-all` labels the same refusal `failed`), and the run
-exits 1.
+`y`/`yes` prints `-> Replaced.`; `n`/Enter prints `-- Skipped.`; any other answer
+re-prompts (`Please enter 'y' or 'n'.`); Ctrl-C or EOF stops and reports how many
+replacements were already applied. After Ctrl-C or EOF, findings without an answer
+count in the total but not under `skipped`. The session opens with a banner naming
+the prompt count (deduplicated, so it can be lower than the report's finding
+count) and closes with a `Summary: X replaced | Y skipped | Z total` block, plus a
+rotate-credentials reminder when at least one value was replaced; the first
+approval also prints a `[WARN] Plaintext backup created…` pointer at
+`--secure-delete`/`--secure-backup-dir`. Answering `y` on a **private key block**
+finding is refused (see [Multi-line findings](#multi-line-findings)): it prints
+`-> Replacement failed -- skipping.`, is counted under `skipped` in the summary
+(`--fix-all` labels the same refusal `failed`), and the run exits 1.
 
 ### `--dry-run`
 
@@ -175,7 +183,8 @@ credactor --ci --fail-on-error .       # also exit 2 if files were unreadable
 ### `--fix-all` (+ `--yes`)
 
 Batch-redacts every finding in one pass. Prints a summary and asks for **one**
-confirmation (`Proceed? [y/N]`) before writing. Verified:
+confirmation (`Proceed? [y/N]`) before writing. With `--replace-with mask` there
+are two: the mask question first, then `Proceed?`. Verified:
 
 - `--fix-all --yes` redacts the secret and exits **0** (no per-finding prompts).
   With `--replace-with mask`, `--yes` does not answer the mask confirmation.
@@ -196,32 +205,44 @@ credactor --fix-all --yes .      # unattended (CI / scripts)
 Scans only files staged in git (`git diff --cached`), reading the **staged index
 blob**. **Read-only: it forces dry-run even with `--fix-all`** (a pre-commit hook
 must never rewrite the tree mid-commit). Verified: `--staged --fix-all --yes` on a
-staged secret exits **1** and leaves the working file **unmodified**. In a
-non-git directory it exits **2** (see below). It also exits **2** when git
-cannot list the staged files (a damaged index, say) or cannot read one of
-them, with or without `--fail-on-error`: a hook cannot call a commit clean
-that it could not read.
-The staged set is repo-wide but the scan is **scoped to the target
-directory**: staged files outside it are skipped with a run-level `[WARN]`
-naming the count. Run `--staged` from the **repository root** (as the
-shipped hooks do) to gate every staged change. A **file** target is rejected
-(exit 2), and combining `--staged` with `--scan-history` is likewise
-rejected (exit 2). Staging `.credactor.toml` or `.credactorignore` alongside
-code triggers a `[WARN] Suppression/config files staged alongside code
-changes … Review these for detection-bypass attempts.`, a deliberate
-anti-bypass signal.
-Staged content gets the identical full scan as a working-tree file,
-including PEM blocks and secrets inside triple-quoted / template-literal strings.
-Each distinct secret found inside such a string is reported at the line that
-holds it, not the line that opens the string, so `--fix-all` can replace it
-there. A `.credactorignore` `path:line` entry for the opening line suppresses
-bare values inside the string. A provider token or named credential on an inner
-line is still reported unless that line has its own entry. A `path:line` entry
-for another line, or a `credactor:ignore` comment on it,
-suppresses the copy on that line. A value found only in hash fields is not
-reported; a hash field copy of a reported secret is.
-Staged `.json` files follow the same opt-in as the directory walk: scanned only
-with `--scan-json`, otherwise skipped with a warning naming the file.
+staged secret exits **1** and leaves the working file **unmodified**.
+
+- **Errors.** Exits **2** in a non-git directory (see below), when git cannot list
+  the staged files (a damaged index, say) or when it cannot read one of them, with
+  or without `--fail-on-error`: a hook cannot call a commit clean that it could not
+  read. A **file** target and `--staged` with `--scan-history` are rejected (exit 2).
+- **Target.** Only staged files inside the target directory are scanned. Others are
+  skipped with a run-level `[WARN]` naming the count. Run `--staged` from the
+  **repository root** (as the shipped hooks do) to gate every staged change.
+- **File types.** Staged `.json` files are scanned only with `--scan-json`, otherwise
+  skipped with a warning naming the file. Other staged files whose type is not in the
+  scan list, such as `.md`, `.sql` or a `Dockerfile`, are skipped without a notice,
+  and the run can exit 0. Files that `.gitignore` names and files in skipped folders
+  such as `node_modules` are scanned too once they are staged.
+- **Damaged UTF-16.** A staged UTF-16 file with an odd number of bytes is read as
+  UTF-8. Its secrets are missed and the run exits 0 without a warning. A directory
+  scan warns about such a file.
+- **Config files.** Staging `.credactor.toml` or `.credactorignore`, with or without
+  code, triggers `[WARN] Suppression/config files staged alongside code changes:
+  <names>. Review these for detection-bypass attempts.`
+- **Same scan as the working tree.** That includes PEM blocks and secrets inside
+  triple-quoted and template-literal strings.
+
+A secret inside such a string is reported at the line that holds it, not the line
+that opens the string, so `--fix-all` can replace it there. This holds for every
+scan mode:
+
+- A `.credactorignore` `path:line` entry for the opening line suppresses bare values
+  inside the string. A provider token or named credential on an inner line is still
+  reported unless that line has its own entry.
+- A `path:line` entry for another line, or a `credactor:ignore` comment on it,
+  suppresses the copy on that line.
+- A bare value found only in hash fields is not reported. When the same bare value
+  also stands outside a hash field, it is reported at the first line that holds it,
+  even if that line is the hash field, and again at a hash field that comes later.
+  Other bare copies are not listed. Values in their own quotes outside a hash field,
+  provider tokens and named credentials are reported on each line that holds them. A
+  provider token is reported in a hash field too.
 
 ```bash
 credactor --staged --ci          # canonical pre-commit gate
@@ -231,33 +252,50 @@ credactor --staged --ci          # canonical pre-commit gate
 
 Scans up to the 100 most recent **file-changing** commits of `git log -p`,
 reporting the commit hash where each secret was introduced. Verified: finds a
-secret that was committed then removed from the working tree. In a non-git
-directory it exits **2**; a **file** target is rejected (exit 2). If `git log`
-fails in a repository, the run exits **2**, except in one with no commits on
-any branch, which has nothing to scan and exits **0**. In `-f
-json`/`-f sarif` output a history finding's `file` field carries the
-synthetic `path (commit <hash>)` form; the hash is also in the separate
-`commit` field, so join pipelines on `commit`, not `file`.
-On a repository deeper than 100 commits a `[WARN]` states that only the most
-recent 100 were scanned, so a truncated scan is never silently presented as a
-full-history all-clear. The exit code is unaffected by the notice.
-A bare value inside a multi-line string is found only when both the opening
-and closing quotes are inside the diff hunk (3 lines of context), so one added
-in the middle of a long docstring is not seen. Provider tokens and named
-credentials on added lines are found either way.
-Files that git treats as binary are not scanned. A `[WARN]` names those whose
-type is in the scan list, so not a `.json`, `.sql` or `.ipynb` file.
-Changes made while resolving a merge are not scanned.
-`.credactorignore` filename and `file:line` rules apply to history findings.
-A `file:line` rule matches by line number in every scanned commit, where that
-line may have held something else. A `[WARN]` says how many lines of older
-commits such rules hid.
-Git runs with fixed settings and fetches nothing, so a partial clone
-(`--filter=blob:none`) with missing objects exits 2. Scan a full clone.
-**Read-only: it forces dry-run even with `--fix-all`**: history findings
-reference committed content, not files on disk, so they cannot be redacted in
-place. To purge a committed secret, rewrite history (e.g. `git filter-repo`)
-and rotate the key.
+secret that was committed then removed from the working tree. **Read-only: it
+forces dry-run even with `--fix-all`**, because history findings are committed
+content, not files on disk. To purge a committed secret, rewrite history (e.g.
+`git filter-repo`) and rotate the key.
+
+What is covered:
+
+- **Branch.** Only the history of the checked-out branch is read. A secret that was
+  committed only on another branch is not found, and no notice says so. Check out
+  each branch you want to scan.
+- **Target.** The whole repository is scanned, also when the target is a
+  subdirectory. This differs from `--staged`. A **file** target is rejected (exit 2).
+- **More than 100 commits.** A `[WARN]` states that only the most recent 100 were
+  scanned. It counts all commits, empty ones included, so it can appear when every
+  file-changing commit was scanned. The exit code does not change.
+- **Shallow and partial clones.** A shallow clone (`git clone --depth N`) gets no
+  notice: only the commits it holds are scanned, and the run exits 0 when they are
+  clean. A partial clone (`--filter=blob:none`) with missing objects exits 2, because
+  git fetches nothing. Scan a full clone.
+- **File types.** Text files of any type are scanned, `.json` without `--scan-json`
+  included. Files that git treats as binary are not. A `[WARN]` names those whose
+  type is in the scan list, so not a `.json`, `.sql` or `.ipynb` file.
+- **Merges.** Changes made while resolving a merge are not scanned, and the run does
+  not say so.
+- **Multi-line strings.** A bare value inside one is found only when both the opening
+  and closing quotes are inside the diff hunk (3 lines of context), so one added in
+  the middle of a long docstring is not seen. A `diff.context` setting below 3
+  narrows this further, and a higher one widens it. Provider tokens and named
+  credentials on added lines are found either way.
+- **Git settings.** Prefix, colour, external diff and signature settings of the
+  repository have no effect.
+- **Ignore rules.** `.credactorignore` filename and `file:line` rules apply. A
+  `file:line` rule matches by line number in every scanned commit, where that line
+  may have held something else. A `[WARN]` says how many lines of older commits such
+  rules hid.
+
+Exit code and output:
+
+- Exits **2** in a non-git directory and when `git log` fails, except in a repository
+  with no commits on any branch, which has nothing to scan and exits **0**.
+- In `-f json` output the `file` field has the form `path (commit <hash>)`, and the
+  hash is also in the separate `commit` field, so join pipelines on `commit`, not
+  `file`. The hash is cut to 12 characters. `-f sarif` output has no `commit` field:
+  the hash is only in the `uri`, in the same form.
 
 ```bash
 credactor --scan-history .
@@ -291,63 +329,80 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   password such as `changeme@123` counts as replaced already and is not found.
 - **Env-mode variable naming derives from the finding**, not always the variable
   name: a *variable* finding `api_key = …` → `os.environ["API_KEY"]`; a *pattern*
-  finding (a `ghp_…` token) → `os.environ["GITHUB_TOKEN"]`. Vendor pattern
-  rules write the vendor's usual variable name (`OPENAI_API_KEY`,
-  `ANTHROPIC_API_KEY`, `HF_TOKEN`, `SENDGRID_API_KEY`, `SLACK_WEBHOOK_URL`,
-  and similar). Verified for Python
-  (`os.environ[...]`), JS (`process.env[...]`), Ruby (`ENV[...]`) and Kotlin
-  (`System.getenv(...)`, the same form as Java); the Java, Go and PHP forms are
-  covered by the test suite. A name that would share 8 letters or
-  digits in a row with the secret itself, or hold the whole of a shorter one
-  (case and separators ignored; only the secret part of a URL or PEM value is
-  compared), becomes `CREDENTIAL`, so
-  the rewritten line cannot hold a copy of the secret.
-- **Replacement is validated** (allowlist `[A-Za-z0-9_-]+`): a dangerous value
-  (`bad;rm -rf`, markup, newlines, control chars) is **rejected with exit 2**
-  (verified). This guards against injection into rewritten files. An **empty**
+  finding (a `ghp_…` token) → `os.environ["GITHUB_TOKEN"]`; a finding that only an
+  ingested report has → the rule id (`github-pat` → `GITHUB_PAT`). Different
+  secrets of the same kind get the same name, without a warning. Give them
+  different names by hand. Vendor pattern rules write the vendor's usual variable
+  name (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `HF_TOKEN`, `SENDGRID_API_KEY`,
+  `SLACK_WEBHOOK_URL`, and similar). Verified for Python (`os.environ[...]`), JS
+  (`process.env[...]`), Ruby (`ENV[...]`) and Kotlin (`System.getenv(...)`, the
+  same form as Java); the Java, Go and PHP forms are covered by the test suite. A
+  name that would share 8 letters or digits in a row with the secret itself, or
+  hold the whole of a shorter one (case and separators ignored; only the secret
+  part of a URL or PEM value is compared), becomes `CREDENTIAL`, so the rewritten
+  line cannot hold a copy of the secret.
+- **Replacement is validated** (allowlist `[A-Za-z0-9_-]+`): in sentinel, custom
+  and mask mode a dangerous value (`bad;rm -rf`, markup, newlines, control
+  chars) is **rejected with exit 2** (verified). Env mode ignores
+  `--replacement`, an empty one included, prints a `[WARN]` and does not check
+  the value. This guards against injection into rewritten files. An **empty**
   `--replacement` (e.g. from an unset shell variable) is **also rejected with
   exit 2**: the allowlist requires `+` (one or more), so an empty value cannot
   silently excise the secret with no marker.
-- Env-mode output is syntactically valid: a redacted `.py`/`.js`/`.rb` still
-  parses (verified). Note it emits an env **reference** (e.g. `os.environ["KEY"]`),
+- A plain assignment, call argument or dict value in a `.py`/`.js`/`.rb` file still
+  parses after an env-mode run (verified). Some places do not accept an
+  expression, and the file no longer parses: a JavaScript object key or import
+  path, a JSX attribute (`<Login token="<token>" />`, the reference is written without
+  braces), a Python `case`, and a literal that comes after another one
+  (`"head-" "<token>"`). A Go `const` no longer compiles. Check the changed files
+  after the run. Note it emits an env **reference** (e.g. `os.environ["KEY"]`),
   not the import it needs. Add the matching import (e.g. `import os`) if the file
   doesn't already have one, or it will raise `NameError` at runtime.
 - **Env mode falls back to the sentinel** when a finding is not a standalone
-  quoted assignment: a bare token on its own line, a secret embedded in a
-  larger string such as a `Bearer` header, a connection URL or a JSON
-  document held in a single-quoted string, a triple-quoted literal, a literal
-  followed by another one (implicit concatenation), or a literal with a string
-  prefix such as `b"…"`, `r"…"` or `f"…"`. Inserting a code expression there
-  would break the code,
-  so the value becomes
-  `REDACTED_BY_CREDACTOR` instead. A connection URL falls back only when the
-  quoted string holds more than the URL (`"connect postgresql://…"`). When the
-  URL is the whole quoted value, as in `conn = "postgresql://…"`, the finding
-  is a standalone assignment and becomes `os.environ["CONNECTION_STRING"]`.
-  This sentinel fallback applies to the
-  **language file types**, whose env reference is a code expression:
-  `os.environ[…]` in `.py`, `process.env[…]` in `.js`/`.ts`/`.jsx`/`.tsx`,
-  `ENV[…]` in `.rb`, `os.Getenv(…)` in `.go`, `System.getenv(…)` in
-  `.java`/`.kt`, and `getenv(…)` in `.php`. Every other file type (`.sh`,
-  `.env`, `.yaml`, `.txt`, `.cs`, `.tf` and so on) gets a `${VAR}`
-  placeholder instead of the sentinel: a bare token there is rewritten to
-  `${VAR}` (e.g. `${GITHUB_TOKEN}`), and in a quoted assignment the placeholder
-  goes inside the existing quotes (`token = "${GITHUB_TOKEN}"`). In `.sh`,
-  `.bash`, `.env`, and `.env.*` files, a secret in its own single quotes
-  becomes `"${VAR}"` so it expands at runtime, while a secret inside a longer
-  single-quoted string becomes `REDACTED_BY_CREDACTOR`. In `.sh` and `.bash`
-  files, a secret inside a heredoc or a string that spans lines becomes
-  `${VAR}` where the shell expands it and `REDACTED_BY_CREDACTOR` where it does
-  not. Backtick-quoted values
-  in Go raw strings and JS template literals keep their backticks across
-  replacement modes.
-  Such findings still count as *replaced*. `${VAR}` is a real lookup only
-  where something expands it (a shell script, a `.env` loader, many config
-  tools). In C# or Terraform it is not a working environment lookup, so use
-  the sentinel for those files.
-  The duplicate-copy sweep also uses the sentinel in env mode, so a single
-  env-mode run can legitimately leave a mix of `os.environ[…]` / `${…}` and
-  sentinel styles in one file.
+  quoted assignment: a bare token on its own line, a secret embedded in a larger
+  one-line string such as a `Bearer` header, a connection URL or a JSON document
+  held in a single-quoted string, an unquoted secret in a triple-quoted literal (a
+  secret with its own quotes on an inner line of a multi-line string gets the env
+  reference as plain text, which is not a working lookup), a literal followed by
+  another one on the same line (implicit concatenation; a secret in the second
+  literal, or literals on separate lines, still gets the env reference, and the
+  file no longer parses), or a literal with a string prefix such as `b"…"`, `r"…"`
+  or `f"…"`. When one line holds two secrets, the second one also becomes the
+  sentinel in Ruby and PHP with double quotes and in JavaScript with single
+  quotes. Inserting a code expression there would break the code, so the value
+  becomes `REDACTED_BY_CREDACTOR` instead. A connection URL falls back only when
+  the quoted string holds more than the URL (`"connect postgresql://…"`). When the
+  URL is the whole quoted value, as in `conn = "postgresql://…"`, the finding is a
+  standalone assignment and becomes `os.environ["CONNECTION_STRING"]`. This
+  sentinel fallback applies to the **language file types**, whose env reference is
+  a code expression: `os.environ[…]` in `.py`, `process.env[…]` in
+  `.js`/`.ts`/`.jsx`/`.tsx`, `ENV[…]` in `.rb`, `os.Getenv(…)` in `.go`,
+  `System.getenv(…)` in `.java`/`.kt`, and `getenv(…)` in `.php`. Every other file
+  type (`.sh`, `.env`, `.yaml`, `.txt`, `.cs`, `.tf` and so on) gets a `${VAR}`
+  placeholder instead of the sentinel: a bare token there is rewritten to `${VAR}`
+  (e.g. `${GITHUB_TOKEN}`), and in a quoted assignment the placeholder goes inside
+  the existing quotes (`token = "${GITHUB_TOKEN}"`). This includes `.mjs`, `.cjs`,
+  `.mts`, `.cts`, `.kts` and `.pyi`, where `"${VAR}"` is only a plain string. Use
+  the sentinel for those files. A directory scan skips these six types unless
+  `extra_extensions` names them. In `.sh`, `.bash`, `.env`, and `.env.*` files, a
+  secret in its own single quotes becomes `"${VAR}"` so it expands at runtime,
+  while a secret inside a longer single-quoted string becomes
+  `REDACTED_BY_CREDACTOR`. In `.sh` and `.bash` files, a secret inside a heredoc
+  or a string that spans lines becomes `${VAR}` where the shell expands it and
+  `REDACTED_BY_CREDACTOR` where it does not. In a shell script
+  `DB_PASSWORD='<secret>'` becomes `DB_PASSWORD="${DB_PASSWORD}"`. If the variable
+  is not set, the script goes on with an empty value and no error, unless it uses
+  `set -u`. In `.sh`, `.bash` and `.env` files a provider token in `$'…'` quotes
+  becomes `REDACTED_BY_CREDACTOR`. Any other secret in `$'…'`, such as
+  `PASSWORD=$'<password>'`, is not reported. Backtick-quoted values in Go raw
+  strings and JS template literals keep their backticks across replacement modes.
+  In env mode the secret inside them becomes `REDACTED_BY_CREDACTOR`, also when it
+  is the whole literal. Such findings still count as *replaced*. `${VAR}` is a
+  real lookup only where something expands it (a shell script, a `.env` loader,
+  many config tools). In C# or Terraform it is not a working environment lookup,
+  so use the sentinel for those files. The duplicate-copy sweep also uses the
+  sentinel in env mode, so a single env-mode run can legitimately leave a mix of
+  `os.environ[…]` / `${…}` and sentinel styles in one file.
 - **The duplicate-copy sweep never overrides an adjudication.** When a
   rewritten file still holds exact copies of a redacted value beyond the
   adjudicated findings (e.g. a detector deduplicated a repeated value, or a
@@ -367,20 +422,23 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   connection string without a token is replaced whole, and the sweep looks for
   copies of the whole string, not of the password. Search the file for other
   copies of a URL password after a fix.
+- **The sweep works per file.** The sweep covers only the file that holds the
+  finding. A copy in another file stays when the scan does not report it there,
+  and there is no warning. Search the repository for other copies after a fix.
 - **The sweep never rewrites a suppressed line.** A line carrying
   `credactor:ignore`, or one named by a `.credactorignore` `file:line` entry,
   is left as it is by the sweep, in `--fix-all` and in interactive review, even
   when it holds a copy of a value redacted elsewhere. (An ingested finding on
   an inline-ignored line is still redacted itself; see
   [Suppression layers and ingested findings](#suppression-layers-and-ingested-findings).)
-- **The sweep keeps a hex or Base64 copy in a hash, commit or revision
-  field.** A copy of a redacted value whose own key reads like a hash, digest,
-  checksum, commit, revision or integrity field (`revision = "<hex>"`,
-  `commit: <hex>`) is left in place, by the same rule the scanner uses to not
-  report such a value, and a `[WARN]` states how many were kept. A credential
-  keyword in the key (`api_key_rev`) still wins, and a known-format token (a
-  `ghp_` or `AKIA` key, a JWT, a connection string) is cleared under any key,
-  so those copies are cleared.
+- **The sweep keeps a copy in a hash, commit or revision field.** This holds for
+  any value, a password with punctuation included, not only hex or Base64. A copy
+  of a redacted value whose own key reads like a hash, digest, checksum, commit,
+  revision or integrity field (`revision = "<hex>"`, `commit: <hex>`) is left in
+  place, by the same rule the scanner uses to not report such a value, and a
+  `[WARN]` states how many were kept. A credential keyword in the key
+  (`api_key_rev`) still wins, and a known-format token (a `ghp_` or `AKIA` key, a
+  JWT, a connection string) is cleared under any key, so those copies are cleared.
 
 ### Partial mask
 
@@ -393,10 +451,13 @@ How a value is masked, in order:
 
 1. **Plain token.** Every character must belong to `[A-Za-z0-9_\-+/=.]`.
    Whitespace, quotes, backslashes, `$`, `:`, `@`, `%`, and non-ASCII text
-   get `REDACTED_BY_CREDACTOR`, so connection strings, `id:secret` pairs,
-   multi-line keys, and passwords with punctuation are fully replaced. Slack
-   and Discord webhook URLs (both `https://` and scheme-less forms) and URL
-   password or query parts also fall back to `REDACTED_BY_CREDACTOR`.
+   get `REDACTED_BY_CREDACTOR`, so connection strings, `id:secret` pairs
+   and passwords with punctuation are fully replaced. A multi-line private key
+   is not rewritten in any mode: the run warns, counts it as failed and exits 1. Slack
+   and Discord webhook URLs (both `https://` and scheme-less forms) and the password
+   and query parts that a `connection string` finding covers also fall back to
+   `REDACTED_BY_CREDACTOR`. A provider token inside a URL is masked like any other
+   token, also as the password or a query value (`?access_token=ghp_....ulqB`).
 2. **Length tier.** Trailing `=` padding is stripped first. The remaining
    length sets the most characters each side may keep:
 
@@ -450,7 +511,8 @@ Residual risks to weigh before keeping fragments in files:
   both sees 4 + 2 characters of a 12-to-23-character secret and 5 of 8
   characters of an 8-character secret.
 - Human-chosen passwords of letters and digits from 8 characters up (such as
-  `Winter2024` -> `W....4`) usually pass the entropy rule and are then masked, unless they hold punctuation or spaces.
+  `Winter2024` -> `W....4`) usually pass the entropy rule and are then masked,
+  unless they hold punctuation or spaces.
 - Short tiers collide more often, especially when provider tokens share a
   prefix. Identical masks do not prove identical secrets, and different masks
   do not prove a secret is live.
@@ -477,18 +539,22 @@ it. Verified behaviour:
 - **`--secure-backup-dir` fails closed.** If the directory is unwritable, or its
   path resolves through a symlink (leaf or any ancestor), Credactor refuses to
   leave an in-repo plaintext `.bak`: it **skips the file** (no backup, no
-  redaction) and exits 1. Verified: a symlinked backup dir leaves the source
-  file unredacted.
+  redaction) and exits 1. The macOS system link `/tmp` is accepted. Verified: a
+  symlinked backup dir leaves the source file unredacted.
 - `.bak` files contain the secret in **plaintext**, and general scanners will flag
   them. Use `--secure-delete` or `--secure-backup-dir` (outside the repo) for a
-  clean tree.
+  clean tree. Credactor does not scan `.bak` files in a directory walk (except
+  backups of `.env` files), so a clean re-scan does not mean that the backups are
+  gone.
 - **A file with nothing to replace is left alone.** Every edit is planned in
   memory first, so when no value in a file can be replaced (typically a stale
   ingested report) the file is neither backed up nor rewritten, and keeps its
   inode, hard links and extended attributes. A backup holds exactly the bytes
-  Credactor read and edited, is removed again if the file is then not
-  rewritten after all, and is created with mode `0600` whatever the
-  original's mode (no setuid bit is carried over). A new `--secure-backup-dir`
+  Credactor read and edited and is created with mode `0600` whatever the
+  original's mode (no setuid bit is carried over). It is removed again if the
+  file changed meanwhile and is not rewritten. It can stay when the run is
+  interrupted with Ctrl-C, or when the file's directory was moved or became
+  read-only during the run. A new `--secure-backup-dir`
   is created `0700`, and an existing one that is open to other users gets a
   warning. Delete strays before committing.
 - **No other process should edit the files during a write run.** Just before a
@@ -529,8 +595,11 @@ diff DIR/config.py.<hash>.bak src/config.py     # confirm it is the right copy
 cp   DIR/config.py.<hash>.bak src/config.py     # restore the original
 ```
 
-With `--no-backup` or `--secure-delete` there is no `.bak`; recover from git:
-`git checkout -- <file>` (uncommitted) or `git show HEAD:<file>` (committed).
+With `--no-backup` or `--secure-delete` there is no `.bak`; recover from git, if
+the original was committed. Before the redaction is staged:
+`git checkout -- <file>`. After it is staged: `git checkout HEAD -- <file>`.
+After it is committed: `git show HEAD~1:<file>` prints the original (use the
+commit before the redaction).
 
 ### `.bak` files and git
 
@@ -544,16 +613,23 @@ that at `.gitignore:39,42`), or use `--secure-delete` /
 ### What `--secure-delete` does
 
 On a successful redaction the `.bak` is overwritten with `os.urandom()` bytes,
-`fsync`'d, then unlinked (`_secure_delete` in `redactor.py`). Verified: no `.bak` remains
-afterwards. It is wiped only when at least one replacement actually landed, and a
-single-pass overwrite is **not** a forensic guarantee on copy-on-write / SSD /
-journaling filesystems.
+`fsync`'d, then unlinked (`_secure_delete` in `redactor.py`). Verified: no `.bak`
+remains afterwards. If the rewrite fails, the backup is wiped too and the file
+keeps its content. If the file's directory was moved during the run, the plaintext
+`.bak` stays in it, with a `[WARN] Secure delete failed`. If the run is
+interrupted with Ctrl-C between the backup and the rewrite, the plaintext `.bak`
+stays, so check for one after an interrupted run. A single-pass overwrite is
+**not** a forensic guarantee on copy-on-write / SSD / journaling filesystems.
 
 ### Other safety properties (verified)
 
 - **Atomic writes:** both the backup and the rewrite go through a temp file then
-  `os.replace`, cleaned up in a `finally`; a mid-write crash leaves the original
-  intact (`_write_atomic` in `redactor.py`, backup in `_create_backup`).
+  `os.replace`, so a crash leaves the original intact (`_write_atomic` and
+  `_create_backup` in `redactor.py`). The temp file is removed after a write
+  error. Ctrl-C or a kill during the backup step can leave a
+  `tmp*.credactor.bak` that holds the plaintext, in the backup directory if one
+  is set. A kill during the rewrite can leave a `tmp*.credactor.tmp` with the
+  redacted text. Delete them.
 - **Permissions preserved:** a `chmod 600` file stays `600` after redaction.
 - **Multiple secrets per file:** replaced bottom-to-top so line numbers stay
   valid.
@@ -561,19 +637,21 @@ journaling filesystems.
   full secret never appears in text, JSON, or SARIF.
 - **Symlink boundary:** a file symlink resolving outside the scan root is
   skipped.
-- **Encoding:** UTF-8 (including BOM), Latin-1, and UTF-16 with an
-  ASCII-dominant payload (with or without BOM, recognised by its NUL
-  byte-parity signature) work out of the box. Other encodings (for example
-  UTF-32, mixed-script UTF-16) need the optional `charset-normalizer`
-  (`[encoding]`) extra (`pip install 'credactor[encoding]'` or
-  `uv tool install 'credactor[encoding]'`; the Homebrew formula already
-  includes it). Without it such a file is read
-  as Latin-1 and its secrets can be missed, but Credactor prints a `[WARN]`
-  whenever it cannot confirm a file's encoding and falls back to Latin-1, so
-  the miss is not silent. A file whose detected multibyte encoding fails to
-  decode mid-stream (e.g. truncated UTF-16) is treated as unreadable: warned,
-  counted for `--fail-on-error`, never a silent all-clear. Install the extra
-  for reliable detection on a non-UTF-8 codebase.
+- **Encoding:** UTF-8 (including BOM), Latin-1, and UTF-16 with an ASCII-dominant
+  payload (with or without BOM, recognised by its NUL byte-parity signature) work
+  out of the box. Other encodings (for example UTF-32, mixed-script UTF-16) need
+  the optional `charset-normalizer` (`[encoding]`) extra
+  (`pip install 'credactor[encoding]'` or `uv tool install 'credactor[encoding]'`;
+  the Homebrew formula already includes it). Without it such a file is read as
+  Latin-1 and its secrets can be missed, but Credactor prints a `[WARN]` whenever
+  it cannot confirm a file's encoding and falls back to Latin-1, so the miss is
+  not silent. With the `[encoding]` extra installed, a very small UTF-8 file with
+  a non-ASCII character can be read in the wrong encoding. An ingested finding
+  whose value holds that character is then not replaced: the run says the value is
+  not found and exits 1. A file whose detected multibyte encoding fails to decode
+  mid-stream (e.g. truncated UTF-16) is treated as unreadable: warned, counted for
+  `--fail-on-error`, never a silent all-clear. Install the extra for reliable
+  detection on a non-UTF-8 codebase.
 
 ---
 
@@ -583,20 +661,18 @@ journaling filesystems.
 
 Human-readable report; the credential is masked to its first 4 characters +
 `[REDACTED]`. `--no-color` strips ANSI codes (auto-disabled when stdout is not a
-terminal). Paths, source lines and types are printed safe for a terminal or a
-CI log: escape sequences are removed; control, line-break and bidirectional
-characters, and bytes that could not be decoded, show as `?` (a tab as a
-space); and CI workflow command markers
-(`::` at the start of a line, `##[` and `##vso[`) are broken with a `?`. The
-same applies to the values in warnings on stderr. JSON and SARIF are not
-sanitized for terminals: they escape control characters, and write the command
-markers with a JSON escape (`#\u0023[`), so the data is unchanged. A text
-report line in the same file holding a URL password under 4 characters as a
-whole word (no `[A-Za-z0-9_]` on either side) is replaced by the masked value
-alone, while longer bare URL passwords repeated on the same line are also
-masked. Multi-line findings store only their own source line in `raw`, so
-suppressed sibling lines are not printed. Verified
-output:
+terminal). Paths, source lines and types are printed safe for a terminal or a CI
+log: escape sequences are removed; control, line-break and bidirectional
+characters, and bytes that could not be decoded, show as `?` (a tab as a space);
+and CI workflow command markers (`::` at the start of a line, `##[` and `##vso[`)
+are broken with a `?`. The same applies to the values in warnings on stderr. JSON
+and SARIF are not sanitized for terminals: they escape control characters, and
+write the command markers with a JSON escape (`#\u0023[`), so the data is
+unchanged. A text report line in the same file holding a URL password under 4
+characters as a whole word (no `[A-Za-z0-9_]` on either side) is replaced by the
+masked value alone, while longer bare URL passwords repeated on the same line are
+also masked. Multi-line findings store only their own source line in `raw`, so
+suppressed sibling lines are not printed. Verified output:
 
 ```text
 ======================================================================
@@ -604,7 +680,7 @@ output:
 ======================================================================
 
   FILE: config.py
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line    1  [CRITICAL]  [pattern:Stripe live key]
            api_key = "sk_l[REDACTED]"
   Line    2  [HIGH]  [variable:password]
@@ -619,14 +695,14 @@ never appears (verified: masked in JSON and SARIF).
 
 A secret found in the run is also masked where it appears in a path, in every
 format (the `Scanning:` line on stderr is printed before the scan and shows the
-full path of the target, unmasked): the text report adds a note under the `FILE:` line, and the SARIF
-message says the same. Paths and types are masked only with values of at
-least 8 characters that are not a plain number or a plain word (letters in
-one case, or capitalised), so a password that is also a word does not change
-unrelated paths or rule ids. Such a path no longer points at the file (in SARIF, the
-annotation link breaks); rename the file or directory as part of the fix. File names are
-not scanned, so a secret that appears only in a name is neither found nor
-masked.
+full path of the target, unmasked): the text report adds a note under the `FILE:`
+line, and the SARIF message says the same. Paths and types are masked only with
+values of at least 8 characters that are not a plain number or a plain word
+(letters in one case, or capitalised), so a password that is also a word does not
+change unrelated paths or rule ids. Such a path no longer points at the file (in
+SARIF, the annotation link breaks); rename the file or directory as part of the
+fix. File names are not scanned, so a secret that appears only in a name is
+neither found nor masked.
 
 ```bash
 credactor --ci -f json . > findings.json
@@ -634,11 +710,12 @@ credactor --ci -f json . > findings.json
 
 ### `--format sarif`
 
-SARIF **2.1.0** for GitHub Code Scanning. Verified: valid document
-(`version` `2.1.0`, `runs[].tool.driver.name = Credactor`, `runs[].results`),
-with column-level regions (`startColumn`/`endColumn`). Severity maps to
-SARIF `level` as critical/high → `error`, medium → `warning`, low → `note`;
-rule ids sanitise `:` to `-` (`pattern-AWS access key`,
+SARIF **2.1.0** for GitHub Code Scanning. Verified: valid document (`version`
+`2.1.0`, `runs[].tool.driver.name = Credactor`, `runs[].results`), with
+column-level regions (`startColumn`/`endColumn`). `multiline:*` findings, and
+ingested findings whose value is not on the line as reported, have line numbers
+only. Severity maps to SARIF `level` as critical/high → `error`, medium →
+`warning`, low → `note`; rule ids sanitise `:` to `-` (`pattern-AWS access key`,
 `external-gitleaks-<rule>`).
 
 ```bash
@@ -656,51 +733,55 @@ credactor --ci -f sarif . > results.sarif
 
 ### `.credactor.toml`
 
-Searched in the target directory and up to **5 parent directories**, stopping
-at the project root. The **nearest** file found wins and is the only one
-loaded (no merging with parent configs). A config discovered **outside** the
-project root is refused unless passed explicitly with `--config`. The project
-root is the nearest ancestor directory that holds `.git`. With no `.git` above
-the target, the target directory itself is the root, so a `.credactor.toml` in
-a parent directory is found, refused with an `[ERROR]` naming it, and the scan
-runs on defaults. Under
-`--ci` an outside-root config is always refused, and when it was named explicitly via `--config`, the
-refusal is **fatal, exit 2** (like a missing or unparseable `--config`): a CI
-gate must never silently fall back to defaults when the pipeline expected
-config-driven settings or `[ingest]` sources. Verified keys:
+Searched in the target directory and up to **5 parent directories**, stopping at
+the project root. The **nearest** file found wins and is the only one loaded (no
+merging with parent configs). A config discovered **outside** the project root is
+refused unless passed explicitly with `--config`. The project root is the nearest
+ancestor directory that holds `.git`. With no `.git` above the target, the target
+itself is the root, so a `.credactor.toml` in a parent directory is found, refused
+with an `[ERROR]` naming it, and the scan runs on defaults. For a single-file
+target this includes the config in the file's own directory: scan the directory,
+or pass `--config` (without `--ci`). Under `--ci` an outside-root config is always
+refused, and when it was named explicitly via `--config`, the refusal is **fatal,
+exit 2** (like a missing or unparseable `--config`): a CI gate must never silently
+fall back to defaults when the pipeline expected config-driven settings or
+`[ingest]` sources. Verified keys:
 
 | Key | Effect |
 |-----|--------|
 | `entropy_threshold` | Float 0.0 to 6.0 (default 3.5). Does **not** apply to deterministic provider prefixes. Verified: `entropy_threshold = 6.0` still finds a `ghp_…` token. |
 | `min_value_length` | Int 1 to 200 (default 8). Like `entropy_threshold`, does **not** apply to deterministic provider prefixes or PEM blocks (their regexes pin their own length, so a `ghp_…` token is found even at 200); gates heuristic and assignment values only. Verified: a generic password assignment is suppressed at 200. |
-| `skip_dirs` | List of directory names to skip (case-sensitive). |
-| `skip_files` | List of file names to skip. Verified: `skip_files = ["app.py"]` → 0 findings. |
+| `skip_dirs` | List of directory names to skip (case-sensitive). A name matches at any depth. A path (`a/b`) or a trailing slash (`a/`) matches nothing, and there is no warning. |
+| `skip_files` | List of exact file names to skip, in any directory (case-sensitive; no paths, no wildcards). Verified: `skip_files = ["app.py"]` → 0 findings. |
 | `extra_extensions` | List of extra extensions to scan (lowercased; warn if a leading dot is missing). |
 | `extra_safe_values` | List of values to never flag (case-insensitive). |
 | `replacement` | Default custom replacement (an explicit `--replacement` wins). |
 | `[ingest]` `from_gitleaks` / `from_trufflehog` / `from_betterleaks` | Report paths for ingestion. |
 
-An unknown top-level key is ignored **with a warning** (typo guard: e.g. a
-misspelled `entropy_treshold` does not silently scan at the default
-sensitivity). The replacement mode (`sentinel`/`env`/`custom`/`mask`) and
+An unknown key, also inside `[ingest]`, is ignored **with a warning**. So is a
+list key or an `[ingest]` path of the wrong type: `from_gitleaks = 3` prints a
+`[WARN]`, no report is read, and the run goes on. A misspelled `entropy_treshold`
+is therefore reported. The replacement mode (`sentinel`/`env`/`custom`/`mask`) and
 `--keep-start`/`--keep-end` counts cannot be set in `.credactor.toml`.
 
 ### `--config PATH`
 
 Use a specific config file (verified: `--config cfg.toml` with
-`min_value_length = 200` suppresses a generic password assignment). An explicit `--config` is honored
-even outside the project root (non-CI). A `--config` path that cannot be
-honored (it does not exist, is not a file, is unreadable, or contains invalid
-TOML) is a **fatal error, exit 2**; it is never silently ignored. (A
-*discovered* `.credactor.toml` that fails to parse is a different case: it
-warns and the scan falls back to defaults, so a stray broken config elsewhere
-in the tree never aborts a scan.)
+`min_value_length = 200` suppresses a generic password assignment). An explicit
+`--config` is honored even outside the project root (non-CI). A `--config` path
+that cannot be honored (it does not exist, is not a file, is unreadable, or
+contains invalid TOML) is a **fatal error, exit 2**; it is never silently ignored.
+(A *discovered* `.credactor.toml` with a TOML syntax error is a different case: it
+warns and the scan falls back to defaults. A discovered file that is not valid
+UTF-8 stops the run with exit 2.)
 
 Valid TOML with a bad value is not fatal. An `entropy_threshold` or
-`min_value_length` of the wrong type or outside its range prints a `[WARN]`
+`min_value_length` that is not a number or is outside its range prints a `[WARN]`
 and the default is used, for a discovered config and for `--config` alike,
-including under `--ci`. An unsafe `replacement` value is the exception: it
-exits 2.
+including under `--ci`. A number in quotes, a decimal `min_value_length` or `true`
+is converted without a warning: `min_value_length = "150"` acts as 150. An unsafe
+`replacement` string is the exception: it exits 2. A `replacement` that is not a
+string is ignored with a warning.
 
 ### `--scan-json`
 
@@ -718,10 +799,9 @@ During a directory walk only these extensions are read:
 
 plus SSH / private-key files matched by name (`id_rsa`, `id_dsa`, `id_ecdsa`,
 `id_ed25519`) and a file named exactly `env` (no leading dot, no extension;
-`env.local` is not scanned). `.json` is read only with `--scan-json` (in
-directory walks and
-`--staged` alike). A file named **directly** on the command line is scanned
-even if its extension is not in this list.
+`env.local` is not scanned). `.json` is read only with `--scan-json` (in directory
+walks and `--staged` alike). A file named **directly** on the command line is
+scanned even if its extension is not in this list.
 
 > **`.env.*` is a literal-filename rule, not an extension rule:** it matches
 > dotfiles whose name starts with `.env.` or `.env-` (`.env.production`,
@@ -732,18 +812,20 @@ even if its extension is not in this list.
 
 ### `--fail-on-error`
 
-Exit **2** if any file could not be scanned (permissions, encoding, a
-non-regular file such as an in-tree FIFO), including a directory that could
-not be traversed (warned and counted), and a `.gitignore` or `.credactorignore`
-that is refused: not a regular file, or a symlink that leaves the scan root.
-The scan goes on without that file's patterns. An ignore file over 1 MiB is
-read up to 1 MiB, with a warning, and is not an error.
-Verified: a directory whose only file is unreadable exits **0** without the
-flag (a warning only) and **2** with it. Two scope notes: size- and
-type-based skips (the 50 MB per-file cap, unscanned extensions, `.json`
-without `--scan-json`, `.gitignore`d files) are warned or noted but are
-**not** errors and do not trip the flag; and when the flag fires, the run
-exits **before** printing the findings report.
+Exit **2** if any file could not be scanned (permissions, encoding, a non-regular
+file such as an in-tree FIFO, if its name is of a scanned type), including a
+directory that could not be traversed (warned and counted), and a `.gitignore` or
+`.credactorignore` that is refused: a FIFO or other special file, unreadable, or a
+symlink that leaves the scan root. A directory named `.credactorignore` in the
+scan root counts too; a directory named `.gitignore` is passed over without a
+warning. The scan goes on without that file's patterns. An ignore file over 1 MiB
+is read up to 1 MiB, with a warning, and is not an error. Verified: a directory
+whose only file is unreadable exits **0** without the flag (a warning only) and
+**2** with it. Two scope notes: size- and type-based skips (the 50 MB per-file
+cap, unscanned extensions, `.json` without `--scan-json`, `.gitignore`d files) are
+warned or noted but are **not** errors and do not trip the flag; and when the flag
+fires, the run exits **before** printing the findings report. With `--fix-all`
+nothing is redacted in that case.
 
 ### `--verbose` / `-v`
 
@@ -775,6 +857,12 @@ not carry over). Other comment markers (`--`, `;`, `%`) are **not** recognised:
 test_key = "abc123"  # credactor:ignore
 ```
 
+The directive must come first in its comment: `# credactor:ignore test only`
+works, `# test only credactor:ignore` does not. After another marker, start a new
+comment: `# noqa # credactor:ignore`. Case does not matter. The marker is matched
+as text, so `"# credactor:ignore"` inside a string on the same line suppresses the
+finding too.
+
 ### `.credactorignore`
 
 In the scan root. A `.credactorignore` is loaded only for a **directory scan**
@@ -790,6 +878,11 @@ Entry types (verified against a 2-secret file, baseline 2):
 | `file:line` | `app.py:2` | suppresses one line → 1 (positional only; the value is not checked) |
 | Value literal | `test_fixture_value` | suppresses that exact value anywhere |
 | `value:<literal>` | `value:aB3/xY9+zQ==` | value literal containing `. / ? *` (base64/JWT/connection strings) that would otherwise be read as a path/glob |
+
+> **Paths.** Entries do not work like `.gitignore` lines. A path is matched whole, from the
+> scan root: `app.py` matches only the file in the root, use `*/app.py` for the
+> ones below. A directory name suppresses nothing (`tests/`, and `tests` is read
+> as a value): write `tests/*`. A leading `/` or `./` matches nothing.
 
 > **No globstar.** Matching uses `fnmatch`, which has no `**` semantics: `**`
 > behaves like `*`, and `*` already crosses `/`. Catch-all patterns warn at load
@@ -825,33 +918,37 @@ locations. Verified: each of the following yields 0 findings:
   text with a space in it counts as a command. In `.sh` and `.bash` files one
   word counts as well, unless the line is a comment. A first word that mixes
   capitals, small letters and digits is never taken for a command.
-- **Hashes, not secrets:** three cases. (1) A credential-named variable whose
-  name ends in `_hash`, `_hashed`, `_digest`, `_checksum`, `_fingerprint`, or
-  `_hmac` (e.g. `secret_hash`). Two further suffixes, `_encrypted` and
-  `_cipher`, suppress the *variable/entropy* detector but **not** the quoted-hex
-  value detector: a quoted hex value on such a variable
-  (`data_cipher = "<hex>"`) still flags as `pattern:hex credential` (medium).
-  (2) Hash *values*
-  (`$2b$…` bcrypt, `$argon2id$…`). (3) A quoted hex / high-entropy **value** on
-  a line whose key names a hash/digest/checksum/commit/integrity/revision
-  field. The match is on the key's **ending** only: a key ending in a
-  `_hash`-family suffix, or in `md5`, `sha<digits>`, `sha`, `commit`,
-  `integrity`, `checksum`, `digest`, `rev`, `revision`, or `sri`
-  (`md5 = "<hex>"`, `git_commit = "<sha>"`, `commit_sha = "<sha>"`,
-  `revision = "<hex>"`, `integrity: "sha384-…"`, and, because only the
-  ending is checked, `my_rev`, `precommit`, and `deploy_sha` too). A key
-  merely *containing* a term elsewhere is untouched (`commit_id`,
-  `rev_number`, `md5sum`, `sha256_value` still flag). Case 3 gates the **value** detector
-  only: it does **not** override a credential keyword (`secret_md5 = "…"` still
-  flags) or a deterministic provider pattern (`rev = "AKIA…"` still flags).
+- **Hashes, not secrets:** three cases. (1) A credential-named variable whose name
+  ends in `_hash`, `_hashed`, `_digest`, `_checksum`, `_fingerprint`, or `_hmac`
+  (e.g. `secret_hash`). This does not cover a quoted hex value when the name also
+  holds a credential word: `secret_hash = "<hex>"`, `password_digest = "<hex>"`
+  and `api_key_hmac = "<hex>"` still flag as `pattern:hex credential` (medium).
+  Two further suffixes, `_encrypted` and `_cipher`, suppress only the
+  *variable/entropy* detector: a quoted hex value on any such name
+  (`data_cipher = "<hex>"`) still flags in the same way. (2) Hash *values*
+  (`$2b$…` bcrypt, `$argon2id$…`). (3) A quoted hex / high-entropy **value** on a
+  line whose key names a hash/digest/checksum/commit/integrity/revision field. The
+  match is on the key's **ending** only: a key ending in a `_hash`-family suffix,
+  or in `md5`, `sha<digits>`, `sha`, `commit`, `integrity`, `checksum`, `digest`,
+  `rev`, `revision`, or `sri` (`md5 = "<hex>"`, `git_commit = "<sha>"`,
+  `commit_sha = "<sha>"`, `revision = "<hex>"`, `integrity: "sha384-…"`, and,
+  because only the ending is checked, `my_rev`, `precommit`, and `deploy_sha`
+  too). A key merely *containing* a term elsewhere is untouched (`commit_id`,
+  `rev_number`, `md5sum`, `sha256_value` still flag). Case 3 gates the **value**
+  detector only: it does **not** override a credential keyword (`secret_md5 = "…"`
+  still flags) or a deterministic provider pattern (`rev = "AKIA…"` still flags).
   **Trade-off (false negative):** a *genuine* bare-hex / high-entropy secret in
   such a field (an HMAC in `integrity = "<hex>"`, a token in a `*_rev` variable)
   is **not** caught by the entropy detectors, and that includes any variable
-  simply *ending* in one of the terms (`*_rev`, `*_sha`, `precommit`). This
-  is the deliberate cost of not corrupting commit SHAs / revision pins / SRI
-  integrity hashes / lockfile checksums under `--fix-all`. `--dry-run` and allowlist if you keep raw secrets in such fields.
-- **Non-credential shapes:** file paths, credential-free URLs, values under 8
-  characters, and low-entropy values.
+  simply *ending* in one of the terms (`*_rev`, `*_sha`, `precommit`). This is the
+  deliberate cost of not corrupting commit SHAs / revision pins / SRI integrity
+  hashes / lockfile checksums under `--fix-all`. `--dry-run` and allowlist if you
+  keep raw secrets in such fields.
+- **Non-credential shapes:** paths that start with `./`, `~/` or a drive letter
+  (`C:/`), `http://`, `https://` and `ftp://` URLs without credentials, values under 8
+  characters, and low-entropy values. Many other paths and URLs under a credential
+  name are reported, such as `password = "/run/secrets/db_password"`,
+  `"conf/app1.yaml"` or `"redis://host:6379/0"`.
 
 **Skipped locations** apply only while **walking a directory**:
 
@@ -913,17 +1010,27 @@ credactor --from-betterleaks bl.json --dry-run .
 > `--redact` flag (see [Stale reports](#stale-reports)), and note that
 > `--validation` is opt-in and makes live provider API calls, so a plain
 > `betterleaks dir` stays offline. Verified against Betterleaks 1.8.1 and 1.10.1.
-> Betterleaks 2.x writes another report format, which is refused with exit 2.
+> Betterleaks 2.x does not work here. Checked with 2.0.3: it has no `dir`
+> subcommand and no `-f` flag, so the command above fails and writes no
+> report. A report written with its own `betterleaks filesystem . -o FILE.json`
+> is refused with exit 2, also when it holds no findings.
 
 Verified behaviour and **requirements**:
 
 - Ingested findings are **merged** with native findings and **deduplicated**.
+  One exception: when the native scan reports a value but refuses to rewrite
+  it (a line of a longer encoded block, or a commit id in a link), and a
+  report names it, both findings are kept. The reported value is then
+  replaced, the native finding is counted as failed, and the run exits 1.
   On a same-location/value/commit duplicate the surviving finding's `type`
   follows a fixed priority: **native (any `pattern:*`, `variable:*`,
   `xml-attr:*`, or `multiline:*` type) > `external:gitleaks:*` >
   `external:trufflehog:*` > `external:betterleaks:*`** (processing order, not
   flag order), and the **higher severity of the two is kept** (a TruffleHog
-  `Verified: true` duplicate escalates a native medium to critical). The
+  `Verified: true` duplicate escalates a native medium to critical). This
+  does not hold for a report record that carries a commit id, as `git` scans
+  write: when a finding without a commit id has the same file, line and value,
+  the record is dropped and its severity is not used. The
   priority therefore decides only which `type` string survives an exact
   collision, never which finding is kept or at what severity.
 - An ingested finding under **`.git`** (a token in a remote URL in
@@ -937,27 +1044,31 @@ Verified behaviour and **requirements**:
   or is not a whole number of at least 1) is reported at **line 0** and counted,
   so `--ci` and `--fix-all` exit 1, but it is **never rewritten**, since the
   line to change is unknown. In SARIF it names the file with no region.
-- A reported secret that is not one plausible token is reported and counted
-  but **never rewritten**, since it would match ordinary text on the line:
-  one with fewer than **4** letters, digits or underscores, one with
-  whitespace at either end or a line break in it, or one that reads as a
-  credential name (such as `password`, `db_password` or `x-api-key`: 64
-  characters or fewer, no digit, and matched whole by the credential variable
-  name pattern). So `Secret_2024` is still rewritten. Any other one is replaced only
-  where it stands as a whole token (no ASCII letter, digit or underscore on
-  either side): a line that holds it only inside a longer word is left alone
-  and counted as not fixed, and its value is not swept from other lines.
+- A reported secret that is not one plausible token is reported and counted but
+  **never rewritten**, since it would match ordinary text on the line: one with
+  fewer than **4** letters, digits or underscores, one with whitespace at either
+  end or a line break in it, or one that reads as a credential name (such as
+  `password`, `db_password` or `x-api-key`: 64 characters or fewer, no digit, and
+  matched whole by the credential variable name pattern). The pattern does not
+  hold every name: `my_password`, `user_password` and `vault_token` are not in it,
+  so a report that gives one of them as the secret has it replaced. So
+  `Secret_2024` is still rewritten. Any other one is replaced only where it stands
+  as a whole token (no ASCII letter, digit or underscore on either side): a line
+  that holds it only inside a longer word is left alone and counted as not fixed,
+  and its value is not swept from other lines. A percent-encoded TruffleHog `Raw`
+  value is matched in its encoded and its decoded form. A Gitleaks value is
+  matched as written.
 - Ingested findings carry the type strings **`external:gitleaks:<RuleID>`**,
-  **`external:trufflehog:<DetectorName>`** and
-  **`external:betterleaks:<RuleID>`** in every output format (in SARIF rule
-  ids the `:` is sanitised to `-`); filter on these in `-f json`
-  pipelines. A `RuleID` or `DetectorName` that is not a plain label (letters,
-  digits, `.`, `_` or `-`, at most 64 characters) is reported as `unknown`, and
-  the run warns with the count; the finding itself is kept. A secret value
-  that appears in a type is masked there like anywhere else. Severity maps from a per-rule table for Gitleaks (with a
-  `Tags` override: a tag that names a severity level, `critical`, `high`,
-  `medium` or `low` in any case, sets the severity, and every other tag is
-  ignored); for TruffleHog, `Verified: true` is always **critical**.
+  **`external:trufflehog:<DetectorName>`** and **`external:betterleaks:<RuleID>`**
+  in every output format (in SARIF rule ids the `:` is sanitised to `-`); filter
+  on these in `-f json` pipelines. A `RuleID` or `DetectorName` that is not a
+  plain label (letters, digits, `.`, `_` or `-`, at most 64 characters) is
+  reported as `unknown`, and the run warns with the count; the finding itself is
+  kept. A secret value that appears in a type is masked there like anywhere else.
+  Severity maps from a per-rule table for Gitleaks (with a `Tags` override: a tag
+  that names a severity level, `critical`, `high`, `medium` or `low` in any case,
+  sets the severity, and every other tag is ignored); for TruffleHog,
+  `Verified: true` is always **critical**.
 - **Betterleaks severity** comes from the same per-rule table and the same
   `Tags` override as Gitleaks, because Betterleaks inherits the Gitleaks rule
   ids. A report produced with Betterleaks' opt-in `--validation` pass carries
@@ -967,7 +1078,7 @@ Verified behaviour and **requirements**:
   unvalidated finding never reads as a less serious one. A default
   `betterleaks dir` report carries no validation fields at all. A rule id absent from the
   table maps to **medium**, which is the common case rather than the exception:
-  the shared table names 20 ids and Betterleaks 1.8.1 ships 417.
+  the shared table names 22 ids and Betterleaks 1.8.1 ships 417.
 - The target **must be a directory**: a **file target exits 2** (verified).
 - **Path bases differ, deliberately:** the *report path* (flag or `[ingest]`
   entry) resolves against the **current working directory**, never the target
@@ -996,47 +1107,53 @@ Verified behaviour and **requirements**:
   applies only when no same-kind flag is passed, so keep one source per kind.
 - **One report per kind.** Repeating `--from-gitleaks`, `--from-trufflehog` or
   `--from-betterleaks` keeps only the **last** occurrence of that flag, and
-  earlier ones are dropped by standard flag parsing. Merge multiple reports upstream before ingesting.
+  earlier ones are dropped by standard flag parsing. Merge multiple reports
+  upstream before ingesting.
 - The report is **untrusted input**, with two distinct contracts:
-  - *The report file itself* is read from the path you supply, **not** confined
-    to the target. A **missing or unreadable** report path is a **fatal error,
-    exit 2** (never silently ignored), for all three scanners; a report path that
-    exists but is not a regular file (a directory, a FIFO) is likewise fatal.
-    For **Gitleaks** (one JSON document) invalid JSON or a wrong top-level type
-    is **also fatal, exit 2**. For **TruffleHog** (line-delimited NDJSON) each
-    line is parsed independently and a malformed line is skipped (a mixed
-    report still ingests its valid findings), but a **wholly-unparseable**
-    report (content with no JSON object on any line: an HTML error page, a
-    typo'd file, or a Gitleaks JSON array fed to `--from-trufflehog`) is
-    likewise **fatal, exit 2**, never a silent zero-findings all-clear; the
-    cross-feed errors hint at the mix-up. An **empty (0-byte) report** is a
-    legitimate "no findings" **for TruffleHog only**; for **Gitleaks** an
-    empty file is not valid JSON and is **fatal, exit 2** (a zero-findings
-    Gitleaks run writes `[]`, which ingests as no findings; an empty file
-    usually means the scanner step itself failed). **Caps:** a report **over 20,000,000 bytes is refused** (fatal,
-    exit 2; a report of exactly 20,000,000 bytes parses: the boundary is
-    inclusive), and findings beyond **10,000** are truncated with a warning.
+  - *The report file itself* is read from the path you supply, **not** confined to
+    the target. A **missing or unreadable** report path is a **fatal error, exit
+    2** (never silently ignored), for all three scanners; a report path that
+    exists but is not a regular file (a directory, a FIFO) is likewise fatal. For
+    **Gitleaks** (one JSON document) invalid JSON or a wrong top-level type is
+    **also fatal, exit 2**. For **TruffleHog** (line-delimited NDJSON) each line
+    is parsed independently and a malformed line is skipped (a mixed report still
+    ingests its valid findings), but a **wholly-unparseable** report (content with
+    no JSON object on any line: an HTML error page, a typo'd file, or a Gitleaks
+    JSON array fed to `--from-trufflehog`) is likewise **fatal, exit 2**, never a
+    silent zero-findings all-clear; the cross-feed errors hint at the mix-up,
+    except that a TruffleHog report with only one line, fed to `--from-gitleaks`
+    or `--from-betterleaks`, is refused without that hint (the Betterleaks message
+    mentions SARIF instead). An **empty (0-byte) report** is a legitimate "no
+    findings" **for TruffleHog only**; for **Gitleaks** an empty file is not valid
+    JSON and is **fatal, exit 2** (a zero-findings Gitleaks run writes `[]`, which
+    ingests as no findings; an empty file usually means the scanner step itself
+    failed). **Caps:** a report **over 20,000,000 bytes is refused** (fatal, exit
+    2; a report of exactly 20,000,000 bytes parses: the boundary is inclusive),
+    and findings beyond **10,000** are truncated with a warning.
   - *Each finding inside the report* has its secret-location path **confined to
     the target**: a finding whose path resolves outside is rejected as possible
-    traversal (warned and skipped). A malformed individual finding entry is
-    likewise skipped, and the run continues, with a run-level `[WARN] N …
-    record(s) skipped as invalid` summary (all three scanners; for TruffleHog
-    this covers parsed records with unusable fields; an unparseable NDJSON
-    *line* follows the parse contract above), so an all-invalid report is
-    never byte-indistinguishable from a clean run. Only an unusable path or
-    secret makes a record invalid (a secret holding a lone surrogate, which
-    no scanner writes, counts as unusable). A label field of the wrong type is
+    traversal (warned and skipped). There is no summary for these, and a report
+    whose findings all lie outside the target exits 0. A malformed individual
+    finding entry is likewise skipped, and the run continues, with a run-level
+    `[WARN] N … record(s) skipped as invalid` summary (all three scanners; for
+    TruffleHog this covers parsed records with unusable fields; an unparseable
+    NDJSON *line* follows the parse contract above), so an all-invalid report is
+    never byte-indistinguishable from a clean run. The exit code does not change:
+    with `--ci`, a report that holds only invalid records exits 0 when the native
+    scan is clean, so check stderr for this warning. Only an unusable path or
+    secret makes a record invalid (a secret holding a lone surrogate, which no
+    scanner writes, counts as unusable). A label field of the wrong type is
     replaced instead and the finding is kept: a rule id becomes `unknown`, bad
-    `Tags` entries and a non-string `ValidationStatus` are ignored, and a bad
-    commit id is dropped. If a record still cannot be read, it is read again
+    `Tags` entries and a non-string `ValidationStatus` are ignored, and a commit
+    id that is not 7 to 64 hex characters, or that shares text with the secret, is
+    dropped with a warning. If a record still cannot be read, it is read again
     from its path, line and secret alone and kept with the rule `unknown`, or
-    counted invalid when that fails too, with a warning naming the record;
-    it never crashes the run. A finding whose
-    path resolves **to the report file itself** is skipped to avoid
-    self-corruption, with only a `-v` INFO note. **Keep reports outside the
-    target tree**: `.json` files are not scanned natively without
-    `--scan-json`, so a report stored inside the target holds plaintext
-    secrets the gate cannot see.
+    counted invalid when that fails too, with a warning naming the record; it
+    never crashes the run. A finding whose path resolves **to the report file
+    itself** is skipped to avoid self-corruption, with only a `-v` INFO note.
+    **Keep reports outside the target tree**: `.json` files are not scanned
+    natively without `--scan-json`, so a report stored inside the target holds
+    plaintext secrets the gate cannot see.
 - **Only `filesystem` and `git` TruffleHog sources are ingested.** Records
   from any other source (`github`, `docker`, `s3`, …) are skipped, and a
   run-level `[WARN] N TruffleHog finding(s) skipped: unsupported source
@@ -1068,19 +1185,19 @@ Verified behaviour and **requirements**:
   The native scan usually catches those component values on its own, since
   they sit on credential-named variables, but do not bank on it: check every
   warned finding against the scanner's own output.
-- **Betterleaks is not a superset of Credactor.** Some of its rules gate on a
-  **required** component, so a lone AWS access key id with no secret key
-  nearby is reported by Credactor and not by Betterleaks. The two tools are
-  complementary: ingesting a report widens coverage; it does not replace the
-  native scan.
+- **Ingesting a report does not replace the native scan.** The two tools have
+  different rules, and ingesting a report widens coverage.
 - **A Betterleaks re-scan of a redacted tree is not clean.** Betterleaks'
   `generic-password` rule matches Credactor's own replacement token, so after a
   redaction pass a line like `password = "REDACTED_BY_CREDACTOR"` is reported
   again as `generic-password`. Credactor's own re-scan **is** clean, because the
   sentinel is one of its safe values, and Gitleaks does not flag it either, so
   this is specific to Betterleaks' broader password rule. Suppress it with a
-  `betterleaks:allow` comment on the line, a `.betterleaksignore` entry, or a
-  `--replacement` value Betterleaks does not match. Verified against Betterleaks
+  `betterleaks:allow` comment on the line, or with a `--replacement` value
+  Betterleaks does not match. With 2.0.3, `REDACTED` is not reported, while
+  `REMOVED`, `CHANGE_ME` and `EXAMPLE` are. Betterleaks 2.0.3 reads a
+  `.betterleaksignore` file only when it is passed with `--ignore-file`, and
+  the entry is the finding's fingerprint. Verified against Betterleaks
   1.8.1 and 1.10.1: the ingest, redact and native re-scan steps all pass; only the
   Betterleaks re-scan reports the sentinel.
 
@@ -1142,22 +1259,23 @@ reported them.
 
 ### Symlinks and `SymlinkFile`
 
-An ingested finding whose path is a symlink **dereferences and redacts the
-real file** (containment is checked after resolution). The link itself is
-never rewritten. The run warns once for each such path, naming the path the
-report gave and the file it resolves to (`Gitleaks finding path 'link.py'
-goes through a symlink; it is taken as its target 'real.py'.`), so a rewrite
-of a file the report did not name is never silent. A symlinked directory on
-the way counts the same. A link above the scan target (macOS's `/tmp`, or a
-CI workspace reached through one, when the report gives absolute paths) does
-not count. A path that cannot be resolved at all, such as a symlink loop, is
-skipped as an invalid record. The native scan
-differs on two points: it *scans* within-root symlinked files (only symlinks
-resolving outside the root are skipped) but *refuses to redact* them, and
-when a native finding at the symlink path wins deduplication over its
-ingested duplicate, that refusal applies (warned, exit 1) instead of the
-dereferenced redaction. In Gitleaks reports a non-empty `SymlinkFile` field
-takes precedence over `File` unconditionally.
+An ingested finding whose path is a symlink **dereferences and redacts the real
+file** (containment is checked after resolution). The link itself is never
+rewritten. The run warns once for each such path, naming the path the report gave
+and the file it resolves to
+(`Gitleaks finding path 'link.py' goes through a symlink; it is taken as its target 'real.py'.`),
+so a rewrite of a file the report did not name is never silent. A symlinked
+directory on the way counts the same. A link above the scan target (macOS's
+`/tmp`, or a CI workspace reached through one, when the report gives absolute
+paths) does not count. A symlink loop is skipped with a warning: as an invalid
+record on Python 3.11 and 3.12, and as a missing file on 3.13 and later. A path
+with a NUL byte is skipped as an invalid record. The native scan differs on two
+points: it *scans* within-root symlinked files (only symlinks resolving outside
+the root are skipped) but *refuses to redact* them, and when a native finding at
+the symlink path wins deduplication over its ingested duplicate, that refusal
+applies (warned, exit 1) instead of the dereferenced redaction. In Gitleaks
+reports a non-empty `SymlinkFile` field takes precedence over `File`
+unconditionally.
 
 In Betterleaks reports the source path is read symlink-first across both field
 generations: `Attributes['fs.symlink']`, then the deprecated `SymlinkFile`,
@@ -1169,14 +1287,14 @@ fields still ingests.
 
 ### Multi-line findings
 
-Findings whose secret spans multiple lines (PEM private keys) are **reported
-but never redacted**, for either origin. An *external* multi-line finding
-fails the line-based value match (warned, exit 1). A *native*
-`pattern:private key block` finding is **refused outright** (warned, counted
-unresolved, exit 1): its match value is only the `-----BEGIN` header line, so
-a line-based replacement would rewrite the header, leave the entire key
-material in the file, and make the next scan report it clean. Rotate the key
-and remove the block manually; redaction never half-eats a key block.
+Findings whose secret spans multiple lines (PEM private keys) are **reported but
+never redacted**, for either origin. An *external* multi-line finding is refused
+because its secret holds a line break (warned as not a single token, exit 1). A
+*native* `pattern:private key block` finding is **refused outright** (warned,
+counted unresolved, exit 1): its match value is only the `-----BEGIN` header line,
+so a line-based replacement would rewrite the header, leave the entire key
+material in the file, and make the next scan report it clean. Rotate the key and
+remove the block manually; redaction never half-eats a key block.
 
 The refusal does not depend on the finding's type. Any finding whose value
 holds a `-----BEGIN` or `-----END` marker with `PRIVATE KEY` (in any case) is
@@ -1184,10 +1302,12 @@ refused, so an ingested finding whose secret is only a key's header line is
 refused as well, whatever the report's rule is called. No replacement, and no
 sweep for copies of a redacted value, changes a line that holds such a marker:
 a finding on that line is counted failed, and a copy left on it is named in a
-warning. The one exception is a value that holds the whole key, BEGIN to END,
-on one line (a service-account JSON file keeps its key that way): replacing it
-removes the key and both markers, so it is redacted, as long as no marker is
-left on the line afterwards.
+warning. The one exception is an ingested finding whose value holds the whole key,
+BEGIN to END, on one line (a service-account JSON file keeps its key that way).
+It is redacted, as long as no marker is left on the line afterwards. The native
+scan alone never redacts such a key. When the native scan reads the same file,
+its own finding is still counted as failed, so the run warns and exits 1 even
+though the key is gone. The next scan is clean.
 
 Betterleaks findings follow the external rule above. Betterleaks' `Match`
 field can span lines for some rules, so the `raw` context line of an ingested
@@ -1244,7 +1364,7 @@ Verified across the scenarios above:
 |------|---------|
 | `0` | No findings, or all resolved/redacted |
 | `1` | Unresolved findings detected (incl. `--dry-run`/`--ci`/`--staged`/`--scan-history` with findings) |
-| `2` | Error: path not found; a target that is neither a regular file nor a directory (a FIFO/device); system/home/protected directory; explicit `--config` missing/unreadable/invalid-TOML, or refused under `--ci` (outside project root); dangerous `--replacement`; `--ci --fix-all`; `--keep-start` or `--keep-end` without `--replace-with mask`; `--keep-start 0` with `--keep-end 0`; `--scan-history` + ingestion; ingestion with a file target; a missing/unreadable/unparseable/oversized ingestion report file or an empty `--from-*` flag or `[ingest]` config value; `--staged`/`--scan-history` outside a git repo, combined with each other, or with a file target; `--fail-on-error` with unreadable files or undescendable directories; a failing `git diff --cached` or `git log` in a repository (not history in one with no commits yet); under `--staged`, a staged file that cannot be read; an unexpected internal error (the traceback is printed to stderr) |
+| `2` | Error: path not found; a target that is neither a regular file nor a directory (a FIFO/device); a system directory (such as `/`, `/etc`, `/usr`, `/var` or `/tmp`) or the home directory itself (folders inside it, `~/.ssh` included, are scanned); explicit `--config` missing/unreadable/invalid-TOML, or refused under `--ci` (outside project root); dangerous `--replacement`; `--ci --fix-all`; `--keep-start` or `--keep-end` without `--replace-with mask`; `--keep-start 0` with `--keep-end 0`; `--scan-history` + ingestion; ingestion with a file target; a missing/unreadable/unparseable/oversized ingestion report file or an empty `--from-*` flag or `[ingest]` config value; `--staged`/`--scan-history` outside a git repo, combined with each other, or with a file target; `--fail-on-error` with unreadable files, undescendable directories, a FIFO or other non-regular file in the tree whose name is of a scanned type (`f.py`, not `pipe`), or a `.gitignore` or `.credactorignore` that is refused (see [`--fail-on-error`](#--fail-on-error)); a failing `git diff --cached` or `git log` in a repository (not history in one with no commits yet); under `--staged`, a staged file that cannot be read; an unexpected internal error (the traceback is printed to stderr) |
 
 Two adjacent notes: **Ctrl-C during a scan exits 130**; at an interactive
 `Replace?` or `--fix-all` `Proceed?` prompt it is caught (the run reports and
@@ -1268,7 +1388,7 @@ Verified rules:
 | `--replacement` (CLI) vs `.credactor.toml` `replacement` | **CLI wins** (CLI > config > default) |
 | `--from-gitleaks`/`--from-trufflehog` (CLI) vs `.credactor.toml` `[ingest]` | **CLI wins** (CLI > config); the same-kind `[ingest]` entry's path is not used (an *empty* config value is still fatal, exit 2) |
 | `--from-betterleaks` (CLI) vs `.credactor.toml` `[ingest] from_betterleaks` | **CLI wins**, same rule as the row above (an *empty* config value is still fatal, exit 2) |
-| `--replace-with custom` without `--replacement` | uses the default/config replacement |
+| `--replace-with custom` without `--replacement` | uses the config replacement; without one it writes `REDACTED_BY_CREDACTOR` and does not warn |
 | `--scan-history` + `--from-gitleaks`/`--from-trufflehog` | **rejected, exit 2** |
 | `--staged` + `--from-gitleaks`/`--from-trufflehog` | allowed: staged-native and ingested working-tree findings merge into one read-only report (`--fix-all` still ignored with a warning) |
 | `--scan-history` + `--from-betterleaks` | **rejected, exit 2** |
@@ -1280,7 +1400,7 @@ Verified rules:
 | `--no-backup` + `--secure-backup-dir`/`--secure-delete` | **`--no-backup` wins** (warned; the secure-backup flags have no effect) |
 | `--staged` + `--scan-history` | **rejected, exit 2** |
 | `--staged`/`--scan-history` with a **file** target | **rejected, exit 2** (needs a directory) |
-| non-text `--format` in non-CI | reports and exits 1 (no interactive redaction) |
+| non-text `--format` in non-CI | reports and exits 1 on findings, 0 when clean (no interactive redaction) |
 | non-text `--format` + `--fix-all` | `--fix-all` wins and redacts; stdout carries **only** the JSON/SARIF report, confirmation/summary text goes to stderr; exit 0 when all replaced |
 | `--keep-start` or `--keep-end` without `--replace-with mask` | **rejected, exit 2** |
 | `--replace-with mask --keep-start 0 --keep-end 0` | **rejected, exit 2** |
@@ -1305,13 +1425,17 @@ detail; these are the behaviours most likely to surprise.)
   allowlist), and an explicit report also beats `.gitignore` and skip-dir
   exclusions; redaction then leaves plaintext `.bak` files inside those
   trees (see Backup & safety).
-- **Random text in multi-line strings.** Encoded files, checksum lists, commit ids,
-  links and names that look random are reported but not rewritten, and the run
-  exits 1. The same goes for a list of three or more bare keys, since it looks like
-  an encoded file. Other keys are replaced, and so is one that an ingested report
-  names. A key stays when a word follows it on its line, when it also stands in a
-  link, or when it has three digits or fewer. A key in a link on the line that opens
-  the string is replaced.
+- **Random text in multi-line strings.** Encoded files, checksum lists, commit
+  ids, links and names that look random are reported but not rewritten, and the
+  run exits 1. The same goes for a list of three or more bare keys, since it looks
+  like an encoded file. Other bare keys are replaced when they are long enough: 60
+  characters for letters and digits, 32 for hex (about 1 in 5 hex keys of 32
+  characters and 1 in 25 of 40 are still missed). Shorter ones are not reported at
+  all and the run exits 0, unless they are provider tokens or stand next to a
+  credential name. A key that an ingested report names is replaced. A key stays
+  when it also stands in a link, or when it has three digits or fewer. A hex key
+  also stays when a tab, two spaces or ` *` and a word follow it, as in a checksum
+  list. A key in a link on the line that opens the string is replaced.
 - **False positives are rewritten under `--fix-all`.** Redaction acts on every
   other finding, so a non-secret that matches a pattern (a git commit SHA, an example
   key, a format-valid placeholder) is replaced with the sentinel, silently
@@ -1333,16 +1457,25 @@ detail; these are the behaviours most likely to surprise.)
   characters and space-free phrases are masked too, short tiers can collide,
   and any string shaped like `abcd....wxyz`, including space-padded mask
   shapes inside quotes, is treated as a safe mask.
+- **Short values under a credential name.** At the default threshold, a value of 8
+  to 11 characters is found only under a password name (`password`, `secret_key`
+  and similar), and not always. Under `api_key`, `token` or `client_secret` random
+  values are found from 12 characters on: about 1 in 3 at 12, 7 in 10 at 13 and 9
+  in 10 at 15.
 - **Not every credential name is known.** `password`, `DB_PASSWORD`,
   `REDIS_PASSWORD` and `SECRET_KEY` are, but `ADMIN_PASSWORD`, `PGPASSWORD`,
   `admin_password` and `user_password` are not. Neither is a name with a type
   (`token: str = "<secret>"`), nor the default of a lookup
   (`os.getenv("DB_PASSWORD", "<secret>")`, `process.env.X || "<secret>"`). Provider
   tokens and passwords in URLs are found under any name.
-- **Unprefixed keys rely on variable names.** Keys that are plain hex, a UUID
-  or unprefixed Base64 (such as AWS secret access keys, Datadog keys and
-  Twilio auth tokens) are still found only through the variable name. Pair
-  with another scanner via ingestion (Gitleaks, TruffleHog or Betterleaks)
+- **Unprefixed keys rely on variable names.** A UUID, unprefixed Base64 under 60
+  characters (such as AWS secret access keys) and hex without quotes are found
+  only through the variable name. Hex of 32 to 64 characters in quotes is found
+  under any name. About 1 in 5 random hex keys of 32 characters (such as Datadog
+  keys and Twilio auth tokens) is missed under names like `api_key` and
+  `auth_token`, and nearly as many in quotes under other names, because the
+  entropy is below the floor. Under `password` and `secret_key` all were found.
+  Pair with another scanner via ingestion (Gitleaks, TruffleHog or Betterleaks)
   for broader coverage.
 - **Hugging Face rule flags 34-letter identifiers.** A name that is exactly
   `hf_` or `api_org_` plus 34 letters is reported as a Hugging Face token.
@@ -1350,42 +1483,50 @@ detail; these are the behaviours most likely to surprise.)
 - **Twilio `SID:secret` pairs.** `SK<32 hex>:<secret>` matches any
   `[A-Za-z0-9_-]+` secret, whereas `AC<32 hex>:<secret>` matches as a pair only
   when the secret is 32 or more hex characters. Otherwise only the 34-character
-  `AC` SID matches as `pattern:hex credential` and the secret stays.
-- **Square `EAAA…` tokens need context.** The rule runs only when the line
-  (or multi-line string) mentions Square or `Bearer` (any of `Bearer`,
-  `bearer`, `BEARER`), because base64 of binary data often contains `EAAA`. An
-  unquoted value under an unrelated name, such as `PAY_TOKEN=EAAA…` in a `.env`
-  file or `pay_token: EAAA…` in YAML, is not reported at all, so a Square `EAAA…` token without
-  `Square` or `Bearer` context may be missed unless the variable name or
+  `AC` SID matches as `pattern:hex credential`, and only in quotes, and the secret
+  stays. Without quotes nothing is reported.
+- **Square `EAAA…` tokens need context.** The rule runs only when the line (or
+  multi-line string) mentions Square or `Bearer` (any of `Bearer`, `bearer`,
+  `BEARER`), because base64 of binary data often contains `EAAA`. An unquoted
+  value under an unrelated name, such as `PAY_TOKEN=EAAA…` in a `.env` file or
+  `pay_token: EAAA…` in YAML, is not reported at all, so a Square `EAAA…` token
+  without `Square` or `Bearer` context may be missed unless the variable name or
   quoting triggers another rule.
-- **URL passwords next to a provider token.** When a credentialed URL also
-  holds a provider token, the password and the query values are reported on
-  their own. A password that passes the usual checks (at least
-  `min_value_length` characters, the entropy floor) is replaced alone. A
-  shorter or plainer one is replaced together with the scheme and user name
-  (`postgres://admin:admin1`), or on its own when the token is the URL's user
-  name, and the `:` and `@` delimiters stay in place (userless
-  `scheme://:password@host` URLs work the same way). Reports (text, JSON,
-  SARIF and the interactive prompt) show no character of these values, since
-  the first characters of a short password are most of it; a text report line
-  in the same file holding a URL password shorter than 4 characters as a whole
-  word (not inside a longer identifier like `db_password`) is shown as the
+- **URL passwords next to a provider token.** When a credentialed URL also holds a
+  provider token, the password and the query values are reported on their own. A
+  password that passes the usual checks (at least `min_value_length` characters,
+  the entropy floor) is replaced alone. A shorter or plainer one is replaced
+  together with the scheme and user name (`postgres://admin:admin1`), or on its
+  own when the token is the URL's user name, and the `:` and `@` delimiters stay
+  in place (userless `scheme://:password@host` URLs work the same way). Reports
+  (text, JSON, SARIF and the interactive prompt) show no character of these
+  values, since the first characters of a short password are most of it; a text
+  report line in the same file holding a URL password shorter than 4 characters as
+  a whole word (not inside a longer identifier like `db_password`) is shown as the
   masked value only, both for URL parts and for token-free connection strings.
   Only query keys ending in `_hash`, `_hashed`, `_digest`, `_checksum`,
   `_fingerprint`, `_hmac`, `_encrypted`, or `_cipher` are kept; keys such as
-  `sha=` and `commit=` are replaced. `${VAR}` is always treated as a
-  placeholder; `$NAME`, `{{name}}`, and `${{name}}` (without spaces inside the
-  braces) count as placeholders only when the inner name fails the password
-  checks, so `$DB_PASSWORD`, `{{DB_PASSWORD}}`, and `${{DB_PASSWORD}}` are
-  still reported, though not next to a provider token (with spaces around `name`, `{{ name }}` never matches the
-  connection-string regex because URL passwords exclude whitespace). Other
-  template placeholders (`{pw}`, `%s`, `<password>`, `****`) are also left. A
+  `sha=` and `commit=` are replaced. `${VAR}` is always treated as a placeholder;
+  `$NAME`, `{{name}}`, and `${{name}}` (without spaces inside the braces) count as
+  placeholders only when the inner name fails the password checks, so
+  `$DB_PASSWORD`, `{{DB_PASSWORD}}`, and `${{DB_PASSWORD}}` are still reported.
+  Next to a provider token `$DB_PASSWORD` and `{{DB_PASSWORD}}` are left, and
+  `${{DB_PASSWORD}}` is replaced (with spaces around `name`, `{{ name }}` never
+  matches the connection-string regex because URL passwords exclude whitespace).
+  Of the other template placeholders, `{pw}`, `{password}`, `{self.password}`,
+  `%s`, `%(password)s`, `<password>` and `****` are left. Others, such as
+  `{db_password}`, `{0}`, `<your-password>` and `%PASSWORD%`, are reported.
+  Without a provider token in the URL `--fix-all` replaces the whole URL, also in
+  an f-string. Next to one it replaces the placeholder, for some with the scheme
+  and user name, and the host and path stay. Allowlist such lines first. A
   password starting with 1 to 5 digits and `/` followed immediately by `@`, or
   followed later by `?` or `#`, reads as a port and path (such as
   `host:443/@scope` or `host:8080/path?email=a@b`) and is not reported;
   `postgres://admin:2024/<alnum>@db.example.com/app` is reported. Under
   `--replace-with env` and `--replace-with mask`, URL password and query parts
-  always take `REDACTED_BY_CREDACTOR`.
+  that are not provider tokens take `REDACTED_BY_CREDACTOR`. A provider token
+  there is masked in mask mode. In env mode it becomes `REDACTED_BY_CREDACTOR` in
+  the language file types and `${VAR}` in other files such as `.sh` and `.txt`.
 - **URL user names with a slash.** A URL such as `amqp://team/app:<password>@host`
   or `smb://CORP/user:<password>@host` is not matched. With the slash written as
   `%2F`, as the URL standard asks, it is.
@@ -1393,6 +1534,8 @@ detail; these are the behaviours most likely to surprise.)
   in its query (`https://host/x?api_key=<secret>`,
   `jdbc:mysql://host/db?user=app&password=<password>`) is not found, unless it is a
   provider token. This holds for URLs in backticks too.
+  It is found when the whole URL is the value of a credential name (`api_key =
+  "jdbc:…"`) and is not an `http`, `https` or `ftp` URL.
 - **Query values next to a provider token or a placeholder password.** Under a plain
   name such as `key=` or `sig=`, a value is replaced only when it looks random. Of
   random letters and digits, all values of up to 10 characters stay in the file,
@@ -1407,24 +1550,35 @@ detail; these are the behaviours most likely to surprise.)
   (`https://<token>:x@host`). It is found from 18 characters on when it has capitals,
   small letters and digits (1 or 2 in 100 stay), and as hex from 32 characters on.
   Tokens of letters only stay, and so do many of the shorter ones. With a variable or
-  a name as the password (`https://<token>:${PW}@host`) tokens of small letters and
-  digits stay as well.
-- **Secrets in the path of a URL with a placeholder password**
-  (`https://app:${PW}@host/hook/<secret>`), or after its `#`, are not found.
+  a template placeholder as the password (`https://<token>:${PW}@host`, `{pw}`,
+  `<password>`) tokens of small letters and digits stay as well. With spaces inside the
+  placeholder (`https://<token>:${{ secrets.PW }}@host`) only tokens with a provider
+  prefix are found.
+- **Secrets in the path of a URL with a placeholder password or a provider token**
+  (`https://app:${PW}@host/hook/<secret>`,
+  `https://app:<password>@host/hook/<secret>?token=<token>`), or a bare one after its
+  `#`, are not found. They stay in the file and the run exits 0.
 - **A password after a variable, or in a quoted `"$(...)"`.** In
   `DB_PASSWORD="${ENV}-<password>"` and `OUT="$(cmd --password=<password> x)"` it is
   not found. In front of a variable, and in `OUT=$(cmd --password=<password> x)`, it is.
-  In a JavaScript or TypeScript template with a variable in it, only text that has a
-  digit or looks random is found, so words and small letters are not.
+  The same holds for a JavaScript or TypeScript template under a credential name
+  (`` const password = `${env}-<password>` ``): text after a variable is not found. Text
+  in front of the variable is found when it mixes letters and digits, often when it mixes
+  capitals and small letters, and not when it is small letters or capitals only. Mixed
+  letters followed by `-` or `_` and the variable (`` const token = `<token>-${env}` ``)
+  are found only under a password name, about 6 in 10.
 - **A weak value in front of a tag, a `)` or a backtick.** It is judged without the text
   after it. A password of letters only, one that reads like code (`word.word`) or a
   short key in `<td>API_KEY:</td><td>...</td>` is missed as often as on a line of its
   own.
 - **An unquoted value in angle brackets.** `Password: <value>` is taken for a
   placeholder or a tag, unless the value starts with a digit.
-- **A sign in a URL secret that is not percent-encoded.** A `)`, `]`, `}`, `<`, `>`,
-  `,`, `;` or backtick in the query, the fragment or the password can end the URL. The
-  rest of the secret stays in the file, and the run still exits 0.
+- **A sign in a URL secret that is not percent-encoded.** A `)`, `]`, `}`, `<`,
+  `>`, `;` or backtick in the query can end the URL, and so can any of these or a
+  `,` in the fragment. In the password they do not. Next to a provider token a
+  bare fragment stays in the file even without such a sign. A named value in it
+  (`#access_token=<secret>`) is replaced when the URL also has a user name and a
+  password. The rest of the secret stays in the file, and the run still exits 0.
 - **Text right after a URL without a path, or with a query.** In a row such as
   `https://user:<password>@host,name,2` the text up to the next space goes with the
   URL. An f-string field in the query of a URL goes with it as well.
@@ -1435,9 +1589,24 @@ detail; these are the behaviours most likely to surprise.)
   at the first matching quote.** The rest of a password that holds one of these,
   or an escaped quote, stays in the file. When the part in front is too short, the
   password is not reported at all. That is so for about half of the random
-  16-character passwords with punctuation in a `.env` file. Put quotes around them.
-  In a connection string in source code (`"host=h password=<password> dbname=x"`) a
-  password with a `]` is not found, and one with a `(` or `)` can be missed or cut.
+  16-character passwords with all kinds of punctuation in a `.env` file, and for
+  about 1 in 7 when the only signs are `!@#$%^&*`. About 1 in 10 of the latter,
+  and up to 1 in 5 with all signs, are cut and leave their end in the file, while
+  the run exits 0. Put quotes around them. In a connection string in a call
+  (`connect("host=h password=<password> dbname=x")`) a password with a `]` or `}`
+  is cut at that sign: the part behind it stays in the file, and when the part in
+  front is too short nothing is found. One with a `(` is missed most of the time.
+  One with a `)` is found, but a `)` at its very end stays.
+- **A password inside a quoted text that is assigned to a name.** In
+  `conn = "host=h password=<password> dbname=x"`, in
+  `"dsn": "host=h password=<password>"` and in
+  `os.environ.get("D", "host=h password=<password>")` the password is not found,
+  and the run exits 0. It is found when the text is a positional argument of
+  another call, stands in brackets, follows `return` or `+=`, or is an f-string.
+  As a keyword argument (`connect(dsn="host=h password=<password>")`) it is not
+  found, unless the call is assigned to a name.
+- **A password in triple quotes.** `password = """<password>"""` is not found, unless
+  it is a provider token.
 - **The first argument of a call.** In `db = connect(password="<password>")` the
   password is not found. It is found as a later argument, and when the call is not
   assigned to a name.
@@ -1450,41 +1619,46 @@ detail; these are the behaviours most likely to surprise.)
   ingestion with native coverage (`--scan-json` for JSON).
 - **No cross-file or semantic analysis**; obfuscated/runtime-assembled secrets
   are missed.
-- **`--scan-history` covers the most recent 100 commits.** Secrets introduced
-  and removed earlier are out of scope; on a deeper repository a `[WARN]`
-  says so. For full-history audits use a dedicated history scanner
-  (e.g. `gitleaks git`), then remediate with Credactor. Multi-line strings are
-  scanned as a whole only when both the opening and closing quotes
-  are inside the diff hunk (3 lines of context), so a bare value
-  added in the middle of an existing long docstring is not seen
-  (provider tokens and named credentials on added lines are still found). A
-  `diff.context` setting below 3 narrows that further. Changes made while
-  resolving a merge are not scanned. Files that git treats as binary (a NUL byte,
-  UTF-16, or `-diff` or `binary` in `.gitattributes`) are not scanned either. A
-  `[WARN]` names those whose type is in the scan list. Others, such as `.json`,
-  `.sql` or `.ipynb` files, are left out without a notice, although the text of
-  such files is scanned in history.
-- **Pathological content scans slowly.** Files made of very long
-  low-diversity lines (wrapped base64 blobs, repeated-character runs, some
-  minified/log content) can scan at ~0.1 MB/s (content-dependent, up to
-  ~8× slower than prose-like text), so a worst-case file near the 50 MB cap
-  can take minutes with no progress output. Typical trees scan at ~1 MB/s.
-  Exclude such files with `skip_files` or `skip_dirs`, and bound CI gates
-  with a job timeout.
-- **Lines are matched up to 4096 characters.** A token or quoted credential
-  assignment starting before column 4,096 is read past the cap to its end
-  (quoted assignments up to 64 KiB past the opening quote; keyword-gated
-  patterns such as long JWTs up to 16 KiB). Outside a multi-line block string,
-  a secret starting at or after column 4,096 is still missed, with a `[WARN]`
-  naming every affected file (including staged blobs and history scans). For
-  XML attributes, a value starting before column 4,096 matches as `xml-attr:*`
-  when it closes within the 1,024-character overlap (up to column 5,120); past
-  column 5,120 it is covered only by the quoted high-entropy rule (entropy >=
-  3.8), and an attribute value starting at or after column 4,096 is missed.
-  Inside a triple-quoted or backtick template string, secrets past column
+- **`--scan-history` covers the most recent 100 commits.** Secrets introduced and
+  removed earlier are out of scope; on a deeper repository a `[WARN]` says so. For
+  full-history audits use a dedicated history scanner (e.g. `gitleaks git`), then
+  remediate with Credactor. Multi-line strings are scanned as a whole only when
+  both the opening and closing quotes are inside the diff hunk (3 lines of
+  context), so a bare value added in the middle of an existing long docstring is
+  not seen (provider tokens and named credentials on added lines are still found).
+  A `diff.context` setting below 3 narrows that further, and one above 3 widens
+  it. Changes made while resolving a merge are not scanned, and the run does not
+  say so. Files that git treats as binary (a NUL byte, UTF-16, or `-diff` or
+  `binary` in `.gitattributes`) are not scanned either. A `[WARN]` names those
+  whose type is in the scan list. Others, such as `.json`, `.sql` or `.ipynb`
+  files, are left out without a notice, although the text of such files is scanned
+  in history.
+- **Pathological content scans slowly.** Lines that repeat the start of a pattern,
+  such as long runs of backticks, `postgres://` or `password: `, scan much slower
+  than ordinary text. Measured on one Mac: prose 8 MB/s, Python source 2 to 3
+  MB/s, repeated `postgres://` or `password: ` about 1 MB/s, lines of 3,000
+  backticks 0.4 MB/s. A single very long line of backticks or quotes is much
+  slower, and the time grows about fourfold when the line doubles: 0.4 MB of
+  backticks took 12 seconds and 0.8 MB took 49. There is no progress output.
+  Exclude such files with `skip_files` or `skip_dirs`, and bound CI gates with a
+  job timeout.
+- **Lines are matched up to 4096 characters.** A token that starts by column
+  4,096, or a credential assignment whose opening quote stands before column
+  4,096, is read past the cap to its end (quoted assignments up to 64 KiB past the
+  opening quote; keyword-gated patterns such as long JWTs up to 16 KiB). Outside a
+  multi-line block string, a secret starting at or after column 4,096 is still
+  missed, with a `[WARN]` naming every affected file, staged blobs included. A
+  history scan prints one `[WARN]` with the number of such lines and no file
+  names. For XML attributes, a value starting before column 4,096 matches as
+  `xml-attr:*` when it closes within the 1,024-character overlap (up to column
+  5,120); past column 5,120 it is covered only by the quoted high-entropy rule
+  (entropy >= 3.8), and an attribute value starting at or after column 4,096 is
+  missed. Inside a triple-quoted or backtick template string, secrets past column
   4,096 are scanned by the block pass up to the 8,192-character per-block cap;
-  blocks over 8,192 characters log a `[WARN]` naming the file and opening line,
-  and content past 8,192 characters is not scanned.
+  blocks over 8,192 characters log a `[WARN]` naming the file and opening line.
+  Past 8,192 characters bare keys are not found. Provider tokens and named
+  credentials there are still found line by line, when they start before column
+  4,096 of their line.
 - **UTF-8 / Latin-1 / ASCII-payload UTF-16 by default.** Other encodings
   (UTF-32, mixed-script UTF-16, …) require the optional `charset-normalizer`
   (`[encoding]`) extra; without it such files are read as Latin-1 and their secrets

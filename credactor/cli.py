@@ -255,8 +255,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         metavar='PATH',
-        help='path to .credactor.toml config file; by default searches current '
-        'directory and up to 5 parent directories',
+        help='path to .credactor.toml config file; by default searches the target '
+        'directory and up to 5 parent directories, not above the root of the '
+        'git repository',
     )
     config_group.add_argument(
         '--scan-json',

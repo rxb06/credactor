@@ -30,19 +30,19 @@ Scanning: /path/to/project
 ======================================================================
 
   FILE: deploy/settings.yaml
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line    8  [HIGH]  [pattern:connection string]
            database_url: "post[REDACTED]"
 
   FILE: src/auth.py
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line   44  [CRITICAL]  [pattern:GitHub token]
            GITHUB_TOKEN = "ghp_[REDACTED]"
   Line   52  [HIGH]  [pattern:JWT token]
            refresh = "eyJh[REDACTED]"
 
   FILE: src/config.py
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line   12  [CRITICAL]  [pattern:AWS access key]
            AWS_KEY = "AKIA[REDACTED]"
   Line   15  [HIGH]  [variable:db_password]
@@ -69,6 +69,8 @@ credactor /path/to/project
   Value    : post[REDACTED]
 
   Replace? [y/N]: y
+[WARN] Plaintext backup created beside original file.
+  Use --secure-delete to auto-wipe, --secure-backup-dir to store outside repo, or --no-backup to skip.
   -> Replaced.
 ```
 
@@ -223,7 +225,7 @@ Finding staged:
 
 ```
   FILE: src/new_feature.py
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line    5  [CRITICAL]  [pattern:Stripe live key]
            STRIPE_KEY = "sk_l[REDACTED]"
 ```
@@ -313,7 +315,7 @@ credactor --scan-history .
 
 ```
   FILE: src/old_config.py (commit a1b2c3d4e5f6)
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line   22  [CRITICAL]  [pattern:AWS access key]
            AWS_SECRET = "AKIA[REDACTED]"
 ```
@@ -379,7 +381,7 @@ credactor --scan-json .          # interactive: findings go straight
 `.credactor.toml`:
 
 ```toml
-entropy_threshold = 3.0
+entropy_threshold = 2.5   # values of 6 or 7 characters never reach 3.0
 min_value_length = 6
 
 skip_dirs = ["third_party", "generated"]
@@ -389,7 +391,7 @@ extra_safe_values = ["test_token_abc_123", "mock_api_key_xyz"]
 replacement = "TODO_REPLACE_WITH_ENV_VAR"
 ```
 
-Picked up from the scan target or up to 5 parent directories, stopping at the project root. The nearest file wins and is the only one loaded. A config found above the project root is refused: an error is printed and the scan uses defaults. You can load one explicitly with `--config` outside CI, but under `--ci` an outside-root `--config` exits 2. An explicit `--config` that is missing or invalid also exits 2, while a discovered config that fails to parse only warns.
+Picked up from the scan target or up to 5 parent directories, stopping at the project root. The nearest file wins and is the only one loaded. A config found above the project root is refused: an error is printed and the scan uses defaults. You can load one explicitly with `--config` outside CI, but under `--ci` an outside-root `--config` exits 2. An explicit `--config` that is missing or invalid also exits 2, while a discovered config that has a TOML syntax error only warns. One that is not valid UTF-8 stops the run with exit 2.
 
 ## 11. XML config files
 
@@ -406,7 +408,7 @@ Detects credentials in XML attributes regardless of attribute order:
 
 ```
   FILE: web.config
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line    3  [HIGH]  [xml-attr:DatabasePassword]
                <add key="DatabasePassword" value="s3cr[REDACTED]" />
   Line    4  [HIGH]  [xml-attr:ApiKey]
@@ -424,7 +426,7 @@ MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB...
 ```
 
 ```
-  Line   1  [CRITICAL]  [pattern:private key block]
+  Line    1  [CRITICAL]  [pattern:private key block]
            PRIV[REDACTED]
 ```
 

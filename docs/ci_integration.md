@@ -14,9 +14,10 @@ Pre-commit hooks and CI pipelines automate this further, but a manual scan is th
 
 ## Pre-commit Hook
 
-> The hook reads the staged index blob, so it gates what you are about to commit
-> and nothing else. A secret already in history is not re-flagged;
-> `credactor --scan-history .` finds those.
+> The hook reads the full staged content of each staged file of a scanned type (`.json` needs `--scan-json`, and `.md` or `.csv` need `extra_extensions`). A secret that was
+> committed earlier is reported again when you stage a change to the same file,
+> even if its line did not change. Secrets in files you did not stage, or only in
+> history, are not reported; `credactor --scan-history .` finds those in history.
 
 ### Pre-commit Framework
 
@@ -226,7 +227,7 @@ credactor --ci --fail-on-error .  # strict mode
 
 - `--ci` is read-only by design: it blocks `--fix-all` and forces `--dry-run`.
 - A `.credactor.toml` that the upward search finds outside the project root is not loaded. Credactor logs an error and uses default settings. Outside CI you can load that file by naming it with `--config`. Under `--ci`, naming it with `--config` exits 2, so the gate never falls back to default settings without telling you.
-- An explicit `--config` that is missing, unreadable or invalid TOML always exits 2, in CI or not. A discovered config that fails to parse only logs a warning, and the run continues with default settings.
+- An explicit `--config` that is missing, unreadable or invalid TOML always exits 2, in CI or not. A discovered config that has a TOML syntax error only logs a warning, and the run continues with default settings. One that is not valid UTF-8 stops the run with exit 2.
 - `--fail-on-error` makes files skipped due to permissions fail the run instead of being passed over quietly.
 - Files matched by `.gitignore` are skipped when walking a directory. The text report lists them, but `-f json` and `-f sarif` do not, so name such a file directly if the gate must cover it.
 - A passing gate means nothing matched Credactor's rules, not that the code holds no secrets. Pair it with a dedicated scanner (see [Ingesting External Scanner Findings](#ingesting-external-scanner-findings) below).
@@ -313,7 +314,7 @@ credactor --fix-all --yes .    # then rewrite (writes .bak unless --no-backup)
 
 Each `.bak` holds the original secret in plaintext, and Credactor never adds it to `.gitignore`, so a job that later runs `git add .` would commit the secret again. In a job that commits the result, pass `--secure-backup-dir` with a directory outside the checkout, or `--no-backup`. A private key block is reported but never rewritten: `--fix-all` counts it as failed and the run exits 1 until you remove the block by hand. Redaction does not revoke the credential or remove it from git history, so rotate anything real.
 
-**Regenerate the report after redacting.** An external report is a snapshot: re-running with a consumed report exits 1 (`Reported value not found …`), and findings whose files were renamed or deleted since the scan are dropped with a warning. After a `--fix-all` run that ingested a report, re-run the scanner before gating again. This is the natural failure mode of a two-step scan→redact pipeline.
+**Regenerate the report after redacting.** An external report is a snapshot: re-running with a consumed report exits 1. With `--fix-all` it warns `Reported value not found …`. With `--ci` or `--dry-run` there is no such warning: the finding is listed as if the secret were still in the file. Findings whose files were renamed or deleted since the scan are dropped with a warning. After a `--fix-all` run that ingested a report, re-run the scanner before gating again. This is the natural failure mode of a two-step scan→redact pipeline.
 
 ## Configuration
 

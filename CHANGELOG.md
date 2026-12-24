@@ -32,7 +32,9 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   or `sig=` when they are short (all of up to 10 random letters and digits, 1 in 3
   at 13, 1 in 10 at 15) or are numbers. Next to a placeholder password it also
   includes values under a name such as `client_secret=` that have fewer than 8
-  characters or small letters only. 2.7.5 replaced only the token, or the whole
+  characters, and many that are small letters only (nearly all of up to 12
+  characters, 2 in 3 at 14, 1 in 6 at 20). Under `password=`, `passwd=`, `secret_key=`
+  and `private_key=` it is fewer: 2 in 3 at 8, half at 10, 1 in 8 at 12. 2.7.5 replaced only the token, or the whole
   URL when it did not know the token.
 - These are no longer found. The manual lists the known limits.
   - A URL login with a slash in the user name: `http://CORP/user:<password>@proxy`,
@@ -42,7 +44,8 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   - A password of fewer than 8 characters in a JDBC URL with an `@` in the user name.
   - Some tokens that are the user name of a URL with a placeholder password
     (`https://<token>:x@host`).
-  - An unquoted value in angle brackets (`Password: <value>`).
+  - An unquoted value in angle brackets (`Password: <value>`), unless the value
+    starts with a digit or with a sign such as `!`, `$`, `+`, `-`, `_` or `@`.
   - Some weak or short values in front of a tag, a `)` or a backtick, or in a
     JavaScript template with a variable.
 - A secret in a URL can be cut at a sign such as `)` or `<` that is not
@@ -196,7 +199,10 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   replaced, the one inside it counts as resolved instead of failed.
 - **Text around a value stays.** `--fix-all` removed a closing backtick, tag, `)` or
   `;` after a URL with a path, the next field of a row, a second command after
-  `&&`, `|` or `;`, and the closing `)`, backtick or tag after an unquoted value.
+  `&&`, `|` or `;` behind a URL in a shell file, and the closing `)`, backtick or tag
+  after an unquoted value. A command joined to an unquoted value without a space
+  (`PASSWORD=<value>&&cmd`, `PASSWORD=<value>|cmd`) is still removed with it. So are
+  the fields behind a URL in a row split by `;` (`a;<url>;b`), except in a shell file.
   Code in a JavaScript template, in `name = name[:-1]` or between two strings was
   taken for a password. The text after a URL without a path or with a query can
   still go with it.
