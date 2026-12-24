@@ -94,9 +94,9 @@ The Homebrew formula already includes it.
 
 ### Config File
 
-`.credactor.toml` in your project root, or a parent directory up to the repository root (the tool walks upward from the scan target, at most 5 levels). A config discovered **above** the repository root is refused: it is skipped with an `[ERROR]` on stderr ("Refusing to load config from outside project root"), not silently, and the scan continues with defaults. Pointing `--config` at it explicitly loads it with a warning, except under `--ci`, where an outside-root `--config` is refused and the run stops with exit 2.
+`.credactor.toml` in your project root, or a parent directory up to the repository root (the tool walks upward from the scan target, at most 5 levels). Outside a git repository only a config in the scanned directory itself, or beside a single file you name as the target, is loaded. One in a parent directory is refused with an `[ERROR]`, and you have to name it with `--config` (not under `--ci`). A config discovered **above** the repository root is refused: it is skipped with an `[ERROR]` on stderr ("Refusing to load config from outside project root"), not silently, and the scan continues with defaults. Pointing `--config` at it explicitly loads it with a warning, except under `--ci`, where an outside-root `--config` is refused and the run stops with exit 2.
 
-The nearest file wins, and parent configs are not merged. A config you name with `--config` must load: if it is missing, unreadable or not valid TOML, the run exits 2. A discovered config that fails to parse only prints a warning, and the scan uses the defaults.
+The nearest file wins, and parent configs are not merged. A config you name with `--config` must load: if it is missing, unreadable or not valid TOML, the run exits 2. A discovered config with invalid TOML only prints a warning, and the scan uses the defaults. A config that is not UTF-8 counts as invalid TOML.
 
 ```toml
 # .credactor.toml
@@ -202,10 +202,14 @@ credactor/
     config.py            # .credactor.toml loading
     gitignore.py         # .gitignore matching
     ingest.py            # external scanner ingestion (Gitleaks, TruffleHog, Betterleaks)
+    literals.py          # literals env mode may replace by a lookup
+    masking.py           # partial masks
     patterns.py          # regexes, constants
+    quoted.py            # name=value pairs inside quoted text
     redactor.py          # file modification, backups
     report.py            # text/JSON/SARIF output
     scanner.py           # detection logic
+    shell.py             # open quotes and heredocs in shell scripts
     suppressions.py      # inline ignore, allowlist
     types.py             # Finding TypedDict and shared types
     utils.py             # entropy, encoding detection
@@ -214,6 +218,7 @@ scripts/
     audit_wheel.py       # supply chain: verify wheel matches repo
 tests/
     __init__.py
+    _straddle_samples.py           # tokens for the line limit tests
     conftest.py
     benchmark/                     # detection benchmark corpus
     differential/                  # differential snapshot tests
@@ -222,16 +227,22 @@ tests/
     test_cli.py
     test_config.py
     test_detection_benchmark.py
+    test_edge_cases.py
     test_gitignore.py
     test_ingest.py
+    test_literals.py
+    test_masking.py
     test_patterns.py
+    test_quoted.py
     test_redactor.py
     test_redactor_properties.py
+    test_regressions.py   # Single shapes that broke once
     test_report.py
     test_safe_values.py
     test_scanner.py
     test_security.py
     test_suppressions.py
+    test_tight_text.py    # Secrets with other text right next to them
     test_utils.py
     test_walker.py
     test_workflows.py

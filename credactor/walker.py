@@ -4,6 +4,8 @@ Directory walking, git-staged scanning, and git-history scanning.
 
 from __future__ import annotations
 
+import codecs
+import functools
 import io
 import os
 import re
@@ -27,7 +29,7 @@ from .scanner import (
 )
 from .suppressions import AllowList
 from .types import Finding
-from .utils import is_within_root, resolve_path, utf16_variant
+from .utils import ENCODING_SAMPLE, charset_guess, is_within_root, resolve_path, utf16_variant
 
 # Subprocess timeouts (seconds). Staged/rev-parse use a short bound; the
 # history `git log -p` walk needs a longer one — intentionally distinct.
@@ -101,13 +103,16 @@ def walk_and_scan(
         walk_errors.append(str(exc.filename))
 
     for dirpath, dirnames, filenames in os.walk(root_path, onerror=_on_walk_error):
+        # A directory of that name is refused below, as one named .credactorignore
+        # is. The walk still goes into it.
+        has_gitignore = '.gitignore' in filenames or '.gitignore' in dirnames
         dirnames[:] = [
             d
             for d in dirnames
             if d not in extra_skip_dirs
             and is_within_root(str(Path(os.path.join(dirpath, d)).resolve()), root_str)
         ]
-        if '.gitignore' in filenames:
+        if has_gitignore:
             gi_path = os.path.join(dirpath, '.gitignore')
             try:
                 gi_patterns.extend(
@@ -195,6 +200,45 @@ def _is_safe_relpath(p: str) -> bool:
     return not any(part == '..' for part in Path(p).parts)
 
 
+# The scanned repository's own .git/config, and the user's, must not run programs
+# (file monitor, signature check, text conversion, a fetch of missing objects),
+# change the format the parsers below read, or make git treat a small file as binary.
+_GIT_SETTINGS = (
+    'core.fsmonitor=false',
+    'core.quotePath=false',
+    'core.bigFileThreshold=512m',
+    'log.showRoot=true',
+    'log.showSignature=false',
+    'diff.relative=false',
+)
+
+
+@functools.cache
+def _git_program() -> str:
+    """The git to start. Windows looks for a bare name in the current directory
+    first, which is often the repository to scan, so there the folders of PATH are
+    searched here and git is started by its full path."""
+    if sys.platform != 'win32':
+        return 'git'
+    for folder in os.get_exec_path():
+        program = os.path.join(folder, 'git.exe')
+        if os.path.isabs(folder) and os.path.isfile(program):
+            return program
+    raise FileNotFoundError('git.exe is not in a folder of PATH')
+
+
+def _git(*args: str) -> list[str]:
+    """The command line for git with *args*."""
+    settings = [part for setting in _GIT_SETTINGS for part in ('-c', setting)]
+    return [_git_program(), *settings, *args]
+
+
+def _git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k != 'GIT_DIFF_OPTS'}
+    env.update(GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='none', GIT_NO_REPLACE_OBJECTS='1')
+    return env
+
+
 def _require_git_repo(root: str, *, want_toplevel: bool = False) -> str:
     """Probe that *root* is a usable git repo; raise GitUnavailableError if not.
 
@@ -208,7 +252,8 @@ def _require_git_repo(root: str, *, want_toplevel: bool = False) -> str:
         # encoding='utf-8': git emits UTF-8; bare text=True would decode with
         # the ANSI code page on Windows and mojibake non-ASCII paths.
         probe = subprocess.run(
-            ['git', 'rev-parse', sub],
+            _git('rev-parse', sub),
+            env=_git_env(),
             capture_output=True,
             text=True,
             encoding='utf-8',
@@ -229,7 +274,8 @@ def _has_no_commits(root: str) -> bool:
     ref makes git fail here, which raises: it must not pass for empty."""
     try:
         probe = subprocess.run(
-            ['git', 'rev-list', '-n1', '--all'],
+            _git('rev-list', '-n1', '--all'),
+            env=_git_env(),
             capture_output=True,
             text=True,
             encoding='utf-8',
@@ -242,6 +288,47 @@ def _has_no_commits(root: str) -> bool:
     if probe.returncode != 0:
         raise GitUnavailableError(f'Cannot list commits: {probe.stderr.strip()}')
     return not probe.stdout.strip()
+
+
+# A line such as TOKEN=... in plain text, as "echo >>" adds it to a UTF-16 file. Read as
+# UTF-16 it becomes a few Chinese characters. Chinese text can hold the same bytes, but
+# hardly a name, a sign and a line end in this order right behind another line.
+_PLAIN_LINE_RE = re.compile(
+    rb'(?<=[\x00\n])[\w."\'$ \t-]{2,100}+[=:][\t -~]{6,}+(?:\r?\n(?!\x00)|\Z)'
+)
+_UTF16_BOMS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
+
+
+def _utf16_error(raw: bytes, variant: str | None) -> str:
+    """Why *raw* does not decode as the UTF-16 it looks like, or '' when it does
+    or is something else. *variant* is ``utf16_variant(raw)``.
+
+    An odd byte in the middle hides the signature in the whole of *raw*, but
+    not in the half without that byte. In up to 24 bytes, too few for a secret in
+    UTF-16, a stray NUL or two would pass for the signature of a half. The start
+    alone is judged as well, since ``detect_encoding`` sees no more than that.
+    charset_normalizer knows text with few ASCII characters, if it gets whole
+    units; on short text with a stray NUL its answer is often wrong."""
+    if variant is None and b'\x00' in raw:
+        half = len(raw) // 4 * 2
+        if len(raw) % 2 and (
+            raw.startswith(_UTF16_BOMS)
+            or (len(raw) > 24 and (utf16_variant(raw[:half]) or utf16_variant(raw[half:])))
+        ):
+            return 'odd number of bytes'
+        start = raw[: min(ENCODING_SAMPLE, len(raw) // 2 * 2)]
+        variant = utf16_variant(start)
+        if variant is None and len(raw) > 100:
+            guess = charset_guess(start)
+            variant = guess if guess.startswith('utf_16') else None
+    if variant:
+        try:
+            raw.decode(variant, errors='surrogateescape')
+        except UnicodeDecodeError as exc:
+            return exc.reason
+    if (variant or raw.startswith(_UTF16_BOMS)) and _PLAIN_LINE_RE.search(raw):
+        return 'a line in it is not UTF-16'
+    return ''
 
 
 def scan_staged_files(
@@ -270,15 +357,15 @@ def scan_staged_files(
         # so it cannot be shown or scanned. T (a type change, say a symlink
         # replaced by a file) is new content to scan like A and M.
         result = subprocess.run(
-            [
-                'git',
+            _git(
                 'diff',
                 '--cached',
                 '--name-only',
                 '-z',
                 '--diff-filter=ACMRT',
                 '--ignore-submodules=all',
-            ],
+            ),
+            env=_git_env(),
             capture_output=True,
             text=True,
             encoding='utf-8',
@@ -350,6 +437,10 @@ def scan_staged_files(
                 continue
         elif not should_scan_file(line, config.extra_extensions):
             continue
+        # As in the directory walk: an ignored file is not read, so one that is
+        # damaged on purpose (a test fixture) does not block the commit.
+        if allowlist and allowlist.is_file_suppressed(full_path):
+            continue
 
         # Scan the STAGED index blob, not the working-tree file: the two can
         # differ, and a pre-commit gate must see exactly what is being committed.
@@ -357,7 +448,8 @@ def scan_staged_files(
             # ':0:' names the stage explicitly, so a path such as '1:x.py'
             # is not read as stage 1 of x.py.
             blob = subprocess.run(
-                ['git', 'show', f':0:{line}'],
+                _git('show', '--no-textconv', f':0:{line}'),
+                env=_git_env(),
                 capture_output=True,
                 cwd=str(root_path),
                 timeout=_GIT_TIMEOUT_S,
@@ -403,8 +495,19 @@ def scan_staged_files(
         # via detect_encoding; the staged blob must match or a UTF-16 secret
         # passes the pre-commit gate that the tree scan flags.
         variant = utf16_variant(raw)
-        if variant is None and b'\x00' in raw:
-            # NUL-bearing but NOT clean UTF-16 (odd/truncated UTF-16, UTF-32,
+        damaged = _utf16_error(raw, variant)
+        if damaged:
+            # Unreadable, as for the working-tree scan. The utf-8 reading below
+            # still finds a secret on a plain line appended to such a file.
+            logger.warning(
+                'Cannot read staged %s: damaged UTF-16 (%s). Save it again, best as UTF-8.',
+                line,
+                damaged,
+            )
+            errored.append(full_path)
+            variant = None
+        elif variant is None and b'\x00' in raw:
+            # NUL-bearing but NOT UTF-16 as far as it can be told (UTF-32,
             # stray NULs): the working-tree path's detect_encoding falls back to
             # latin-1 AND warns. utf-8/surrogateescape leaves the NULs
             # interleaved so patterns can't match, so emit the same WARN the
@@ -417,13 +520,7 @@ def scan_staged_files(
                 'extra: pip install "credactor[encoding]"',
                 line,
             )
-        try:
-            content = raw.decode(variant or 'utf-8', errors='surrogateescape')
-        except UnicodeDecodeError:
-            # Truncated UTF-16 blob: never crash a pre-commit hook — keep the
-            # historical utf-8 reading (lossy for this blob, but loud is the
-            # working-tree scan's job; the hook must stay usable).
-            content = raw.decode('utf-8', errors='surrogateescape')
+        content = raw.decode(variant or 'utf-8', errors='surrogateescape')
         lines = io.StringIO(content, newline=None).readlines()
         findings.extend(scan_lines(full_path, lines, config=config, allowlist=allowlist))
 
@@ -548,12 +645,74 @@ def _flush_history_blocks(
             allowlist,
             line_offset=start_ln - 1,
             logged_allowlist_lines=logged_allowlist_lines,
+            only_lines=added_linenos,
         )
         for f in run_findings[before:]:
             if f['line'] in added_linenos:
                 f['commit'] = current_commit
                 block_findings.append(f)
     return block_findings
+
+
+# @@ -start,count +start,count @@ with a count of 1 left out
+_HUNK_RE = re.compile(r'@@ -\d+(?:,(?P<old>\d+))? \+(?P<start>\d+)(?:,(?P<new>\d+))? @@')
+
+
+# Printed in place of a diff when git, or an attribute, calls a file binary.
+_BINARY_RE = re.compile(r'Binary files .* and "?b/(?P<path>.+?)"? differ\Z')
+
+
+def _show_prefix(root: str) -> str:
+    """Where *root* stands in its repository ('svc/'), or '' at the top and in a
+    bare repository."""
+    try:
+        out = subprocess.run(
+            _git('rev-parse', '--show-prefix'),
+            env=_git_env(),
+            capture_output=True,
+            cwd=root,
+            timeout=_GIT_TIMEOUT_S,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        raise GitUnavailableError(f'git rev-parse failed: {exc}') from exc
+    if out.returncode != 0:
+        return ''
+    return out.stdout.decode('utf-8', 'replace').removesuffix('\n')
+
+
+def _shown_commits(log: bytes) -> int:
+    """How many commits *log* holds. Diff lines never start with 'commit '."""
+    return log.startswith(b'commit ') + log.count(b'\ncommit ')
+
+
+def _has_older_commits(root: str, max_commits: int) -> bool:
+    """Whether ``scan_git_history`` would show more than *max_commits* commits.
+
+    git log counts only the commits it shows against its limit, so not the empty
+    ones, merges and pure deletions. The same filter with ``--raw`` compares trees
+    and reads no file; without rename detection a rename still counts, as an added
+    file. If git fails, the full window makes older commits likely, so say yes."""
+    try:
+        probe = subprocess.run(
+            _git(
+                'log',
+                f'-{max_commits + 1}',
+                '--raw',
+                '--no-renames',
+                '--no-ext-diff',
+                '--diff-filter=ACMRT',
+                '--no-color',
+                '--format=commit %H',
+            ),
+            env=_git_env(),
+            capture_output=True,
+            cwd=root,
+            timeout=_GIT_LOG_TIMEOUT_S,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        logger.debug('history depth probe failed: %s', exc)
+        return True
+    return probe.returncode != 0 or _shown_commits(probe.stdout) > max_commits
 
 
 def scan_git_history(
@@ -571,25 +730,24 @@ def scan_git_history(
     # that stays a non-fatal empty result. See _require_git_repo.
     _require_git_repo(str(root_path))
     try:
-        # encoding='utf-8' + errors='replace': pin the decode so Windows's
-        # ANSI code page can't mojibake paths, and a stray non-UTF-8 byte in
-        # historical diff content degrades to U+FFFD instead of crashing.
+        # Bytes: text mode would turn a lone CR in a file into a line end. Each
+        # line is decoded below, a stray non-UTF-8 byte to U+FFFD.
         result = subprocess.run(
-            [
-                'git',
-                '-c',
-                'core.quotePath=false',
+            _git(
                 'log',
                 f'-{max_commits}',
                 '-p',
+                '--no-textconv',
+                '--no-ext-diff',
+                '--submodule=short',
+                '--src-prefix=a/',
+                '--dst-prefix=b/',
                 '--diff-filter=ACMRT',
                 '--no-color',
                 '--format=commit %H',
-            ],
+            ),
+            env=_git_env(),
             capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
             cwd=str(root_path),
             timeout=_GIT_LOG_TIMEOUT_S,
         )
@@ -599,48 +757,46 @@ def scan_git_history(
         # SR-14: a repository with no commits yet makes git log fail too, and
         # has nothing to scan. Any other failure is an error, not a clean scan:
         # a broken ref, or a HEAD with no commits while other refs have some.
+        error = result.stderr.decode('utf-8', 'replace').strip()
         if _has_no_commits(str(root_path)):
-            logger.info('No commits to scan yet: %s', result.stderr.strip())
+            logger.info('No commits to scan yet: %s', error)
             return []
-        raise GitUnavailableError(f'git log failed: {result.stderr.strip()}')
+        if 'promisor' in error:
+            # Objects a partial clone left out are not fetched: see _git_env.
+            error += ' (this is a partial clone: scan a full clone instead)'
+        raise GitUnavailableError(f'git log failed: {error}')
 
-    # A repo deeper than the window would otherwise produce an all-clear
-    # byte-identical to a fully-scanned clean repo. Probe one commit past the
-    # cap (bounded O(max_commits+1) walk) and say so. Best-effort: a probe
-    # failure only skips the notice, never affects findings.
-    try:
-        depth = subprocess.run(
-            ['git', 'rev-list', '--count', f'--max-count={max_commits + 1}', 'HEAD'],
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            cwd=str(root_path),
-            timeout=_GIT_LOG_TIMEOUT_S,
+    if _shown_commits(result.stdout) >= max_commits and _has_older_commits(
+        str(root_path), max_commits
+    ):
+        # Without this, an all-clear looks the same as for a clean repository
+        # that was scanned to its first commit.
+        logger.warning(
+            'history scan covered only the most recent %d commits, older '
+            'commits were NOT scanned. To audit full history use a '
+            'dedicated history scanner (see manual: Limitations).',
+            max_commits,
         )
-        if depth.returncode == 0 and depth.stdout.strip() == str(max_commits + 1):
-            logger.warning(
-                'history scan covered only the most recent %d commits — older '
-                'commits were NOT scanned. To audit full history use a '
-                'dedicated history scanner (see manual: Limitations).',
-                max_commits,
-            )
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-        logger.debug('history depth probe failed: %s', exc)
 
+    if allowlist is not None:
+        allowlist.history_prefix = _show_prefix(str(root_path))
     findings: list[Finding] = []
+    old_left = new_left = 0  # lines of the current hunk still to come
     current_commit = ''
     current_file = ''
     diff_lineno = 0
     long_added = 0
-    in_hunk = False
     hunk_lines: dict[int, str] = {}
     added_linenos: set[int] = set()
     file_findings: list[Finding] = []
     logged_allowlist_lines: set[int] = set()
 
+    by_position = 0
+    not_shown: set[str] = set()
+
     def _flush() -> None:
-        nonlocal in_hunk
+        nonlocal by_position
+        by_position += len(logged_allowlist_lines)
         findings.extend(
             _flush_history_blocks(
                 current_commit,
@@ -653,44 +809,44 @@ def scan_git_history(
                 logged_allowlist_lines=logged_allowlist_lines,
             )
         )
-        in_hunk = False
         hunk_lines.clear()
         added_linenos.clear()
         file_findings.clear()
         logged_allowlist_lines.clear()
 
-    for line in result.stdout.splitlines():
-        if line.startswith('commit '):
-            _flush()
-            current_commit = line.split(' ', 1)[1][:12]
-            current_file = ''
-            continue
-        if line.startswith('diff --git '):
-            _flush()
-            current_file = ''
-            continue
-        if line.startswith('+++ '):
-            parsed = _parse_diff_plus_path(line)
-            if parsed is not None:
+    for raw_line in result.stdout.split(b'\n'):  # nothing else ends a line of a diff
+        line = raw_line.decode('utf-8', 'replace').removesuffix('\r')
+        if old_left <= 0 and new_left <= 0:
+            # Only outside a hunk is a line a header. Inside one it is content,
+            # whatever it looks like.
+            if line.startswith('commit '):
+                _flush()
+                current_commit = line.split(' ', 1)[1][:12]
+                current_file = ''
+            elif line.startswith('diff --git '):
+                _flush()
+                current_file = ''
+            elif (parsed := _parse_diff_plus_path(line)) is not None:
                 _flush()
                 current_file = parsed if parsed and _is_safe_relpath(parsed) else ''
-                in_hunk = False
-                diff_lineno = 0
-                continue
-        if line.startswith('@@'):
-            in_hunk = True
-            # Parse hunk header: @@ -old,count +new,count @@
-            hunk_match = re.search(r'\+(\d+)', line)
-            diff_lineno = int(hunk_match.group(1)) - 1 if hunk_match else 0
+            elif hunk := _HUNK_RE.match(line):
+                old_left = int(hunk['old'] or 1)
+                new_left = int(hunk['new'] or 1)
+                diff_lineno = int(hunk['start']) - 1
+            elif (binary := _BINARY_RE.match(line)) and should_scan_file(
+                binary['path'], config.extra_extensions
+            ):
+                not_shown.add(binary['path'])
             continue
         if line.startswith('\\'):
             continue
-        if line.startswith('+') and not line.startswith('+++'):
+        old_left -= not line.startswith('+')
+        new_left -= not line.startswith('-')
+        if line.startswith('+'):
             diff_lineno += 1
             added_line = line[1:]  # strip the leading '+'
-            if in_hunk:
-                hunk_lines[diff_lineno] = added_line + '\n'
-                added_linenos.add(diff_lineno)
+            hunk_lines[diff_lineno] = added_line + '\n'
+            added_linenos.add(diff_lineno)
             if len(added_line) > _MAX_LINE_LENGTH:
                 long_added += 1
             line_findings = scan_line(
@@ -707,11 +863,24 @@ def scan_git_history(
             findings.extend(line_findings)
         elif not line.startswith('-'):
             diff_lineno += 1
-            if in_hunk:
-                hunk_lines[diff_lineno] = (line[1:] if line.startswith(' ') else line) + '\n'
+            hunk_lines[diff_lineno] = line.removeprefix(' ') + '\n'
 
     _flush()
 
+    if by_position:
+        logger.warning(
+            '.credactorignore file:line entries hid a finding on %d line(s) of older commits, '
+            'where the line may have held other content',
+            by_position,
+        )
+    if not_shown:
+        names = ', '.join(sorted(not_shown)[:10]) + (', ...' if len(not_shown) > 10 else '')
+        logger.warning(
+            'history scan: %d file(s) were NOT scanned, git treats them as binary (they hold a '
+            'NUL byte, or .gitattributes sets -diff or binary for them): %s',
+            len(not_shown),
+            names,
+        )
     if long_added:
         # Same silent-FN class as scan_lines' per-file notice: scan_line
         # truncates before matching, so content past the cap was not scanned.

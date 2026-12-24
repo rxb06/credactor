@@ -12,7 +12,68 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 
 ## [Unreleased]
 
-## [2.8.0] - 2026-12-22
+## [2.8.0] - 2026-12-24
+
+### Upgrade impact
+
+`--ci` can start to fail on files that passed with 2.7.5, because more is found:
+
+- More secrets are found inside multi-line strings, in backtick strings, in quoted
+  text such as `conn = "host=h password=<password>"` and in URLs, and there are rules
+  for many more vendors.
+- More runs exit with an error. `--fix-all` exits 1 while a `.env.bak` with secrets is
+  there, and for a plain password that stands twice on a shell line in front of `&&`.
+  `--staged` exits 2 for a damaged UTF-16 file. `--fail-on-error` exits 2 for a directory
+  named `.gitignore`.
+- A `.credactor.toml` beside a single-file target is now loaded outside git.
+- A secret inside a multi-line string is reported at its own line, not at the
+  line that opens the string. `file:line` entries in `.credactorignore` may
+  need the new line number.
+- `--scan-history` applies `.credactorignore`, so it can report less than before.
+- `--scan-history` and `--staged` fetch nothing. A partial clone with missing
+  objects exits 2 instead of downloading them.
+- Prompts go to stderr when stdout is redirected.
+- Next to a provider token or a placeholder password, a URL is replaced in parts
+  and the rest of it stays. That includes values under a plain name such as `key=`
+  or `sig=` when they are short (all of up to 10 random letters and digits, 1 in 3
+  at 13, 1 in 10 at 15) or are numbers. Next to a placeholder password it also
+  includes values under a name such as `client_secret=` that have fewer than 8
+  characters, and many that are small letters only (nearly all of up to 12
+  characters, 2 in 3 at 14, 1 in 6 at 20). Under `password=`, `passwd=`, `secret_key=`
+  and `private_key=` it is fewer: 2 in 3 at 8, half at 10, 1 in 8 at 12. 2.7.5 replaced only the token, or the whole
+  URL when it did not know the token.
+- These are no longer found. The manual lists the known limits.
+  - A URL login with a slash in the user name: `http://CORP/user:<password>@proxy`,
+    `amqp://team/app:<password>@host`. Written as `%2F` it still is.
+  - A secret in the path of a URL with a placeholder password.
+  - A URL with `?api_key=` in backticks under a credential name.
+  - A password of fewer than 8 characters in a JDBC URL with an `@` in the user name.
+  - Some tokens that are the user name of a URL with a placeholder password
+    (`https://<token>:x@host`).
+  - An unquoted value in angle brackets (`Password: <value>`), unless the value
+    starts with a digit or with a sign such as `!`, `$`, `+`, `-`, `_` or `@`.
+  - Some weak or short values in front of a tag, a `)` or a backtick, or in a
+    JavaScript template with a variable.
+- A secret in a URL can be cut at a sign such as `)` or `<` that is not
+  percent-encoded. The rest of it stays in the file.
+- Scans of Python code and JavaScript take about 20 percent less time than with
+  2.7.5.
+
+### Security
+
+- **Git settings of the scanned repository.** `--staged` and `--scan-history`
+  could run a program named in the `.git/config` of the repository they scan,
+  for example as its file monitor or text converter. They now call git with
+  fixed settings. Older versions are affected: do not use these two options on
+  a repository from someone else. That includes a normal clone, because a folder
+  inside it can be a git repository with its own settings.
+- **Git on Windows.** Git is now started by its full path, which is looked up in the
+  folders of `PATH` only.
+- **Modules in the current directory.** `python -m credactor` started inside a
+  repository could import a `json.py` from it. The current directory is now
+  dropped before credactor imports anything. Python itself can still load a few
+  modules from there first, so use the `credactor` command or
+  `python -P -m credactor` in a repository you do not trust.
 
 ### Added
 
@@ -54,13 +115,24 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 
 ### Changed
 
-- **Keyword gate on value patterns.** Pre-screens each line and multi-line
-  block with literal substrings before running value regexes, reducing scan
-  time by 7.7% on Python 3.14 stdlib (15.109 s to 13.945 s median) and 7.6% on
-  `.venv/lib` (8.857 s to 8.188 s median) with all the new rules active.
+- **Keyword gate on value patterns.** Each line and multi-line block is checked
+  for a few literal strings before the value regexes run. Lines without `=` or `:`
+  skip the search for assignments.
+- **Public data in multi-line strings.** Certificates, public keys, encoded files,
+  checksum lists, commit ids, links and long names inside a multi-line string, and
+  encoded files inside backticks, are reported but not rewritten by `--fix-all`,
+  which counts them as failed and exits 1. So is a list of three or more bare keys,
+  unless a report names them.
 
 ### Fixed
 
+- **Passwords inside quoted text.** A password in a quoted text that is assigned to a
+  name was not found, and the run exited 0: `conn = "host=h password=<password>"`,
+  `cmd = "mysql --password=<password> db"`, `connectionString="Server=h;Password=..."`,
+  the same as a dict or YAML value, as a keyword argument, or as the default of
+  `os.environ.get`. Only the password is replaced.
+- **Passwords in triple quotes.** `password = """<password>"""` was not found, on one
+  line or with the value on a line of its own.
 - **Password next to a provider token in a URL.** When a credentialed URL
   also held a provider token (`https://user:pass@host/?key=<token>`), only the
   token was reported and redacted, and `--fix-all` left the password in the
@@ -74,7 +146,7 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   where found (with `REDACTED_BY_CREDACTOR` under `--replace-with env` and
   `--replace-with mask`), not swept from the rest of the file unless it is
   also reported on its own, and the rest of the URL is kept. Placeholders such
-  as `${VAR}`, `{pw}` or `****` are left. `$NAME` and `{{name}}` are left only
+  as `${VAR}`, `{pw}`, `%s`, `<password>` or `****` are left. `$NAME` and `{{name}}` are left only
   when the name does not look like a secret. A password that holds an `@` is
   taken up to the last `@` before the path.
 - **URLs joined without a space.** In a list such as
@@ -93,9 +165,10 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   macaroon prefix (`pypi-AgEIcHlwaS5vcmc` or `pypi-AgENdGVzdC5weXBpLm9yZw`) so
   package names such as `pypi-simple-repository-browser` are no longer
   flagged or rewritten under `--fix-all`.
-- **Prefixed token names.** Unquoted `.env` and YAML values under names such as
-  `SLACK_BOT_TOKEN`, `GITHUB_OAUTH_TOKEN` or `GOOGLE_REFRESH_TOKEN` were not
-  reported.
+- **Prefixed token names.** Values under names such as `SLACK_BOT_TOKEN`,
+  `GITHUB_OAUTH_TOKEN` or `GOOGLE_REFRESH_TOKEN` were not reported, neither
+  unquoted in `.env` and YAML nor quoted in code. A constant that only holds a
+  name, such as `X_ACCESS_TOKEN = "X-Access-Token-Header"`, can now be reported.
 - **Provider tokens containing a placeholder word.** A real token was ignored
   when one of its segments was a word such as `todo` or `change`. It is now
   ignored only when the whole token body is placeholder words or a run of `x`.
@@ -111,16 +184,28 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   (`redis://:password@host`) are now reported. A port and path followed by an
   `@` (`host:8080/path?email=a@b.com`, `host:443/@scope`) no longer is.
 - **Redacted URLs re-scan clean.** A URL whose password is already the
-  sentinel or `${VAR}` is no longer reported again, so `--ci` passes after
-  `--fix-all`. The same holds for your own `--replacement` value when the
+  sentinel or `${VAR}` is no longer reported for that password. The same holds for your own `--replacement` value when the
   re-scan gets the same `--replacement` or has it in `.credactor.toml`.
+- **`--replace-with env` and code that takes a literal only.** Env mode wrote the
+  lookup in places where the language allows no expression, so the file no longer
+  parsed or compiled: next to another string literal, on the same line or on
+  separate lines, a JavaScript object key or import path, a JSX attribute, a
+  TypeScript type, a Python `case`, a Ruby `"key":`, a Go `const` or struct tag, a
+  Java or Kotlin annotation (or a Java constant used in one), and a PHP `const` or property default. A quoted secret on
+  a line of a multi-line string got the lookup as plain text. All of these now get
+  `REDACTED_BY_CREDACTOR` inside the quotes, and so does a quoted secret in a comment.
+  Assignments, call arguments, list and dict values and `+` still get the lookup.
+- **Two secrets on one line under `--replace-with env`.** In Ruby and PHP with double
+  quotes and in JavaScript with single quotes the second secret became the sentinel
+  although it stood alone. Both now become a lookup.
 - **`--replace-with env` in shell and `.env` files.** The placeholder was
   written inside single quotes, where the shell does not expand it. A
   single-quoted secret now becomes `"${VAR}"`, and one inside a longer
-  single-quoted string becomes `REDACTED_BY_CREDACTOR`.
+  single-quoted string becomes `REDACTED_BY_CREDACTOR`. This also holds inside
+  `"$(...)"`, backticks and heredocs.
 - **Backtick-quoted values.** Replacing a value in a JavaScript template
   literal or Go raw string removed the backticks and broke the code. They now
-  stay.
+  stay. A value in backticks that holds a space or a `;` is now found.
 - **`--scan-history` paths and lines.** Findings in a file with non-ASCII
   characters in its path were listed under another file, and line numbers were
   off after a `\ No newline at end of file` marker.
@@ -137,6 +222,106 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   as a secret. A value in backticks in a shell comment still is.
 - **Ingested findings inside a wider one.** When the wider finding is
   replaced, the one inside it counts as resolved instead of failed.
+- **Text around a value stays.** `--fix-all` removed a closing backtick, tag, `)` or
+  `;` after a URL with a path, the next field of a row, a second command after
+  `&&`, `|` or `;` behind a URL in a shell file, and the closing `)`, backtick or tag
+  after an unquoted value. The fields behind a URL in a row split by `;`
+  (`a;<url>;b`) are still removed with it, except in a shell file.
+  Code in a JavaScript template, in `name = name[:-1]` or between two strings was
+  taken for a password. The text after a URL without a path or with a query can
+  still go with it.
+- **Commands joined to a value in shell files.** In a `.sh` or `.bash` file
+  `--fix-all` removed the command in `PASSWORD=<value>&&cmd`, `||cmd`, `|cmd` and
+  `&cmd`, the file name in `--password=<value>>out.sql`, and the command behind a
+  single `&` after a URL. They now stay, and a secret in that command is found too.
+  Quoted text keeps a single sign as part of the value, and other file types keep
+  them all.
+- **Two secrets next to each other.** A second password or token right behind a
+  tag, a bracket, a backtick or a URL stayed in the file.
+- **Passwords next to a token.** In `CLIENT_SECRET=<password>:<token>` the password
+  stayed when it was short or had no digits. The next scan could also report what
+  was left, or change it again.
+- **Lookups with a default.** The secret in `process.env["NAME"] || "<secret>"` is
+  now found. A URL made of `${NAME}` parts in `.env`, compose and properties files
+  is no longer cut.
+- **Whole tokens.** GitHub installation tokens that hold a JWT and GitLab tokens
+  with a dot and a checksum were cut at the first dot, and the rest stayed in
+  the file.
+- **Passwords hidden by other text.** A word such as `todo`, many slashes or
+  padding in the host, path or query of a URL no longer hides its password, and
+  neither does a variable in front of it. A commented URL loses its password
+  together with its token.
+- **Fixing from a report.** A reported plain word such as `postgres` is replaced
+  only as the value of a credential name, not in every line that holds it, and
+  quotes in the file are kept.
+- **Redacted values.** `Bearer REDACTED_BY_CREDACTOR`, `process.env["NAME"]` and
+  similar results of `--fix-all` are no longer reported by the next run.
+- **`--scan-history` reads every added line.** A line that looks like a diff
+  header, or a form feed or similar separator in a line, no longer hides the
+  secrets after it. `file:line` ignore entries still
+  match by line number in every commit; a `[WARN]` now counts the lines of older
+  commits they hid. Another `[WARN]` names the files that git treats as binary,
+  since they are not scanned, if their type is in the scan list.
+- **`--staged` and damaged UTF-16.** A staged UTF-16 file with an odd number of
+  bytes was read as UTF-8. Its secrets were missed and the run exited 0, mostly
+  without a warning. The file is now named in a `[WARN]` and the run exits 2, as
+  for any staged file that cannot be read. The same holds for a line such as
+  `TOKEN=<token>` in plain text appended to a UTF-16 file. The findings in the other files are listed first; they
+  were dropped when a staged file could not be read.
+- **False 100-commit warning.** `--scan-history` said that older commits were not
+  scanned when the repository held more than 100 commits in all, although the
+  scan passes over empty commits, merges and pure deletions. The `[WARN]` now
+  appears only when a file-changing commit was left out.
+- **A directory named `.gitignore`.** It was passed over without a word. It now
+  gets a `[WARN]` and counts as a file that could not be scanned, so
+  `--fail-on-error` exits 2, as for a directory named `.credactorignore`. The
+  files inside it are still scanned.
+- **Redirected output on Windows.** The text report stopped with an error when
+  stdout could not hold a character. Such characters are now escaped.
+- **Slow lines.** Some crafted lines of a few kilobytes took from seconds to
+  minutes, and most now take well under a second. One line of many
+  backticks or triple quotes took time that grew with the square of its length: 0.4 MB
+  of backticks took 10 seconds and now takes half a second.
+- **Severity of verified report records with a commit id.** A TruffleHog
+  `Verified` or Betterleaks `valid` record from a `git` scan was merged into the
+  finding at the same file, line and value without raising its severity. The
+  finding now becomes critical, as it already did for a record without a commit
+  id, and `--verbose` says so.
+- **Config files that are not UTF-8.** A `.credactor.toml` with a Latin-1 comment
+  or saved as UTF-16 ended the run with a traceback. It now counts as invalid
+  TOML: a discovered one gives a `[WARN]` and the scan uses the defaults, and one
+  named with `--config` gives an `[ERROR]` and exit 2. The same holds for a number
+  of more than 4,300 digits and for thousands of nested brackets.
+- **Config numbers written in another form.** `min_value_length = "150"`, `150.7`
+  or `true` was converted without a word, and so was `entropy_threshold = "2.0"`.
+  The value is still used as before, and a `[WARN]` now names the key and shows
+  how to write it. `inf` or a number too large to convert gives a `[WARN]` and
+  the default instead of a traceback.
+- **Config beside a single-file target.** Outside a git repository,
+  `credactor app.py` refused the `.credactor.toml` in the same directory, because
+  the file itself was taken as the project root. It is now loaded, also with
+  `--config` under `--ci`. A config in a parent directory is still refused.
+- **Deleted working directory.** A run with a relative target in a directory that was
+  removed ended with a traceback. It now prints one `[ERROR]` line. The exit code is
+  still 2.
+- **Backups are not rewritten.** `.env.bak` and `.env.production.bak` are scanned
+  like any `.env.*` file, so the next `--fix-all` redacted the backup itself and
+  moved the original to `.env.bak.bak`. The secrets in a file whose name ends in
+  `.bak` are still reported, but the file is never changed: `--fix-all` warns,
+  counts them as failed and exits 1, and interactive review does not ask.
+- **Backups in a directory that was moved during the run.** When the directory of a
+  file was moved, replaced by a symlink or made read-only between the backup and the
+  rewrite, the plaintext `.bak` stayed there and `--verbose` said it was removed. With
+  a symlink, a `.bak` of the same name in the link's target was deleted, even outside
+  the scan target. Only the file that this run made is now overwritten or removed. On
+  Linux and macOS it is also found in the moved directory. A `[WARN]` names a backup or
+  temp file that could not be removed.
+- **One-line private keys named by a report.** `--fix-all` removed a key that stands
+  on one line, as in a service-account JSON file, but counted Credactor's own finding
+  for the same line as failed and exited 1. It now counts as replaced when the whole
+  key is gone. Interactive review asks once for both. If another secret stands on the
+  same line, the finding stays unresolved and a message says to run again, since the
+  scan reports only the key there.
 
 ## [2.7.5] - 2026-10-22
 

@@ -1,5 +1,7 @@
 """Tests for the redaction/replacement logic."""
 
+import ast
+import base64
 import errno
 import hashlib
 import io
@@ -20,6 +22,7 @@ from unittest import mock
 import pytest
 
 from credactor.config import Config
+from credactor.ingest import deduplicate_findings
 from credactor.masking import MASK_FILL, partial_mask
 from credactor.redactor import (
     _derive_env_var_name,
@@ -28,8 +31,11 @@ from credactor.redactor import (
     fix_all,
     interactive_review,
 )
-from credactor.scanner import scan_file
+from credactor.report import print_report
+from credactor.scanner import scan_file, scan_line, scan_lines
+from credactor.suppressions import AllowList
 from credactor.utils import preview
+from credactor.walker import walk_and_scan
 from tests._straddle_samples import (
     CAP_ALNUM,
     CAP_ALNUM_DASH,
@@ -1365,9 +1371,9 @@ class TestPrivateKeyRefusalByValueAndLine:
     def test_sweep_leaves_marker_lines_alone(self, make_file, credactor_caplog):
         path = make_file(
             'notes.txt',
-            'level = PRIVATE\n' + self._block(),
+            'level = RSA PRIVATE KEY\n' + self._block(),
         )
-        finding = self._finding(path, 'PRIVATE', ftype='external:gitleaks:generic-api-key')
+        finding = self._finding(path, 'RSA PRIVATE KEY', ftype='external:gitleaks:generic-api-key')
         assert batch_replace_in_file(path, [finding], Config(no_backup=True)) == (1, 0)
         lines = Path(path).read_text().splitlines()
         assert lines[0] == 'level = REDACTED_BY_CREDACTOR'
@@ -6287,3 +6293,1240 @@ class TestBacktickTemplateLiteralRedaction:
         with pytest.raises(SystemExit) as ci_after:
             main(['--ci', str(repo)])
         assert ci_after.value.code == 0
+
+
+class TestSecondCopyOfUrlPassword:
+    """The parts of a URL are replaced in every copy of it on the line."""
+
+    TOKENS = (
+        'gh' + 'p_' + 'aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6',
+        'shp' + 'at_' + '0123456789abcdef' * 2,
+    )
+
+    @pytest.mark.parametrize('token', TOKENS, ids=['github', 'shopify'])
+    @pytest.mark.parametrize('password', ['z', 'abc12', 'Vq7mRz4kTn9Lw'])
+    @pytest.mark.parametrize('copies', [2, 3])
+    def test_same_url_more_than_once(self, make_file, token, password, copies):
+        url = f'https://{token}:{password}@git.example.com/r'
+        path = make_file('a.sh', ' || '.join([f'git clone {url}'] * copies) + '\n')
+        config = Config(no_backup=True)
+        batch_replace_in_file(path, scan_file(path, config=config), config)
+        text = Path(path).read_text()
+        assert token not in text
+        assert f':{password}@' not in text
+        assert text.count('git clone https://') == copies
+        assert text.count('@git.example.com/r') == copies
+
+
+class TestCodeAroundBackticksStays:
+    """--fix-all replaces the value and not the backtick or call around it."""
+
+    @pytest.mark.parametrize(
+        ('name', 'text'),
+        [
+            ('a.js', 'await run(`pg_dump --password={}`);\n'),
+            ('a.go', 'db, err := sql.Open("postgres", `host=h password={}`)\n'),
+            ('a.sh', 'DUMP=$(ssh h `pg_dump --password={}`)\n'),
+            ('a.txt', 'use `password: {}` to log in\n'),
+            ('a.txt', 'password: ``{}`` and ```x```\n'),
+        ],
+    )
+    @pytest.mark.parametrize('password', ['Kq7vR2mZx9LtHn4W', 'Ab1cd9x', 'Ab1cd9'])
+    def test_only_the_value_changes(self, make_file, name, text, password):
+        path = make_file(name, text.format(password))
+        config = Config(no_backup=True)
+        findings = scan_file(path, config=config)
+        after = text.format(password)
+        # A password under eight characters counts only with the code after it,
+        # as in "Ab1cd9`)".
+        if len(password) >= 8 or findings:
+            after = text.format('REDACTED_BY_CREDACTOR')
+        if name == 'a.js':
+            assert findings
+        batch_replace_in_file(path, findings, config)
+        assert Path(path).read_text() == after
+        assert scan_file(path, config=config) == []
+
+    def test_backtick_inside_an_env_value_goes_with_it(self, make_file):
+        path = make_file('.env', 'DB_PASSWORD=Kq7`vR2mZx9LtHn4W\n')
+        config = Config(no_backup=True)
+        batch_replace_in_file(path, scan_file(path, config=config), config)
+        assert Path(path).read_text() == 'DB_PASSWORD=REDACTED_BY_CREDACTOR\n'
+
+
+class TestWholeWebhookSecret:
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    @pytest.mark.parametrize('size', [24, 32, 48, 64])
+    def test_no_tail_stays(self, make_file, size, mode):
+        rng = random.Random(size)
+        secrets = [
+            'whsec_' + base64.b64encode(rng.randbytes(size)).decode('ascii') for _ in range(40)
+        ]
+        assert any('/' in s[38:] or '+' in s[38:] for s in secrets) or size == 24
+        path = make_file('a.py', ''.join(f'webhook_secret = "{s}"\n' for s in secrets))
+        config = Config(no_backup=True, replace_mode=mode)
+        batch_replace_in_file(path, scan_file(path, config=config), config)
+        lines = set(Path(path).read_text().splitlines())
+        value = '"REDACTED_BY_CREDACTOR"'
+        if mode == 'env':
+            value = 'os.environ["STRIPE_WEBHOOK_SECRET"]'
+        assert lines == {f'webhook_secret = {value}'}
+
+
+_MARK = 'REDACTED_BY_CREDACTOR'
+_PW = 'Vq7mRz4k' + 'Tn9LwXs2'
+_WEAK = 'Falcon' + '2291'
+_SHOPIFY = 'shp' + 'at_' + '3165abe410739f074bf1430a1b401443'
+_GITHUB = 'gh' + 'p_' + 'aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6'
+_GITLAB = 'gl' + 'pat-' + 'dR7tY2uI9oP4aS6dF1gH'
+
+
+def _fixed(make_file, name, text, **options):
+    """*text* after --fix-all, which must leave nothing that is found again."""
+    path = make_file(name, text)
+    config = Config(no_backup=True, **options)
+    batch_replace_in_file(path, scan_file(path, config=config), config)
+    return Path(path).read_text(encoding='utf-8')
+
+
+class TestTextAroundUrlStays:
+    """Replacing a URL must not take the code or markup after it."""
+
+    @pytest.mark.parametrize('user', ['svc', ''])
+    @pytest.mark.parametrize(
+        ('name', 'text'),
+        [
+            ('a.js', 'const u = `{}`; start(u, 1);\n'),
+            ('a.go', 'u := `{}`; run(u)\n'),
+            ('a.xml', '<c><url>{}</url><name>keep</name></c>\n'),
+            ('a.html', '<p>{}<br>keep</p>\n'),
+            ('a.sh', 'X=$(curl {}); echo done\n'),
+            ('a.sh', 'export X={}; npm start\n'),
+            ('a.txt', 'see [link]({}) and more\n'),
+            ('a.yaml', 'urls: [{}, other]\n'),
+            ('a.json', '{{"u": "{}", "n": "keep"}}\n'),
+        ],
+    )
+    @pytest.mark.parametrize('tail', ['', '/db', '/db?sslmode=require'])
+    def test_text_after_the_url(self, make_file, user, name, text, tail):
+        url = f'postgres://{user}:{_PW}@db.example.com{tail}'
+        assert _fixed(make_file, name, text.format(url)) == text.format(_MARK)
+
+    def test_minified_xml_line(self, make_file):
+        rest = '</url>' + '<item id="1">text</item>' * 2000 + '</c>\n'
+        text = f'<c><url>https://svc:{_PW}@h.example.com/x'
+        assert _fixed(make_file, 'a.xml', text + rest) == f'<c><url>{_MARK}{rest}'
+
+    @pytest.mark.parametrize(
+        'host',
+        [
+            '<host>:5432',
+            '<host>/db',
+            'db;',
+            '`hostname`/db',
+            '{host}',
+            '${host}:5432/db',
+            'h1,h2/db',
+        ],
+    )
+    def test_placeholder_host_is_still_reported(self, make_file, host):
+        assert _PW not in _fixed(make_file, 'a.sh', f'U=postgres://svc:{_PW}@{host}\n')
+
+    @pytest.mark.parametrize('tail', ['/{name}', '/{name}?a={b}', '{port}/x', '/a(b)c', '/[a]'])
+    def test_f_string_still_parses(self, make_file, tail):
+        after = _fixed(make_file, 'a.py', f'u = f"https://svc:{_PW}@h.example.com{tail}" + x\n')
+        assert _PW not in after
+        ast.parse(after)
+
+    @pytest.mark.parametrize('bracket', [')', ']', '}'])
+    def test_query_value_with_a_bracket_is_replaced_whole(self, make_file, bracket):
+        value = f'aB3dE6gH{bracket}kLm9pQ2rS'
+        text = f'U=https://svc:{_PW}@h.example.com/x?password={value}\n'
+        after = _fixed(make_file, '.env', text)
+        assert 'aB3dE6gH' not in after
+        assert 'kLm9pQ2rS' not in after
+
+    def test_value_that_runs_into_a_closing_tag(self, make_file):
+        text = f'<u>https://svc:{_PW}@h.example.com/x?password={{}}</u><n>keep</n>\n'
+        after = _fixed(make_file, 'a.xml', text.format(_SHOPIFY))
+        assert after == text.replace(_PW, _MARK).format(_MARK)
+
+
+class TestNothingOfTheUrlStays:
+    """Every secret of a URL and of the value around it goes, in one run."""
+
+    @pytest.mark.parametrize('token', [_SHOPIFY, _GITHUB, _GITLAB], ids=['shop', 'gh', 'gl'])
+    @pytest.mark.parametrize('value', [_WEAK, 'k3Jd82hsQp', 'uT5wX8yZ1bC4dF7gH0jK'])
+    def test_query_secret_next_to_a_token(self, make_file, token, value):
+        url = f'https://svc:{_PW}@h.example.com/x?access_token={token}&client_secret={value}'
+        after = _fixed(make_file, 'a.py', f'u = "{url}&page={_WEAK[:6]}"\n')
+        assert after == (
+            f'u = "https://svc:{_MARK}@h.example.com/x?access_token={_MARK}'
+            f'&client_secret={_MARK}&page={_WEAK[:6]}"\n'
+        )
+
+    @pytest.mark.parametrize('password', ['${DB_PW}', 'xxxx', '%s', _MARK])
+    @pytest.mark.parametrize('key', ['client_secret', 'api_key', 'token'])
+    @pytest.mark.parametrize('value', [_WEAK, 'k3Jd82hsQp'])
+    def test_query_secret_next_to_a_placeholder(self, make_file, password, key, value):
+        url = f'https://svc:{password}@h.example.com/x?page=2&{key}='
+        after = _fixed(make_file, 'a.sh', f'curl "{url}{value}"\n')
+        assert after == f'curl "https://svc:{password}@h.example.com/x?page=2&{_MARK}"\n'
+
+    @pytest.mark.parametrize(
+        'query',
+        [
+            'client_secret=%s',
+            'client_secret=TOKEN',
+            'client_secret=YOUR_KEY',
+            'client_secret=my-secret',
+            'client_secret=********',
+            'client_id=k3Jd82hsQp',
+            'token=:token',
+            'token=xxxxxxxx',
+            'token={{token}}',
+            'page=2',
+        ],
+    )
+    def test_query_without_a_secret(self, query):
+        line = f'curl "https://svc:${{DB_PW}}@h.example.com/x?{query}"\n'
+        assert scan_line(1, line, 'a.sh', config=Config()) == []
+
+    def test_query_secret_that_stands_earlier_on_the_line(self, make_file):
+        secret = 'aB3dE6gH9jK2mN5pQ8rS1tU4'
+        text = f'f("{secret}", "https://u:xxxx@h.example.com/?token={secret}")\n'
+        after = _fixed(make_file, 'a.py', text)
+        assert after == text.replace(secret, _MARK)
+
+    def test_query_secret_equal_to_the_password(self, make_file):
+        text = f'u = "https://svc:{_PW}@h.example.com/x?key={_GITHUB}&client_secret={_PW}"\n'
+        after = _fixed(make_file, 'a.py', text)
+        assert _PW not in after
+        assert _GITHUB not in after
+
+    @pytest.mark.parametrize('first', ['xxxx', '${PW}', '<password>'])
+    def test_second_host_with_a_real_password(self, make_file, first):
+        text = f'U=mongodb://u:{first}@h1,u2:{_PW}@h2/db\n'
+        assert _PW not in _fixed(make_file, '.env', text)
+
+    def test_hosts_with_placeholders_only(self):
+        line = 'U=mongodb://u:xxxx@h1,u2:${PW}@h2/db\n'
+        assert scan_line(1, line, '.env', config=Config()) == []
+
+    @pytest.mark.parametrize('token', [_SHOPIFY, _GITHUB, _GITLAB], ids=['shop', 'gh', 'gl'])
+    @pytest.mark.parametrize('other', [_PW, _WEAK])
+    @pytest.mark.parametrize('form', ['{0}:{1}', '{1}:{0}', '{0},{1}', '{0}|{1}'])
+    def test_value_that_holds_a_token_and_a_password(self, make_file, token, other, form):
+        text = f'client_secret = "{form}"\n'
+        after = _fixed(make_file, 'a.py', text.format(other, token))
+        assert after == text.format(_MARK, _MARK)
+
+    @pytest.mark.parametrize('name', ['.env', 'a.py', 'a.sh'])
+    @pytest.mark.parametrize('key', ['DB_URL', 'API_KEY'])
+    def test_commented_url_under_a_credential_name(self, make_file, name, key):
+        text = f'# {key}=https://svc:{_PW}@h.example.com/x?key={_GITHUB}\n'
+        after = _fixed(make_file, name, text)
+        assert after == text.replace(_PW, _MARK).replace(_GITHUB, _MARK)
+
+    def test_key_after_a_token_in_a_form_body_stays(self, make_file):
+        text = f'secret = "{_SHOPIFY}&email=alice42@example.com&page=12345678"\n'
+        assert _fixed(make_file, 'a.py', text) == text.replace(_SHOPIFY, _MARK)
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'mask'])
+    @pytest.mark.parametrize('token', [_GITHUB, _GITLAB], ids=['gh', 'gl'])
+    def test_token_in_two_urls_with_the_same_login(self, make_file, token, mode):
+        line = ', '.join(f'"https://svc:{_PW}@{h}.example.com/x?t={token}"' for h in 'ab')
+        after = _fixed(make_file, 'a.js', f'const u = [{line}];\n', replace_mode=mode)
+        assert token not in after
+        assert _PW not in after
+
+
+class TestUrlFixesStayQuick:
+    """Time must grow with the length of a line, not with its square."""
+
+    LOGIN = f'https://svc:{_PW}@h.example.com/'
+
+    @pytest.mark.parametrize(
+        'line',
+        [
+            lambda n: ',' * n + '1' + TestUrlFixesStayQuick.LOGIN,
+            lambda n: 'x://:1/' * (n // 7),
+            lambda n: ''.join(f',http://h{i}:8080/p' for i in range(n // 18)),
+            lambda n: 'pass=' * (n // 5),
+            lambda n: '?' + '&token=ab12cd34' * (n // 15),
+            lambda n: '(' * (n // 2) + ')' * (n // 2),
+            lambda n: '&&' * (n // 2),
+            lambda n: '${' * (n // 2),
+            lambda n: '`' + '${a password=b9 ' * (n // 16),
+        ],
+        ids=[
+            'commas',
+            'schemes',
+            'hosts',
+            'keys',
+            'query',
+            'brackets',
+            'ands',
+            'variables',
+            'open_variables',
+        ],
+    )
+    @pytest.mark.parametrize('name', ['a.py', 'a.js', 'a.sh'])
+    def test_scan(self, line, name):
+        def seconds(size):
+            text = self.LOGIN + line(size) + '\n'
+            started = time.perf_counter()
+            scan_line(1, text, name, config=Config())
+            return time.perf_counter() - started
+
+        # Eight times the length takes eight times as long, not 64 times. Below half a
+        # second the difference is noise.
+        assert seconds(160_000) < max(0.5, 25 * seconds(20_000))
+
+    def test_long_list_of_urls_is_reported_in_full(self):
+        urls = [f'https://u{i}:Vq7mRz4k{i:05}@h.example.com/x' for i in range(1_500)]
+        findings = scan_line(1, ','.join(urls) + '\n', 'a.py', config=Config())
+        assert len(findings) == 1_500
+
+    def test_fix_and_report_of_many_urls_on_one_line(self, make_file):
+        text = 'URLS=' + ','.join(f'redis://:p{i:03}@h/{i}' for i in range(900)) + '\n'
+        path = make_file('.env', text)
+        config = Config(no_backup=True, no_color=True, replace_mode='env')
+        findings = scan_file(path, config=config)
+        started = time.perf_counter()
+        print_report(findings, os.path.dirname(path), stream=io.StringIO(), no_color=True)
+        batch_replace_in_file(path, findings, config)
+        assert time.perf_counter() - started < 10
+
+
+class TestManyBlocksOnOneLine:
+    """Every block that opens on a line used to copy the line up to that place."""
+
+    @pytest.mark.parametrize('name', ['a.py', 'a.js'])
+    @pytest.mark.parametrize('part', ['`', 'a`', '"` " ', "'''", '"""'])
+    def test_time_grows_with_the_length(self, make_file, name, part):
+        path = make_file(name, part * (320_000 // len(part)) + '\n')
+        started = time.perf_counter()
+        assert scan_file(path, config=Config()) == []
+        # 0.1 to 0.5 seconds, and 2 to 15 before.
+        assert time.perf_counter() - started < 3
+
+    @pytest.mark.parametrize('key', ['commit=', 'api_key='])
+    def test_key_of_a_value_far_along_the_line(self, key):
+        value = random.Random(8).randbytes(20).hex()
+        line = '`a` ' * 2_000 + f'`{key}{value}`\n'
+        found = scan_lines('a.js', ['x\n', line], config=Config())
+        assert [(f['line'], f['full_value']) for f in found] == (
+            [] if key == 'commit=' else [(2, value)]
+        )
+
+
+def _pem(kind, size, seed=3):
+    body = base64.b64encode(random.Random(seed).randbytes(size)).decode('ascii')
+    rows = [body[i : i + 64] for i in range(0, len(body), 64)]
+    return '\n'.join([f'-----BEGIN {kind}-----', *rows, f'-----END {kind}-----'])
+
+
+def _ssh_key(size, prefix, seed=4):
+    body = base64.b64encode(random.Random(seed).randbytes(size)).decode('ascii')
+    return f'{prefix}{body} me@example.com'
+
+
+_IMAGE = '\n'.join(
+    base64.b64encode(random.Random(i).randbytes(57)).decode('ascii') for i in range(20)
+)
+
+
+_HEX = [random.Random(n).randbytes(32).hex() for n in range(3)]
+_LONG_PATH = 'windows/win32/api/shlobj_core/nf-shlobj_core-shgetknownfolderpath-overview'
+_BASE64_150 = base64.b64encode(random.Random(9).randbytes(150)).decode()
+_BASE64_CERT = base64.b64encode(b'-----BEGIN CERTIFICATE-----\n' + _BASE64_150.encode()).decode()
+
+
+class TestPublicDataInBlocks:
+    """Certificates, public keys, images and names pass for secrets in a
+    multi-line string. They are reported, but a rewrite would break them."""
+
+    @pytest.mark.parametrize(
+        'data',
+        [
+            _pem('CERTIFICATE', 900),
+            _pem('PUBLIC KEY', 294),
+            _pem('PUBLIC KEY', 91),
+            _pem('PUBLIC KEY', 44),
+            _pem('RSA PUBLIC KEY', 270),
+            _ssh_key(33, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA'),
+            _ssh_key(279, 'ssh-rsa AAAAB3NzaC1yc2E'),
+            _IMAGE,
+        ],
+        ids=['cert', 'rsa', 'ec', 'ed25519', 'pkcs1', 'ssh_ed25519', 'ssh_rsa', 'image'],
+    )
+    @pytest.mark.parametrize(
+        ('name', 'text'),
+        [
+            ('a.py', 'DATA = """\n{}\n"""\n'),
+            ('a.py', 'DATA = """{}"""\n'),
+            ('a.js', 'const data = `\n{}\n`;\n'),
+            ('a.go', 'var data = `{}\n`\n'),
+        ],
+    )
+    def test_reported_once_and_left_alone(self, make_file, credactor_caplog, data, name, text):
+        path = make_file(name, text.format(data))
+        config = Config(no_backup=True)
+        findings = scan_file(path, config=config)
+        # One for the block, and one if the line pass sees its opening line.
+        assert len({f['type'] for f in findings}) == len(findings) <= 2
+        assert batch_replace_in_file(path, findings, config) == (0, len(findings))
+        assert Path(path).read_text() == text.format(data)
+        assert any('not rewritten' in r.getMessage() for r in credactor_caplog.records)
+
+    def test_name_in_code_is_left_alone(self, make_file):
+        name = 'someVeryLongMemberNameThatGoesOnAndOnForEverAndEverAgainAndMore'
+        text = f'// a stray ` here\nconst x = this.{name};\nrun(x.{name});\n// `\n'
+        path = make_file('a.js', text)
+        config = Config(no_backup=True)
+        replaced, _failed = batch_replace_in_file(path, scan_file(path, config=config), config)
+        assert replaced == 0
+        assert Path(path).read_text() == text
+
+    @pytest.mark.parametrize('count', [1, 2])
+    def test_keys_on_one_or_two_lines_are_replaced(self, make_file, count):
+        rows = [base64.b64encode(random.Random(i).randbytes(48)).decode() for i in range(count)]
+        after = _fixed(make_file, 'a.py', 'KEYS = """\n' + '\n'.join(rows) + '\n"""\n')
+        assert after == 'KEYS = """\n' + f'{_MARK}\n' * count + '"""\n'
+
+    def test_token_and_private_key_next_to_a_certificate(self, make_file):
+        cert, key = _pem('CERTIFICATE', 900), _pem('PRIVATE KEY', 121)
+        path = make_file('a.py', f'D = """\ntoken: {_GITHUB}\n{cert}\n{key}\n"""\n')
+        config = Config(no_backup=True)
+        findings = scan_file(path, config=config)
+        assert sorted(f['type'].partition(':')[2] for f in findings) == [
+            'GitHub token',
+            'high-entropy string',
+            'private key block',
+        ]
+        batch_replace_in_file(path, findings, config)
+        after = Path(path).read_text()
+        assert _GITHUB not in after
+        assert cert in after
+
+    @pytest.mark.parametrize(
+        'body',
+        [
+            f'{_HEX[0]}  pkg-1.0.tar.gz\n',
+            f'{_HEX[0]} *pkg-1.0.zip\n',
+            f'{_HEX[0]} Fix a typo\n{_HEX[1]} Add a test\n',
+            f'{_HEX[0]}\n{_HEX[1]}\n{_HEX[2]}\n',
+            f'Behaves as in\ncommit {_HEX[0]} of upstream.\n',
+            f'commit {_HEX[0]}\nAuthor: A <a@example.com>\n',
+            f'https://git.example.com/a/b/blob/{_HEX[0]}/lib/ssl.py#L10\n',
+            f'https://docs.example.com/{_LONG_PATH}.html\n',
+            f'https://docs.example.com/v2/r2024/{_LONG_PATH}\n',
+            f'<img src="data:image/png;base64,{_BASE64_150}">\n',
+            f'caBundle: {_BASE64_CERT}\n',
+            f'icon: {_BASE64_150 * 3}\n',
+            'f(allow_typed_dict_special_forms=allow_typed_dict_special_forms)\n',
+        ],
+    )
+    @pytest.mark.parametrize(
+        ('name', 'text'), [('a.py', 'D = """\n{}"""\n'), ('a.js', 'const d = `\n{}`;\n')]
+    )
+    def test_checksums_links_and_files_are_left_alone(self, make_file, body, name, text):
+        path = make_file(name, text.format(body))
+        config = Config(no_backup=True)
+        findings = scan_file(path, config=config)
+        assert findings
+        assert batch_replace_in_file(path, findings, config) == (0, len(findings))
+        assert Path(path).read_text() == text.format(body)
+
+    @pytest.mark.parametrize(
+        'body',
+        [
+            f'{_HEX[0]}\n',
+            f'{_HEX[0]}\n{_HEX[1]}\n',
+            f'token {_HEX[0]}\n',
+            f'alpha {_HEX[0]}\nbeta {_HEX[1]}\n',
+        ],
+    )
+    def test_hex_keys_are_replaced(self, make_file, body):
+        after = _fixed(make_file, 'a.py', f'D = """\n{body}"""\n')
+        assert not any(h in after for h in _HEX)
+
+    def test_key_of_a_long_list_named_by_a_report_is_replaced(self, make_file):
+        rows = [base64.b64encode(random.Random(n).randbytes(48)).decode() for n in range(4)]
+        path = make_file('a.py', 'KEYS = """\n' + '\n'.join(rows) + '\n"""\n')
+        config = Config(no_backup=True)
+        found = scan_file(path, config=config)
+        assert [f['line'] for f in found] == [2]
+        for line in (2, 3):
+            named = {**found[0], 'line': line, 'full_value': rows[line - 2], 'type': 'gitleaks:key'}
+            del named['refuse_reason']
+            found.append(named)
+        assert batch_replace_in_file(path, deduplicate_findings(found), config) == (2, 1)
+        assert Path(path).read_text().splitlines()[1:5] == [_MARK, _MARK, *rows[2:]]
+
+    def test_name_after_a_stray_backtick_still_parses(self, make_file):
+        name = 'allow_typed_dict_special_forms'
+        text = f'# a stray ` here\nf({name}={name})\n# and ` one\n'
+        path = make_file('a.py', text)
+        config = Config(no_backup=True)
+        batch_replace_in_file(path, scan_file(path, config=config), config)
+        assert Path(path).read_text() == text
+
+    def test_random_value_in_dotted_text_is_replaced(self, make_file):
+        secret = base64.urlsafe_b64encode(random.Random(8).randbytes(48)).decode()
+        after = _fixed(make_file, 'a.py', f'D = """\nid7.{secret}\n"""\n')
+        assert secret not in after
+
+
+class TestCommentedUrlInABlock:
+    @pytest.mark.parametrize(
+        ('name', 'text'),
+        [
+            ('a.py', '"""\n# url: {}\n"""\n'),
+            ('a.js', 'const t = `\n  // {}\n`;\n'),
+        ],
+    )
+    @pytest.mark.parametrize(
+        'url',
+        [
+            f'https://svc:{_PW}@h.example.com/x?key={_GITHUB}',
+            f'https://{_GITHUB}:{_PW}@h.example.com/x',
+            f'https://svc:{_WEAK}@h.example.com/x?token={_SHOPIFY}',
+        ],
+        ids=['query', 'user', 'weak'],
+    )
+    def test_password_goes_with_the_token(self, make_file, name, text, url):
+        after = _fixed(make_file, name, text.format(url))
+        for secret in (_PW, _WEAK, _GITHUB, _SHOPIFY):
+            url = url.replace(secret, _MARK)
+        assert after == text.format(url)
+
+
+class TestCodeAfterAnUnquotedValue:
+    _CALL = 'Vq7(mRz)4kTn9LwXs2'  # without quotes this is a call in a script
+
+    @pytest.mark.parametrize('pw', [_PW, 'Falcon' + '1', 'db_password', _CALL])
+    @pytest.mark.parametrize(
+        ('name', 'text', 'stay'),
+        [
+            ('a.sh', 'OUT=$(mysql --password={})\n', [_CALL]),
+            ('a.sh', '(export DB_PASSWORD={})\n', [_CALL]),
+            ('a.sh', 'OUT=$(curl $(cmd --password={}))\n', [_CALL, 'Falcon1']),
+            ('a.py', 'c = connect(host, password={})\n', [_CALL]),
+            ('a.py', 'login(password={}).start(1)\n', [_CALL]),
+            ('a.html', '<p>password={}</p><b>keep</b>\n', []),
+            ('a.xml', '<note>token: {}</note>\n', ['db_password']),
+        ],
+    )
+    def test_code_stays(self, make_file, name, text, stay, pw):
+        want = text.format(pw if pw in stay else _MARK)
+        assert _fixed(make_file, name, text.format(pw)) == want
+
+    @pytest.mark.parametrize('line', ['password=Vq7mRz4k)Tn9LwXs2', '(password=Vq7mRz4k)Tn9LwXs2'])
+    def test_bracket_inside_a_password_goes_with_it(self, make_file, line):
+        assert 'Tn9LwXs2' not in _fixed(make_file, 'a.txt', line + '\n')
+
+
+class TestCommandBehindAnUnquotedValue:
+    """In a shell file & | < and > end a word: the command behind them stays."""
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            'PASSWORD={}&&cmd',
+            'PASSWORD={}||cmd',
+            'PASSWORD={}|cmd',
+            'PASSWORD={}&cmd',
+            'PASSWORD={}&',
+            'PASSWORD={}&& cmd',
+            'PASSWORD={}|gzip -c',
+            'PASSWORD={}|7z a x',
+            'PASSWORD={}&$CMD',
+            'PASSWORD={}&&"$cmd"',
+            'mysqldump --password={}>out.sql',
+            'mysqldump --password={}>&2',
+            'mysqldump --password={}&>out.sql',
+            'curl -d password={}&x=1 https://h.example.com',
+            'echo "$(cmd --password={}|jq .x)"',
+            'bash -c "PASSWORD={}&&cmd"',
+            "su - pg -c 'PASSWORD={}|cmd'",
+            'eval "PASSWORD={}&cmd"',
+            '# PASSWORD={}&&cmd',
+            'cat <<EOF\nPASSWORD={}&&cmd\nEOF',
+            "cat <<'EOF'\na&b\nEOF\nPASSWORD={}|cmd",
+        ],
+    )
+    @pytest.mark.parametrize('name', ['a.sh', 'a.bash'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'mask'])
+    def test_command_stays(self, make_file, name, text, mode):
+        after = _fixed(make_file, name, text.format(_PW) + '\n', replace_mode=mode)
+        head, tail = (text + '\n').split('{}')
+        assert after.startswith(head)
+        assert after.endswith(tail)
+        assert _PW not in after
+        assert len(after) < len(head) + len(tail) + 30
+        assert _fixed(make_file, name, after, replace_mode=mode) == after
+
+    @pytest.mark.parametrize(
+        ('text', 'want'),
+        [
+            ('curl https://bob:{}@h.example.com/p&run_me', 'curl {}&run_me'),
+            ('curl https://bob:{}@h.example.com/p?a=1&run_me', 'curl {}&run_me'),
+            ('curl https://bob:{}@h.example.com/p&', 'curl {}&'),
+            ('curl https://bob:{}@h.example.com/p?a=1&b=2', 'curl {}'),
+            ('curl https://bob:{}@h.example.com/p&PID=$!', 'curl {}&PID=$!'),
+            ('curl "https://bob:{}@h.example.com/p&run_me"', 'curl "{}"'),
+            ('sh -c "curl https://bob:{}@h.example.com/p&run_me"', 'sh -c "curl {}&run_me"'),
+        ],
+    )
+    def test_single_ampersand_behind_a_url(self, make_file, text, want):
+        assert _fixed(make_file, 'a.sh', text.format(_PW)) == want.format(_MARK)
+
+    @pytest.mark.parametrize(
+        ('head', 'scheme'), [('curl ', 'https'), ('URL=', 'https'), ('DB_PASSWORD=', 'pg')]
+    )
+    @pytest.mark.parametrize('sign', ['&', '&run_me&', '&&'])
+    def test_secret_behind_a_url_is_found(self, make_file, head, scheme, sign):
+        text = f'{head}{scheme}://bob:{_PW}@h.example.com/p{sign}TOKEN={_PW[::-1]}\n'
+        after = _fixed(make_file, 'a.sh', text)
+        assert after == f'{head}{_MARK}{sign}TOKEN={_MARK}\n'
+        assert _fixed(make_file, 'a.sh', after) == after
+
+    @pytest.mark.parametrize('sign', ['&&', '|', '&', '>'])
+    def test_password_with_dots_is_still_found(self, make_file, sign):
+        # Without the command it reads like settings.token and is not reported.
+        pw = 'dMy.n.ks' + 'SpRf9'
+        after = _fixed(make_file, 'a.sh', f'PASSWORD={pw}{sign}run_me\n')
+        assert after == f'PASSWORD={_MARK}{sign}run_me\n'
+
+    @pytest.mark.parametrize(
+        'pw', ['ab&Cd3xYz9kPq', 'P&ssw0rd2024', 'ab12cd34&x!9k', 'a@b|c@d3Xy9', 'x9\\&Kq7mRz4k']
+    )
+    def test_sign_in_a_password(self, make_file, pw):
+        assert _fixed(make_file, 'a.sh', f'PASSWORD={pw}\n') == f'PASSWORD={_MARK}\n'
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            "curl -d 'password={}' https://h.example.com",
+            'echo "PASSWORD={}"',
+            "cat <<'EOF'\nPASSWORD={}\nEOF",
+            'echo "a\nPASSWORD={}\n"',
+        ],
+    )
+    @pytest.mark.parametrize('sign', ['&', '|'])
+    def test_quoted_text_is_no_command(self, make_file, text, sign):
+        after = _fixed(make_file, 'a.sh', text.format(f'{_PW}{sign}river'))
+        assert after == text.format(_MARK)
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            # A quote inside the quotes of ssh, and a comment: no shell reads the value.
+            'ssh bob@h "echo \'PASSWORD={}\' >> .env"',
+            'ssh bob@h \'echo "PASSWORD={}" >> .env\'',
+            'ssh bob@h "docker run -e \'PASSWORD={}\' img"',
+            '# PASSWORD={}',
+            "echo 'PASSWORD={}' >> .env",
+            'cat <<EOF\nPASSWORD={}\nEOF',
+        ],
+    )
+    @pytest.mark.parametrize('end', ['&river', '&&RtkLpvWz', '||RtkLpvWz', '&&Vt4wZ8nB'])
+    def test_end_of_a_password_in_text_goes_with_it(self, make_file, text, end):
+        after = _fixed(make_file, 'a.sh', text.format(_PW + end) + '\n')
+        assert after == text.format(_MARK) + '\n'
+
+    @pytest.mark.parametrize(
+        'text', ['# PASSWORD=Example&&Rt2kLp9vWz', 'echo "PASSWORD=Test&&Rt2kLp9vWz" >> .env']
+    )
+    def test_first_part_that_is_a_placeholder(self, text):
+        assert scan_line(1, text, 'a.sh', config=Config())
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            'PASSWORD=changeme&&./run',
+            'PASSWORD=$VAR&&RunMe',
+            'PASSWORD=changeme&&make',
+            'PASSWORD=changeme&&Something',
+            'PASSWORD=changeme&&[[ -f x ]]',
+            'rows=$(mysql --password=changeme<db/dump.sql)',
+            'echo DB_PASSWORD=changeme>>.env',
+            'PASSWORD=changeme|Out-File',
+            'PASSWORD=changeme&&bin/deploy2prod',
+        ],
+    )
+    def test_placeholder_in_front_of_a_command(self, text):
+        assert scan_line(1, text, 'a.sh', config=Config()) == []
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            'echo "+ mysql --password={}<dump.sql"\nmysql --password={}<dump.sql\n',
+            '# echo PASSWORD={}|tee -a .env\necho PASSWORD={}|tee -a .env\n',
+            'name=${{line%% #*}}; mysql --password={}<dump.sql\n',
+        ],
+    )
+    def test_command_stays_when_text_shows_it_too(self, make_file, text):
+        after = _fixed(
+            make_file, 'a.sh', text.replace('{}', _PW).replace('{{', '{').replace('}}', '}')
+        )
+        last = text.splitlines()[-1].format(_MARK)
+        assert after.splitlines()[-1] == last
+
+    @pytest.mark.parametrize('name', ['.env', 'a.yaml', 'a.txt', 'a.properties'])
+    @pytest.mark.parametrize('sign', ['&', '|', '&&'])
+    def test_other_files_keep_the_sign_in_the_value(self, make_file, name, sign):
+        text = 'PASSWORD: {}\n' if name == 'a.yaml' else 'PASSWORD={}\n'
+        after = _fixed(make_file, name, text.format(f'{_PW}{sign}river'))
+        assert after == text.format(_MARK)
+
+    @pytest.mark.parametrize('pw', ['sunshine', 'password', 'hunter2'])
+    def test_weak_password_is_still_found(self, make_file, pw):
+        after = _fixed(make_file, 'a.sh', f'PASSWORD={pw}&&run_me\n')
+        assert after == f'PASSWORD={_MARK}&&run_me\n'
+
+    def test_plain_word_that_stands_twice_is_reported_only(self, make_file):
+        text = 'USER=admin PASSWORD=admin&&deploy_all\n'
+        (finding,) = scan_line(1, text, 'a.sh', config=Config())
+        assert finding['full_value'] == 'admin'
+        assert finding['refuse_reason']
+        assert _fixed(make_file, 'a.sh', text) == text
+
+    def test_secret_in_the_command_is_found(self, make_file):
+        after = _fixed(make_file, 'a.sh', f'PASSWORD=$OTHER&&TOKEN={_PW}\n')
+        assert after == f'PASSWORD=$OTHER&&TOKEN={_MARK}\n'
+
+    @pytest.mark.parametrize('part', ['password=ab1&', 'PASSWORD=make&&', 'PASSWORD=${a|'])
+    def test_long_line_stays_quick(self, part):
+        def seconds(size):
+            line = part * (size // len(part)) + '\n'
+            started = time.perf_counter()
+            scan_line(1, line, 'a.sh', config=Config())
+            return time.perf_counter() - started
+
+        assert seconds(160_000) < max(0.5, 25 * seconds(20_000))
+
+
+class TestQuerySecretWithTheSamePasswordEarlier:
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    @pytest.mark.parametrize('pw', ['Fa' + '229', _WEAK, _PW])
+    def test_all_three_go(self, make_file, pw, mode):
+        text = (
+            f'urls = ["amqp://app:{pw}@mq/x", '
+            f'"https://{_GITHUB}:{pw}@api.example.com/x?client_secret={_PW[::-1]}"]\n'
+        )
+        after = _fixed(make_file, 'a.py', text, replace_mode=mode)
+        for secret in (pw, _GITHUB, _PW[::-1]):
+            assert secret not in after
+
+
+@pytest.mark.skipif(shutil.which('bash') is None or os.name == 'nt', reason='needs bash')
+class TestEnvModeInShellScripts:
+    """The rewritten script prints the variable where it printed the secret, or
+    holds the sentinel where a variable would not expand."""
+
+    _VALUE = 'a b$c"d'
+
+    def _run(self, path, env):
+        return subprocess.run(
+            ['bash', path], capture_output=True, text=True, check=True, env={**os.environ, **env}
+        ).stdout
+
+    @pytest.mark.parametrize(
+        'script',
+        [
+            "cat <<EOF\npassword = '{}'\nEOF\n",
+            "cat <<-EOF\n\tpassword = '{}'\n\tEOF\necho done\n",
+            "cat <<EOF | cat\npassword = '{}'\nEOF\n",
+            "printf '%s\\n' \"line\npassword = '{}'\nend\"\n",
+            "password='{}'\nprintf '%s\\n' \"$password\"\n",
+            'password="{}"\nprintf \'%s\\n\' "$password"\n',
+            "# don't stop\npassword='{}'\nprintf '%s\\n' \"$password\"\n",
+            'OUT="$(\n  password=\'{}\'; printf \'%s\' "$password"\n)"\nprintf \'%s\\n\' "$OUT"\n',
+            'X="a\nb"; password=\'{}\'; printf \'%s\\n\' "$X$password"\n',
+            'cat <<< "x"\npassword=\'{}\'\nprintf \'%s\\n\' "$password"\n',
+            "n=$((1 << 3))\npassword='{}'\nprintf '%s\\n' \"$n$password\"\n",
+            "cat <<EOF\nx ' y\nEOF\npassword='{}'\nprintf '%s\\n' \"$password\"\n",
+        ],
+    )
+    def test_variable_expands(self, make_file, script):
+        path = make_file('a.sh', script.format(_PW))
+        before = self._run(path, {})
+        config = Config(no_backup=True, replace_mode='env')
+        batch_replace_in_file(path, scan_file(path, config=config), config)
+        assert '${PASSWORD}' in Path(path).read_text()
+        assert self._run(path, {'PASSWORD': self._VALUE}) == before.replace(_PW, self._VALUE)
+
+    @pytest.mark.parametrize(
+        'script',
+        [
+            "cat <<'EOF'\npassword = '{}'\nEOF\n",
+            "cat <<\\EOF\npassword = '{}'\nEOF\n",
+            "printf '%s\\n' 'line\npassword = \"{}\"\nend'\n",
+        ],
+    )
+    def test_text_that_does_not_expand_gets_the_sentinel(self, make_file, script):
+        after = _fixed(make_file, 'a.sh', script.format(_PW), replace_mode='env')
+        assert after == script.format(_MARK)
+
+    def test_quote_that_never_closes_changes_nothing_below(self, make_file):
+        script = "echo it's\npassword='{}'\n"
+        after = _fixed(make_file, 'a.sh', script.format(_PW), replace_mode='env')
+        assert after == 'echo it\'s\npassword="${PASSWORD}"\n'
+
+
+class TestQueryValueWithBracketOrAngle:
+    """A bracket or a '>' in a URL query value does not end the value."""
+
+    @pytest.mark.parametrize('value', ['lLckq(f1IZsNszj', 'FFZJH)76KaUygem', 'Vq7m[z4k]Tn9LwXs2'])
+    @pytest.mark.parametrize('key', ['access_token', 'client_secret', 'password'])
+    @pytest.mark.parametrize('login', ['app:${PW}', f'{_GITHUB}:x', 'app:<password>'])
+    def test_bracket_in_the_value(self, make_file, login, key, value):
+        text = f'f("https://{login}@h.example.com/x?{key}={value}&page=2")\n'
+        after = _fixed(make_file, 'a.py', text)
+        assert value not in after
+        assert after.startswith('f("https://') and after.endswith('&page=2")\n')
+
+    def test_angle_before_another_parameter(self, make_file):
+        text = (
+            f'{{"u": "mysql://svc:{_PW}@h1/x?sig=O3Uhj>EtqBIMdql&password={_PW[::-1]}", "n": 1}}\n'
+        )
+        assert _fixed(make_file, 'a.py', text) == f'{{"u": "{_MARK}", "n": 1}}\n'
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            'curl https://svc:{}@h.example.com/x?q=1>out.txt\n',
+            '<a href=https://svc:{}@h.example.com/x?q=1>click</a>\n',
+            '<a href=https://svc:{}@h.example.com/x?q=1>a</a><a href=/y?b&c=1>d</a>\n',
+        ],
+    )
+    def test_angle_that_is_code_stays(self, make_file, text):
+        after = _fixed(make_file, 'a.html', text.format(_PW))
+        head, tail = text.split('https://svc:{}@h.example.com/x?q=1')
+        assert after == head + _MARK + tail
+
+    @pytest.mark.parametrize(
+        'value', ['${getToken(user)}', '{get_token(user)}', '%(token)s', '[token]']
+    )
+    def test_template_call_stays(self, make_file, value):
+        text = f'u = "https://{_GITHUB}:x@h.example.com/x?token={value}&page=2"\n'
+        assert _fixed(make_file, 'a.py', text) == text.replace(_GITHUB, _MARK)
+
+
+class TestEnvModeReadsTheShell:
+    """Where a script does not expand ${NAME}, env mode writes the sentinel."""
+
+    @pytest.mark.parametrize(
+        ('text', 'expands'),
+        [
+            ('R="$(curl -H \'Authorization: token {}\' $U)"\n', False),
+            ('R="`curl -H \'Authorization: token {}\' $U`"\n', False),
+            ('R="$(curl -H "Authorization: token {}" $U)"\n', True),
+            ('echo "one\n$(curl -H \'Authorization: token {}\')\ntwo"\n', False),
+            ("cat <<EOF\n$(curl -H 'Authorization: token {}')\nEOF\n", False),
+            ("cat <<EOF\nheader: 'token {}'\nEOF\n", True),
+            ("cat <<'EOF'\nheader: token {}\nEOF\n", False),
+            ("cat <<'END CFG'\nheader: token {}\nEND CFG\n", False),
+            ("X='first token {}\nsecond'\n", False),
+            ("X=$'it\\'s token {}'\n", False),
+        ],
+    )
+    def test_token_in_quotes(self, make_file, text, expands):
+        after = _fixed(make_file, 'run.sh', text.format(_GITHUB), replace_mode='env')
+        assert after == text.format('${GITHUB_TOKEN}' if expands else _MARK)
+
+    @pytest.mark.parametrize(
+        'before',
+        [
+            "echo $'it\\'s'\n",
+            'n=3\n(( m = 1 << n ))\n',
+            'm=$(( (1 << n) + 2 ))\n',
+            'cat <<END-CFG\na "\nEND-CFG\n',
+            "cat <<'cfg.end'\nit's\ncfg.end\n",
+            'cat <<A - <<B\nit\'s\nA\n"\nB\n',
+            'v="`echo "a b"`"\n',
+            "# don't\n",
+            "echo it\\'s\n",
+        ],
+    )
+    def test_code_in_front_of_a_heredoc(self, make_file, before):
+        text = f"{before}cat <<EOF\nheader: 'token {{}}'\nEOF\necho 'token {{}}'\n"
+        after = _fixed(make_file, 'run.sh', text.format(_GITHUB, _GITHUB), replace_mode='env')
+        assert after == text.format('${GITHUB_TOKEN}', _MARK)
+
+    def test_apostrophe_in_a_dotenv_value(self, make_file):
+        after = _fixed(make_file, '.env', f"NOTE=it's {_GITHUB}\n", replace_mode='env')
+        assert after == "NOTE=it's ${GITHUB_TOKEN}\n"
+
+
+class TestCopiesOfAReportedValue:
+    def _sweep(self, make_file, value, text):
+        path = make_file('compose.py', text)
+        finding = {
+            'file': path,
+            'line': 1,
+            'type': 'external:gitleaks:password',
+            'severity': 'high',
+            'full_value': value,
+            'value_preview': '',
+            'raw': '',
+        }
+        batch_replace_in_file(path, [finding], Config(no_backup=True))
+        return Path(path).read_text()
+
+    def test_value_with_a_dash_is_not_cut_out_of_a_word(self, make_file):
+        after = self._sweep(make_file, '-prod1', 'a = "-prod1"\nb = "my-prod1"\nc = "-prod1"\n')
+        assert after == f'a = "{_MARK}"\nb = "my-prod1"\nc = "{_MARK}"\n'
+
+    def test_long_password_in_small_letters_is_no_word(self, make_file):
+        value = 'qmzkvtrw' + 'plxhbnsd'
+        after = self._sweep(make_file, value, f'a = "{value}"\nb = "{value}"\n# {value}\n')
+        assert value not in after
+
+    def test_word_on_many_lines_takes_linear_time(self, make_file):
+        start = time.perf_counter()
+        after = self._sweep(make_file, 'postgres', 'a = "postgres"\n' + 'x postgres y\n' * 50_000)
+        assert time.perf_counter() - start < 10
+        assert after.count('postgres') == 50_000
+
+
+class TestBackupsAreNotRewritten:
+    """A .env.bak matches the .env.* file type, so it is scanned. Its secrets are
+    reported, but a rewrite would destroy the original that the backup is for."""
+
+    def _files(self, root):
+        return {p.name: p.read_bytes() for p in Path(root).rglob('*') if p.is_file()}
+
+    @pytest.mark.parametrize('backup_dir', [None, 'backups'])
+    def test_later_runs_change_nothing(self, tmp_path, credactor_caplog, backup_dir):
+        for name in ('.env', '.env.production', '.env-local'):
+            (tmp_path / name).write_text(f'DB_PASSWORD={_PW}\n', encoding='utf-8')
+        config = Config(secure_backup_dir=backup_dir and str(tmp_path / backup_dir))
+
+        def run():
+            found, _, _, _ = walk_and_scan(str(tmp_path), config=config)
+            return fix_all(found, str(tmp_path), config)
+
+        assert run() == 0
+        after = self._files(tmp_path)
+        assert len(after) == 6
+        assert not any('not rewritten' in r.getMessage() for r in credactor_caplog.records)
+        for _ in range(2):
+            assert run() == 3  # each backup is still reported, and stays unresolved
+            assert self._files(tmp_path) == after
+        assert any('it is a backup' in r.getMessage() for r in credactor_caplog.records)
+
+    @pytest.mark.parametrize('no_backup', [False, True])
+    @pytest.mark.parametrize(
+        'name', ['.env.bak', '.ENV.Production.BAK', '.env.bak.bak', 'config.py.bak']
+    )
+    @pytest.mark.parametrize('ftype', ['variable:password', 'external:gitleaks:password'])
+    def test_no_caller_can_rewrite_one(self, make_file, name, ftype, no_backup):
+        path = make_file(name, f'DB_PASSWORD={_PW}\n')
+        before = self._files(os.path.dirname(path))
+        tally = {}
+        result = batch_replace_in_file(
+            path, [_mk_finding(path, _PW, ftype)], Config(no_backup=no_backup), tally=tally
+        )
+        assert result == (0, 1)
+        assert tally == {'refused': 1}  # not a sign of a stale report
+        assert self._files(os.path.dirname(path)) == before
+
+    def test_interactive_review_does_not_ask(self, make_file, monkeypatch, capsys):
+        path = make_file('.env.bak', f'DB_PASSWORD={_PW}\n')
+        monkeypatch.setattr('builtins.input', lambda *a: pytest.fail('asked'))
+        found = [_mk_finding(path, _PW, 'variable:DB_PASSWORD')]
+        assert interactive_review(found, os.path.dirname(path), Config()) == 1
+        out, err = capsys.readouterr()
+        assert 'Not rewritten: it is a backup' in out + err
+
+    def test_name_that_only_holds_bak_is_rewritten(self, make_file):
+        path = make_file('.env.bakery', f'DB_PASSWORD={_PW}\n')
+        assert batch_replace_in_file(path, [_mk_finding(path, _PW)], Config()) == (1, 0)
+
+
+class TestOnlyOwnFilesAreRemoved:
+    """A backup or temp file is found again by its device and inode, through a
+    handle on its directory where the platform has one. A directory moved or
+    swapped during the run must not leave the plaintext behind unnoticed, or
+    make credactor remove another file of the same name."""
+
+    _TEXT = f'k = "{_AWS_KEY}"\n'
+
+    def _tree(self, tmp_path):
+        sub = tmp_path / 'root' / 'sub'
+        sub.mkdir(parents=True)
+        (sub / 'a.py').write_text(self._TEXT, encoding='utf-8')
+        outside = tmp_path / 'outside'
+        outside.mkdir()
+        (outside / 'a.py').write_text('x = 1\n', encoding='utf-8')
+        (outside / 'a.py.bak').write_text('not ours\n', encoding='utf-8')
+        return sub, outside
+
+    def _run(self, sub, **options):
+        path = str(sub / 'a.py')
+        return batch_replace_in_file(
+            path, [_mk_finding(path, _AWS_KEY)], Config(**options), root=str(sub.parent)
+        )
+
+    def _after(self, monkeypatch, name, action):
+        """Run *action* once redactor.*name* has returned."""
+        import credactor.redactor as redactor
+
+        real = getattr(redactor, name)
+
+        def wrapper(*args, **kwargs):
+            result = real(*args, **kwargs)
+            action()
+            return result
+
+        monkeypatch.setattr(redactor, name, wrapper)
+
+    def _outside_is_untouched(self, outside):
+        assert {p.name: p.read_text(encoding='utf-8') for p in outside.iterdir()} == {
+            'a.py': 'x = 1\n',
+            'a.py.bak': 'not ours\n',
+        }
+
+    @pytest.mark.parametrize('handle', [True, False])
+    @pytest.mark.parametrize('secure_delete', [False, True])
+    @pytest.mark.parametrize('swap', [False, True])
+    def test_directory_moved_after_the_backup(
+        self, tmp_path, monkeypatch, credactor_caplog, handle, secure_delete, swap
+    ):
+        import credactor.redactor as redactor
+
+        if handle and not redactor._HAS_DIR_FD:
+            pytest.skip('no directory handles here')
+        monkeypatch.setattr(redactor, '_HAS_DIR_FD', handle)
+        credactor_caplog.set_level('INFO', logger='credactor')
+        sub, outside = self._tree(tmp_path)
+        away = tmp_path / 'away'
+
+        def move():
+            os.rename(sub, away)
+            if swap:
+                _link_dir_or_skip(sub, outside)
+
+        self._after(monkeypatch, '_create_backup', move)
+        assert self._run(sub, secure_delete=secure_delete) == (0, 1)
+        self._outside_is_untouched(outside)
+        assert (away / 'a.py').read_text(encoding='utf-8') == self._TEXT
+        messages = [r.getMessage() for r in credactor_caplog.records if r.levelname != 'ERROR']
+        claimed = any('a.py.bak: removed' in m for m in messages)
+        warned = any('a.py.bak could not be removed' in m for m in messages)
+        assert sorted(p.name for p in away.iterdir()) == ['a.py'] + ['a.py.bak'] * (not handle)
+        assert (claimed, warned) == (handle, not handle)
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX permission bits')
+    @pytest.mark.parametrize('secure_delete', [False, True])
+    def test_directory_made_read_only_after_the_backup(
+        self, tmp_path, monkeypatch, credactor_caplog, secure_delete
+    ):
+        if os.geteuid() == 0:
+            pytest.skip('root ignores permission bits')
+        credactor_caplog.set_level('INFO', logger='credactor')
+        sub, _ = self._tree(tmp_path)
+        self._after(monkeypatch, '_create_backup', lambda: os.chmod(sub, 0o500))
+        try:
+            assert self._run(sub, secure_delete=secure_delete) == (0, 1)
+        finally:
+            os.chmod(sub, 0o700)
+        left = (sub / 'a.py.bak').read_bytes()
+        assert (left == self._TEXT.encode()) == (not secure_delete)
+        assert len(left) == len(self._TEXT)
+        messages = [r.getMessage() for r in credactor_caplog.records]
+        assert not any('bak: removed' in m for m in messages)
+        said = 'overwritten with random bytes' if secure_delete else 'still hold secrets'
+        assert any(said in m and 'could not be removed' in m for m in messages)
+
+    @pytest.mark.parametrize('backup_dir', [None, 'backups'])
+    @pytest.mark.parametrize('link', [False, True])
+    def test_wipe_after_the_write_leaves_another_file_alone(
+        self, tmp_path, monkeypatch, credactor_caplog, link, backup_dir
+    ):
+        sub, outside = self._tree(tmp_path)
+        where = tmp_path / backup_dir if backup_dir else sub
+
+        def replace_backup():
+            (bak,) = where.glob('*.bak')
+            os.rename(bak, tmp_path / 'taken')
+            if link:
+                try:
+                    os.symlink(outside / 'a.py.bak', bak)
+                except (OSError, NotImplementedError):
+                    pytest.skip('symlinks not supported')
+            else:
+                bak.write_text('not ours\n', encoding='utf-8')
+
+        self._after(monkeypatch, '_write_atomic', replace_backup)
+        options = {'secure_backup_dir': str(where)} if backup_dir else {}
+        assert self._run(sub, secure_delete=True, **options) == (1, 0)
+        self._outside_is_untouched(outside)
+        (bak,) = where.glob('*.bak')
+        assert bak.read_text(encoding='utf-8') == 'not ours\n'
+        assert any('could not be removed' in r.getMessage() for r in credactor_caplog.records)
+
+    @pytest.mark.parametrize('suffix', ['.credactor.bak', '.credactor.tmp'])
+    @pytest.mark.parametrize('before', [True, False])
+    def test_directory_swapped_around_a_temp_file(self, tmp_path, monkeypatch, suffix, before):
+        import credactor.redactor as redactor
+
+        if not redactor._HAS_DIR_FD:
+            pytest.skip('no directory handles here')
+        sub, outside = self._tree(tmp_path)
+        away = tmp_path / 'away'
+        real_mkstemp = tempfile.mkstemp
+
+        def swap():
+            os.rename(sub, away)
+            _link_dir_or_skip(sub, outside)
+
+        def mkstemp_and_swap(*args, **kwargs):
+            if kwargs['suffix'] == suffix and before:
+                swap()
+            result = real_mkstemp(*args, **kwargs)
+            if kwargs['suffix'] == suffix and not before:
+                swap()
+            return result
+
+        monkeypatch.setattr(redactor.tempfile, 'mkstemp', mkstemp_and_swap)
+        assert self._run(sub) == (0, 1)
+        self._outside_is_untouched(outside)
+        assert [p.name for p in away.iterdir()] == ['a.py']
+        assert (away / 'a.py').read_text(encoding='utf-8') == self._TEXT
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX permission bits')
+    def test_mode_is_not_given_to_a_file_outside(self, tmp_path, monkeypatch):
+        import credactor.redactor as redactor
+
+        if not redactor._HAS_DIR_FD:
+            pytest.skip('no directory handles here')
+        sub, outside = self._tree(tmp_path)
+        away = tmp_path / 'away'
+        os.chmod(sub / 'a.py', 0o755)
+        os.chmod(outside / 'a.py', 0o600)
+
+        def swap():
+            os.rename(sub, away)
+            _link_dir_or_skip(sub, outside)
+
+        self._after(monkeypatch, '_write_atomic', swap)
+        assert self._run(sub) == (1, 0)
+        assert (outside / 'a.py').stat().st_mode & 0o777 == 0o600
+        assert (away / 'a.py').stat().st_mode & 0o777 == 0o755
+
+    def test_no_handle_is_left_open(self, tmp_path):
+        if not os.path.isdir('/dev/fd'):
+            pytest.skip('no /dev/fd')
+        sub, _ = self._tree(tmp_path)
+        before = len(os.listdir('/dev/fd'))
+        assert self._run(sub) == (1, 0)
+        assert len(os.listdir('/dev/fd')) == before
+
+
+class TestScanAlsoReportsTheReplacedKey:
+    """The scan reports a private key by its header line. When a report names
+    the whole key on that line and it is replaced, both findings are resolved."""
+
+    def _found(self, path, line=1, value=_JSON_KEY):
+        native = scan_file(path, config=Config())
+        assert [f['type'] for f in native] == ['pattern:private key block']
+        return deduplicate_findings([*native, _external(path, value, line, rule='private-key')])
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'mask'])
+    @pytest.mark.parametrize('name', ['sa.json', 'k.py', 'k.yml', '.env'])
+    def test_fix_all_counts_both_as_replaced(self, make_file, credactor_caplog, name, mode):
+        path = make_file(name, f'{{"private_key": "{_JSON_KEY}"}}\n')
+        config = Config(no_backup=True, replace_mode=mode)
+        assert fix_all(self._found(path), os.path.dirname(path), config) == 0
+        assert not any('private key' in r.getMessage() for r in credactor_caplog.records)
+        assert scan_file(path, config=config) == []
+
+    @pytest.mark.parametrize(('answer', 'unresolved'), [('y', 0), ('n', 1)])
+    def test_interactive_review_asks_once(self, make_file, monkeypatch, answer, unresolved):
+        path = make_file('k.py', f'KEY = "{_JSON_KEY}"\n')
+        asked = []
+        monkeypatch.setattr('builtins.input', lambda *a: asked.append(1) or answer)
+        config = Config(no_backup=True)
+        found = self._found(path)
+        assert interactive_review(found, os.path.dirname(path), config) == unresolved
+        assert len(asked) == 1
+        assert ('PRIVATE KEY' in Path(path).read_text(encoding='utf-8')) == bool(unresolved)
+
+    @pytest.mark.parametrize('interactive', [False, True])
+    def test_other_secret_on_the_line_is_not_passed_over(
+        self, make_file, monkeypatch, capsys, credactor_caplog, interactive
+    ):
+        # The scan reports only the key on this line, so exit 0 would hide the password.
+        path = make_file('k.py', f'KEY = "{_JSON_KEY}"; password = "{_PW}"\n')
+        root = os.path.dirname(path)
+        config = Config(no_backup=True)
+        monkeypatch.setattr('builtins.input', lambda *a: 'y')
+        run = interactive_review if interactive else fix_all
+        assert run(self._found(path), root, config) == 1
+        text = Path(path).read_text(encoding='utf-8')
+        assert text == f'KEY = "{_MARK}"; password = "{_PW}"\n'
+        out, err = capsys.readouterr()
+        said = out + err + ''.join(r.getMessage() for r in credactor_caplog.records)
+        assert 'another secret stands on this line' in said
+        assert run(scan_file(path, config=config), root, config) == 0
+        assert _PW not in Path(path).read_text(encoding='utf-8')
+
+    @pytest.mark.parametrize('named', [False, True])
+    def test_other_secret_that_is_named_or_allowed_does_not_count(self, make_file, named):
+        path = make_file('k.py', f'KEY = "{_JSON_KEY}"; password = "{_PW}"\n')
+        root = os.path.dirname(path)
+        found = self._found(path)
+        allowlist = None
+        if named:
+            found.append(_external(path, _PW))
+        else:
+            make_file('.credactorignore', f'value:{_PW}\n')
+            allowlist = AllowList(root)
+        assert fix_all(found, root, Config(no_backup=True), allowlist) == 0
+        assert (_PW in Path(path).read_text(encoding='utf-8')) == (not named)
+
+    def test_second_key_on_the_line_leaves_both_unresolved(self, make_file, credactor_caplog):
+        text = f'KEYS = ["{_JSON_KEY}", "{_JSON_KEY.replace("7", "8")}"]\n'
+        path = make_file('k.py', text)
+        tally = {}
+        result = batch_replace_in_file(path, self._found(path), Config(no_backup=True), tally=tally)
+        assert result == (0, 2)
+        assert tally == {'refused': 2}
+        assert Path(path).read_text(encoding='utf-8') == text
+        assert any('refusing to redact' in r.getMessage() for r in credactor_caplog.records)
+
+    @pytest.mark.parametrize('native_too', [False, True])
+    def test_key_with_the_scanners_own_type_stays_unresolved(
+        self, make_file, monkeypatch, native_too
+    ):
+        # Refused by its type, so it cannot stand in for the header's finding.
+        text = f'KEY = "{_JSON_KEY}"\n'
+        path = make_file('k.py', text)
+        found = [_external(path, _JSON_KEY, rule='private key block')]
+        if native_too:
+            found += scan_file(path, config=Config())
+        monkeypatch.setattr('builtins.input', lambda *a: 'y')
+        root = os.path.dirname(path)
+        assert interactive_review(found, root, Config(no_backup=True)) == len(found)
+        assert fix_all(found, root, Config(no_backup=True)) == len(found)
+        assert Path(path).read_text(encoding='utf-8') == text
+
+    def test_key_the_report_puts_on_another_line_is_still_refused(self, make_file):
+        path = make_file('k.py', f'\nKEY = "{_JSON_KEY}"\n')
+        result = batch_replace_in_file(path, self._found(path), Config(no_backup=True))
+        assert result == (0, 2)
+
+    def test_multi_line_key_in_the_same_file_is_still_refused(self, make_file, credactor_caplog):
+        block = _JSON_KEY.replace('\\n', '\n')
+        path = make_file('k.py', f'KEY = "{_JSON_KEY}"\nOTHER = """{block}"""\n')
+        native = scan_file(path, config=Config())
+        assert [f['line'] for f in native] == [1, 2]
+        found = [*native, _external(path, _JSON_KEY, rule='private-key')]
+        assert batch_replace_in_file(path, found, Config(no_backup=True)) == (2, 1)
+        assert Path(path).read_text(encoding='utf-8') == f'KEY = "{_MARK}"\nOTHER = """{block}"""\n'
+        assert any(':2: refusing' in r.getMessage() for r in credactor_caplog.records)

@@ -12,12 +12,13 @@ import os
 import random
 import string
 import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
 
 from credactor.config import Config
-from credactor.redactor import fix_all
+from credactor.redactor import batch_replace_in_file, fix_all
 from credactor.scanner import (
     _MAX_BLOCK_SIZE,
     _MAX_LINE_LENGTH,
@@ -3461,3 +3462,343 @@ class TestBacktickCommandOrValue:
         value = 'correct horse9 ' + 'Battery staple'
         findings = scan_line(1, f'const password = `{value}`;\n', 'a.js', config=Config())
         assert [f['full_value'] for f in findings] == [value]
+
+    @pytest.mark.parametrize(
+        ('name', 'line'),
+        [
+            ('a.go', 'dsn := `host=h password={} dbname=x`'),
+            ('a.js', 'const cmd = `mysqldump --password={}`;'),
+            ('a.ts', 'const u = `${{base}}/x?access_token={}`;'),
+            ('a.ts', 'const body = `{{"password": "{}", "id": 1}}`;'),
+            ('a.jsx', 'const a = `x`, b = `password={}`, c = `y`;'),
+            ('a.go', 'log := `api_key: {}` + tail'),
+            ('a.js', 'const password = `host=h password={} db=x`;'),
+            ('a.sh', 'D=`mysqldump --password={}`'),
+        ],
+    )
+    def test_secret_inside_a_backtick_string(self, name, line):
+        findings = scan_line(1, line.format(self.SECRET) + '\n', name, config=Config())
+        assert len(findings) == 1
+        assert self.SECRET in findings[0]['full_value']
+        assert '`' not in findings[0]['full_value']
+
+    @pytest.mark.parametrize('ticks', ['``', '```'])
+    @pytest.mark.parametrize(
+        ('name', 'text'),
+        [
+            ('a.txt', 'password: {0}{1}{0}, rotate it\n'),
+            ('a.py', '"""\npassword: {0}{1}{0}\n"""\n'),
+            ('a.py', '# password: {0}{1}{0}\n'),
+        ],
+    )
+    def test_value_in_doubled_backticks(self, make_file, ticks, name, text):
+        path = make_file(name, text.format(ticks, self.SECRET))
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [self.SECRET]
+
+    @pytest.mark.parametrize(
+        'name', ['a.js', 'a.jsx', 'a.ts', 'a.tsx', 'a.js (commit 0123456789ab)']
+    )
+    @pytest.mark.parametrize(
+        'line',
+        [
+            'const token = `Bearer ${session.accessToken}`;',
+            'const token = `Basic ${btoa(`${user}:${pass}`)}`;',
+            'const token = `refresh:${userId}:${deviceId}`;',
+            'const password = `Your password is ${newPassword}`;',
+            'const client_id = `service-${env}-frontend`;',
+            'const password = ``;',
+        ],
+    )
+    def test_template_that_only_inserts_variables(self, name, line):
+        assert scan_line(1, line + '\n', name, config=Config()) == []
+
+    @pytest.mark.parametrize(
+        'value',
+        [
+            'v1:${id}:' + 'd41f8c03b97e4a51' + '96f2c7e80b3da61f',
+            'Bearer ${x}' + 'Kq7vR2mZx9LtHn4WbC3d',
+            '$' + '{x-Kq7vR2mZx9Lt',
+        ],
+    )
+    def test_template_with_a_secret_in_its_fixed_text(self, value):
+        findings = scan_line(1, f'const token = `{value}`;\n', 'a.js', config=Config())
+        assert [f['full_value'] for f in findings] == [value]
+
+    @pytest.mark.parametrize('q', ['"', "'", '`'])
+    def test_code_between_two_strings_is_not_a_value(self, q):
+        line = f'send({q}token={q} + getAccessToken(user) + {q}&v=2{q});\n'
+        assert scan_line(1, line, 'a.js', config=Config()) == []
+
+    def test_password_that_starts_with_a_plus(self):
+        for value in ('+ Kq7vR2mZx9Lt', '+Kq7vR2mZx9Lt', ' +Kq7vR2mZx9Lt'):
+            findings = scan_line(1, f'password = "{value}"\n', 'a.py', config=Config())
+            assert [f['full_value'] for f in findings] == [value.strip()]
+
+
+class TestConnectionStringForms:
+    PW = 'Vq7mRz4k' + 'Tn9LwXs2'
+
+    def _values(self, url, name='a.py'):
+        text = f'U={url}\n' if name == '.env' else f'u = "{url}"\n'
+        return [f['full_value'] for f in scan_line(1, text, name, config=Config())]
+
+    @pytest.mark.parametrize('name', ['.env', 'a.sh', 'a.py'])
+    @pytest.mark.parametrize('filler', ['x', 'X', '_', '-', 'xxxx', '****'])
+    @pytest.mark.parametrize(
+        'token', ['k9Zq2LmX7vTb4NcR8wYp3HsD6fGj1KaE', 'd41f8c03b97e4a5196f2c7e80b3da61f']
+    )
+    def test_token_as_the_user_name(self, name, filler, token):
+        url = f'https://{token}:{filler}@git.example.com/r.git'
+        assert self._values(url, name) == [url]
+
+    @pytest.mark.parametrize(
+        'user',
+        [
+            'readonly_analytics_user',
+            'svc_billing_prod_01',
+            'billing-service-prod',
+            'my_application_user',
+            'build-agent-2024-eu-west-1',
+            'administrator',
+        ],
+    )
+    def test_ordinary_user_name_with_a_masked_password(self, user):
+        assert self._values(f'postgres://{user}:xxxx@h.example.com/db') == []
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'jdbc:mysql://h.example.com:3306/db?user=svc&password=p@{}',
+            'jdbc:postgresql://h.example.com:5432/db?user=svc&password={}@19x',
+            'jdbc:mysql://h.example.com:3306/db?user=svc&PASSWORD=p@{}&useSSL=true',
+            'redis://h.example.com:6379/0?password=p@{}',
+            'https://h.example.com:8443/hook?token={}@x9z',
+        ],
+    )
+    def test_password_in_the_query(self, url):
+        values = self._values(url.format(self.PW))
+        assert any(self.PW in v for v in values), values
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'https://h.example.com:8080/path?email=ann@example.com',
+            'https://h.example.com:8080/x?key=abc&mail=ann@example.com',
+            'https://h.example.com:8080/x?sort_key=name&u=ann@example.com',
+            'https://h.example.com:8080/x?token=${TOKEN_VALUE}&u=ann@example.com',
+            'https://h.example.com:8080/x?token={token_value}&u=ann@example.com',
+            'https://h.example.com:443/@scope/package/tree/main',
+            'docker://library/ubuntu:20.04@sha256:' + '0123456789abcdef' * 4,
+        ],
+    )
+    def test_port_and_path_is_not_a_login(self, url):
+        assert self._values(url) == []
+
+    @pytest.mark.parametrize(
+        'query',
+        [
+            'application_name=order-change-feed',
+            'appName=orders-bulk-update-insert',
+            'comment=your-example-placeholder',
+            'pad=' + 'a' * 400,
+        ],
+    )
+    @pytest.mark.parametrize('hosts', [1, 6, 12])
+    def test_text_far_down_the_query_does_not_hide_the_password(self, make_file, query, hosts):
+        names = ','.join(f'shard{i}.prod.db.example.com:27017' for i in range(hosts))
+        url = f'mongodb://svc:{self.PW}@{names}/orders?retryWrites=true&w=majority'
+        url += '&readPreference=secondaryPreferred' * 6 + '&' + query
+        path = make_file('a.py', f'u = "{url}"\n')
+        findings = scan_file(path, config=Config(no_color=True))
+        assert [f['full_value'] for f in findings] == [url]
+
+
+class TestBlockScanLimits:
+    AWS = 'AKIA' + 'Q7RT2MZX5LHN4WBC'
+
+    @pytest.mark.parametrize('mark', ['', '  # credactor:ignore'])
+    @pytest.mark.parametrize('name', ['a.py', 'a.go'])
+    def test_key_header_without_an_end_does_not_hide_later_blocks(self, make_file, mark, name):
+        q = '"""' if name == 'a.py' else '`'
+        head = '-----BEGIN RSA PRIVATE KEY-----'
+        path = make_file(name, f'H = "{head}"{mark}\nx = 1\nT = {q}\n{self.AWS}\n{q}\n')
+        findings = scan_file(path, config=Config(no_color=True))
+        assert (4, self.AWS) in {(f['line'], f['full_value']) for f in findings}
+        assert len(findings) == (1 if mark else 2)
+
+    def test_many_values_on_one_line_do_not_copy_the_line(self):
+        rng = random.Random(5)
+        values = [''.join(rng.sample('0123456789abcdef' * 3, k=40)) for _ in range(3_000)]
+        line = ''.join(f'a(`{v}`);' for v in values) + '\n'
+        tracemalloc.start()
+        try:
+            findings = scan_lines('a.js', [line], config=Config(no_color=True))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert len(findings) == 3_000
+        # About 10 MB. A copy of the line for each value takes over 400 MB.
+        assert peak < 60_000_000
+
+
+class TestUrlPasswordIsJudgedAlone:
+    """What stands in the host, path or query of a URL does not hide its password."""
+
+    PW = 'Vq7mRz4k' + 'Tn9LwXs2'
+
+    def _both_passes(self, url):
+        line = scan_line(1, f'u = "{url}"\n', 'a.py', config=Config())
+        block = scan_lines('a.py', ['D = """\n', f'see {url} x\n', '"""\n'], config=Config())
+        return len(line), len(block)
+
+    @pytest.mark.parametrize(
+        'rest',
+        [
+            '@prod-todo-db/x',
+            '@h/x?mode=bulk-insert',
+            '@h/' + 'a/' * 11,
+            '@h/x?p=' + '0' * 200,
+            '@h/x?p=' + '0' * 2000,
+            '@h/' + 'x9' * 140 + '/placeholder',
+        ],
+    )
+    def test_found(self, rest):
+        assert self._both_passes(f'postgres://svc:{self.PW}{rest}') == (1, 1)
+
+    @pytest.mark.parametrize('pw', ['changeme', 'password', 'secret', 'guest', 'test'])
+    def test_weak_password_is_still_found(self, pw):
+        assert self._both_passes(f'postgres://admin:{pw}@prod-db.internal:5432/app') == (1, 1)
+
+    @pytest.mark.parametrize('pw', ['${DB_PASS}', '{{ vault.pw }}', '$DB_PASS', '$db_pass'])
+    def test_variable_is_not(self, pw):
+        assert self._both_passes(f'postgres://svc:{pw}@prod-todo-db/x?mode=bulk-insert') == (0, 0)
+
+
+class TestVariablesInUrlPasswords:
+    TOKEN = 'gh' + 'p_' + 'aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6'
+    PW = 'Falcon' + '2291'
+
+    def _values(self, password):
+        url = f'https://svc:{password}@h.example.com/x?key={self.TOKEN}'
+        return ''.join(
+            f['full_value'] for f in scan_line(1, f'u = "{url}"\n', 'a.py', config=Config())
+        )
+
+    @pytest.mark.parametrize('form', ['${{VAR:-{}}}', '${{VAR}}{}', '{{{{x}}}}{}', '{{%x%}}{}'])
+    def test_password_after_a_variable_is_reported(self, form):
+        assert self.PW in self._values(form.format(self.PW))
+
+    @pytest.mark.parametrize(
+        'password', ['${VAR}', '${VAR:-}', '${VAR:?missing}', '${env.PW}', '{{vault.pw}}', '$VAR']
+    )
+    def test_variable_alone_is_not(self, password):
+        assert password not in self._values(password)
+
+    def test_word_with_digits_after_a_dollar_sign_is_a_password(self):
+        found = scan_line(
+            1, f'u = "postgres://u:${self.PW.lower()}@h/x"\n', 'a.py', config=Config()
+        )
+        assert len(found) == 1
+
+
+class TestTokensNearTheLineAndBlockLimits:
+    @pytest.mark.parametrize('size', [1500, 3000, 6000])
+    @pytest.mark.parametrize('column', [1000, 2000, 3000, 3500, 3790, 4090])
+    def test_long_jwt_on_a_long_line(self, size, column):
+        rng = random.Random(size + column)
+        body = ''.join(rng.choices(string.ascii_letters + string.digits, k=size))
+        jwt = 'eyJ' + 'hbGciOiJIUzI1NiJ9' + '.eyJ' + body + '.' + body[:43]
+        line = 'x ' * (column // 2) + f'"{jwt}"' + ' y' * 3000 + '\n'
+        assert jwt in [f['full_value'] for f in scan_line(1, line, 'a.js', config=Config())]
+
+    @pytest.mark.parametrize('before_limit', range(1, 40, 3))
+    def test_token_across_the_block_limit(self, tmp_path, before_limit):
+        token = 'gh' + 'p_' + 'aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6'
+        path = tmp_path / 'a.js'
+        path.write_text('const t = `' + 'x ' * 4096 + '`;\n')
+        text = path.read_text()
+        at = text.index('`') + 1 + 8192 - before_limit
+        path.write_text(text[: at - 1] + ' ' + token + ' ' + text[at:])
+        config = Config(no_backup=True)
+        batch_replace_in_file(str(path), scan_file(str(path), config=config), config)
+        assert not any(token[i : i + 8] in path.read_text() for i in range(len(token) - 8))
+
+
+class TestRedactedValuesAreNotReportedAgain:
+    MARK = 'REDACTED_BY_CREDACTOR'
+
+    @pytest.mark.parametrize(
+        ('name', 'line'),
+        [
+            ('.env', 'DB_URL={}@h.example.com/?key={}'),
+            ('.env', 'TELEGRAM_TOKEN=bot{}'),
+            ('a.yml', 'authorization_token: Bearer {}'),
+            ('a.yml', 'auth_token: "token {}"'),
+            ('a.py', 'API_TOKEN = "{}-prod"'),
+            ('a.xml', '<add key="AuthToken" value="id=app;key={}"/>'),
+        ],
+    )
+    def test_plain_text_around_the_mark(self, name, line):
+        text = line.format(self.MARK, self.MARK) + '\n'
+        assert scan_line(1, text, name, config=Config()) == []
+
+    def test_configured_replacement(self):
+        config = Config(custom_replacement='<gone>')
+        assert scan_line(1, 'API_TOKEN = "Bearer-<gone>-prod"\n', 'a.py', config=config) == []
+
+    @pytest.mark.parametrize('rest', ['Falcon' + '2291', 'Vq7mRz4k' + 'Tn9LwXs2'])
+    def test_secret_next_to_the_mark_still_is(self, rest):
+        found = scan_line(1, f'CLIENT_SECRET={rest}:{self.MARK}\n', '.env', config=Config())
+        assert len(found) == 1
+
+    @pytest.mark.parametrize('name', ['a.js', 'a.ts', 'a.jsx', 'a.tsx'])
+    @pytest.mark.parametrize('var', ['password', 'dbPassword', 'secret_key'])
+    def test_env_mode_output_is_clean_and_stable(self, tmp_path, name, var):
+        path = tmp_path / name
+        path.write_text(f'const {var} = "Vq7mRz4k' + 'Tn9LwXs2";\n')
+        config = Config(no_backup=True, replace_mode='env')
+        batch_replace_in_file(str(path), scan_file(str(path), config=config), config)
+        assert 'process.env[' in path.read_text()
+        assert scan_file(str(path), config=config) == []
+
+    def test_second_secret_after_an_env_lookup_is_found(self):
+        line = 'x = { password: process.env["X"], token: "Vq7mRz4k' + 'Tn9LwXs2" }\n'
+        assert len(scan_line(1, line, 'a.js', config=Config())) == 1
+
+    def test_fallback_of_an_env_lookup_is_found(self):
+        secret = 'Vq7mRz4k' + 'Tn9LwXs2'
+        line = f'const password = process.env["X"] || "{secret}";\n'
+        found = scan_line(1, line, 'a.js', config=Config())
+        assert [f['full_value'] for f in found] == [secret]
+
+
+class TestCommentedUrlWithToken:
+    TOKEN = 'shp' + 'at_' + '3165abe410739f074bf1430a1b401443'
+    PW = 'Vq7mRz4k' + 'Tn9LwXs2'
+
+    @pytest.mark.parametrize(('name', 'mark'), [('a.py', '#'), ('a.js', '//'), ('a.sh', '#')])
+    @pytest.mark.parametrize('url', ['https://app:{pw}@h/?key={t}', 'https://{t}:{pw}@h/x'])
+    def test_password_goes_with_the_token(self, tmp_path, name, mark, url):
+        path = tmp_path / name
+        path.write_text(f'{mark} see ' + url.format(pw=self.PW, t=self.TOKEN) + '\n')
+        config = Config(no_backup=True)
+        batch_replace_in_file(str(path), scan_file(str(path), config=config), config)
+        after = path.read_text()
+        assert self.PW not in after and self.TOKEN not in after
+        assert scan_file(str(path), config=config) == []
+
+    @pytest.mark.parametrize('extra', ['', f' key={TOKEN}'])
+    def test_url_without_a_token_in_it_stays_unreported(self, extra):
+        line = f'# see https://app:{self.PW}@h/x{extra}\n'
+        values = [f['full_value'] for f in scan_line(1, line, 'a.py', config=Config())]
+        assert values == ([self.TOKEN] if extra else [])
+
+
+def test_long_run_of_spaces_after_an_ignored_key_header(tmp_path):
+    path = tmp_path / 'a.py'
+    header = '-----BEGIN RSA ' + 'PRIVATE KEY-----'
+    path.write_text(f'k = "{header}"  # credactor:ignore\n{" " * 100_000}!\n')
+    start = time.perf_counter()
+    scan_file(str(path), config=Config())
+    assert time.perf_counter() - start < 2

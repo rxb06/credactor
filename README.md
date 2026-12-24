@@ -98,7 +98,7 @@ credactor --dry-run .
 ======================================================================
 
   FILE: config.py
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line    3  [HIGH]  [variable:db_password]
            db_password = "h8Tq[REDACTED]"
   Line    4  [CRITICAL]  [pattern:AWS access key]
@@ -126,7 +126,10 @@ as `winpty credactor .`.
 
 **3. Check, then clean up the backups.** Each `.bak` still holds the original
 secret, and Credactor never edits your `.gitignore`, so a plain `git add .`
-would stage it.
+would stage it. The backup of a `.env` file (`.env.bak`) is scanned like any
+`.env.*` file: until you delete it or ignore `*.bak`, the next scan reports it.
+A `.bak` file is never rewritten, so the next `--fix-all` leaves it as it is,
+counts the finding as failed and exits 1.
 
 ```bash
 diff config.py.bak config.py         # check what changed
@@ -220,7 +223,7 @@ credactor --from-gitleaks gl.json --fix-all --yes .
 trufflehog filesystem . --no-verification --json > th.json
 credactor --from-trufflehog th.json --fix-all --yes .
 
-betterleaks dir . -f json -r bl.json
+betterleaks dir . -f json -r bl.json   # Betterleaks 1.x
 credactor --from-betterleaks bl.json --fix-all --yes .
 ```
 
@@ -239,7 +242,7 @@ versions are in the
 |---|---|---|
 | AI providers | OpenAI (`sk-proj-…`, `sk-svcacct-…`, `sk-admin-…`), Anthropic (`sk-ant-…`), Hugging Face (`hf_…`, `api_org_…`), Groq (`gsk_…`) | Critical |
 | Source control, CI and registries | GitHub (`ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, `github_pat_`), GitLab (`glpat-`, `gldt-`, `glrt-`, `glft-`, `glsoat-`, `glffct-`, `glimt-`, `glagent-`, `gloas-`, `glcbt-`, `glptt-`), npm (`npm_`), PyPI (`pypi-AgE…`), Atlassian (`ATATT3…`), Docker Hub (`dckr_pat_…`, `dckr_oat_…`) | Critical |
-| Cloud and infrastructure | AWS (`AKIA…`, `ASIA…`, `ABIA…`, `ACCA…`), GCP (`AIza…`), Google OAuth (`GOCSPX-…`), Azure AD (`…Q~…`) and storage (`AccountKey=…`), DigitalOcean (`doo_v1_…`, `dop_v1_…`, `dor_v1_…`), Vercel (`vcp_…`, `vca_…`, `vcr_…`, `vci_…`, `vck_…`), Cloudflare (`cfut_…`, `cfat_…`), Databricks (`dapi…`), Vault (`hvs.…`, `hvb.…`), Terraform Cloud (`….atlasv1.…`) | Critical |
+| Cloud and infrastructure | AWS (`AKIA…`, `ASIA…`, `ABIA…`, `ACCA…`), GCP (`AIza…`), Google OAuth (`GOCSPX-…`), Azure AD (`…Q~…`) and storage (`AccountKey=…`), DigitalOcean (`doo_v1_…`, `dop_v1_…`, `dor_v1_…`), Vercel (`vcp_…`, `vca_…`, `vcr_…`, `vci_…`, `vck_…`), Cloudflare (`cfut_…`, `cfat_…`), Databricks (`dapi…`), Vault (`hvs.…`, `hvb.…`, `hvr.…`), Terraform Cloud (`….atlasv1.…`) | Critical |
 | Messaging and email | Slack (`xoxb-…`, `xoxp-…`, `xoxe-…`, `xoxo-…`, `xoxr-…`, `xapp-…`), Telegram (`…:AA…`), SendGrid (`SG.…`), Twilio (`SK…`, `SK…:secret`, `AC…:secret`) | Critical |
 | Payments and commerce | Stripe live (`sk_live_…`, `rk_live_…`) and webhook (`whsec_…`), Square (`sq0atp-…`, `sq0csp-…`, and `EAAA…` on a line that mentions Square or `Bearer`), Shopify (`shpat_…`, `shpca_…`, `shppa_…`, `shpss_…`) | Critical |
 | Observability and dev tools | Sentry (`sntryu_…`, `sntrys_…`), New Relic (`NRAK-…`, `NRII-…`, `NRJS-…`), Grafana (`glsa_…`, `glc_…`), Postman (`PMAK-…`), Notion (`ntn_…`) | Critical |
@@ -257,15 +260,15 @@ comments and whatever their randomness. Heuristic matches must also look
 random enough, and a bare hex or Base64 value is reported only when it is
 quoted or assigned to a credential-named variable, which spares git SHAs and
 checksums. Placeholders such as `changeme`, environment lookups and template
-references are not flagged.
+references are not flagged. A plain word such as `changeme` as the password in
+a URL (`postgres://admin:changeme@localhost/app`) is flagged.
 
 **Good to know:**
 
 - **Private keys are reported, never rewritten.** Rotate the key and delete the
   block by hand; `--fix-all` counts it as failed.
 - **History is read-only and capped.** `--scan-history` covers the 100 most
-  recent file-changing commits, and warns when the repository has more than
-  100 commits.
+  recent file-changing commits, and warns when there are older ones.
 - **A fixed set of file types** is scanned: 29 code, config and text
   extensions plus `.env.*` and SSH key files (`id_rsa` and friends). JSON needs
   `--scan-json`, and anything else needs `extra_extensions` in
@@ -273,11 +276,17 @@ references are not flagged.
 - **Gitignored files are skipped when walking a directory**, and that usually
   includes a local `.env`. The text report lists them, but `-f json` and
   `-f sarif` say nothing about them. To check one, name it directly:
-  `credactor --dry-run .env`.
-- **Unprefixed keys are matched by variable name only**, for example AWS secret
-  access keys, Datadog keys and Twilio auth tokens (plain hex, UUIDs or
-  unprefixed Base64). Secrets built at runtime and values under 8 characters
-  are out of scope.
+  `credactor --dry-run .env`. Some folders, such as `build`, `dist` and
+  `node_modules`, are also skipped when walking a directory, and no report lists
+  them. `--staged` and `--scan-history` do scan them, and so does naming one as
+  the target.
+- **Most unprefixed keys are matched by variable name only**: AWS secret access
+  keys (unprefixed Base64), UUIDs and unquoted hex. Quoted hex of 32 to 64
+  characters is also reported under other names when it looks random enough, but
+  not under names for checksums and commits such as `sha256` or `git_sha`.
+- **Not every variable name is known**: `DB_PASSWORD` is, `ADMIN_PASSWORD` and
+  `user_password` are not (see the limitations in the manual).
+- **Out of scope:** secrets built at runtime and values under 8 characters. A password in a URL is reported even when it is shorter.
 
 The full rules are in the
 [Manual](https://github.com/rxb06/credactor/blob/main/docs/manual.md#detection--severity),

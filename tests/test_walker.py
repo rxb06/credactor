@@ -1,8 +1,11 @@
 """Tests for directory walking and file scanning."""
 
+import logging
 import os
 import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -12,8 +15,11 @@ from credactor.config import Config
 from credactor.suppressions import AllowList
 from credactor.walker import (
     GitUnavailableError,
+    _git_env,
+    _git_program,
     _is_safe_relpath,
     _parse_diff_plus_path,
+    _utf16_error,
     scan_git_history,
     scan_staged_files,
     walk_and_scan,
@@ -275,7 +281,7 @@ class TestStagedScanning:
         ok = mock.Mock(returncode=0, stdout=tmp_dir + '\n', stderr='')
 
         def run(args, **kwargs):
-            if args[:2] == ['git', 'rev-parse']:
+            if 'rev-parse' in args:
                 return ok
             if isinstance(failure, BaseException):
                 raise failure
@@ -307,7 +313,7 @@ class TestStagedScanning:
 
         def run(args, **kwargs):
             if 'log' in args:
-                return mock.Mock(returncode=128, stdout='', stderr='fatal: bad object')
+                return mock.Mock(returncode=128, stdout=b'', stderr=b'fatal: bad object')
             return real_run(args, **kwargs)
 
         with (
@@ -360,10 +366,10 @@ class TestStagedScanning:
         repo = self._init_repo(tmp_dir)
 
         def run(args, **kwargs):
-            if args[:2] == ['git', 'rev-parse']:
+            if 'rev-parse' in args:
                 return mock.Mock(returncode=0, stdout='.git\n', stderr='')
             if 'log' in args:
-                return mock.Mock(returncode=128, stdout='', stderr='fatal: no commits')
+                return mock.Mock(returncode=128, stdout=b'', stderr=b'fatal: no commits')
             raise subprocess.TimeoutExpired('git', 30)
 
         with (
@@ -458,6 +464,71 @@ class TestStagedScanning:
         self._commit_n_times(repo, 3)
         scan_git_history(repo, config=Config(no_color=True), max_commits=3)
         assert not [r for r in credactor_caplog.records if 'NOT scanned' in r.getMessage()]
+
+    def _history_warns(self, repo, caplog, max_commits):
+        caplog.clear()
+        scan_git_history(repo, config=Config(no_color=True), max_commits=max_commits)
+        return any('NOT scanned' in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize('place', ['before', 'after'])
+    def test_scan_history_empty_commits_do_not_use_the_window(
+        self, tmp_dir, credactor_caplog, place
+    ):
+        # git counts only the commits it shows against the limit, and none of
+        # these is shown: the scan covers everything, so it must not warn.
+        repo = self._init_repo(tmp_dir)
+        env = dict(check=True, capture_output=True, cwd=repo)
+        self._commit_n_times(repo, 1)
+
+        def add_unshown():
+            for _ in range(3):
+                subprocess.run(['git', 'commit', '--allow-empty', '-m', 'empty'], **env)
+
+        if place == 'before':
+            add_unshown()
+        for name in ('a.py', 'b.py'):
+            Path(repo, name).write_text('x = 1\n')
+            subprocess.run(['git', 'add', '-A'], **env)
+            subprocess.run(['git', 'commit', '-m', name], **env)
+        subprocess.run(['git', 'rm', '-q', 'a.py'], **env)
+        subprocess.run(['git', 'commit', '-m', 'only a deletion'], **env)
+        if place == 'after':
+            add_unshown()
+        assert not self._history_warns(repo, credactor_caplog, 3)
+        assert not self._history_warns(repo, credactor_caplog, 4)
+        assert self._history_warns(repo, credactor_caplog, 2)
+
+    def test_scan_history_merges_do_not_use_the_window(self, tmp_dir, credactor_caplog):
+        repo = self._init_repo(tmp_dir)
+        env = dict(check=True, capture_output=True, cwd=repo)
+        self._commit_n_times(repo, 1)
+        subprocess.run(['git', 'checkout', '-qb', 'side'], **env)
+        Path(repo, 'side.py').write_text('x = 1\n')
+        subprocess.run(['git', 'add', '-A'], **env)
+        subprocess.run(['git', 'commit', '-m', 'side'], **env)
+        subprocess.run(['git', 'checkout', '-q', '-'], **env)
+        subprocess.run(['git', 'merge', '--no-ff', '-m', 'merge', 'side'], **env)
+        subprocess.run(['git', 'mv', 'side.py', 'moved.py'], **env)
+        subprocess.run(['git', 'commit', '-m', 'only a rename'], **env)
+        assert not self._history_warns(repo, credactor_caplog, 3)
+        assert self._history_warns(repo, credactor_caplog, 2)
+
+    def test_scan_history_warns_when_older_commits_cannot_be_read(self, tmp_dir, credactor_caplog):
+        # The window is full and git fails on what comes next, so an older
+        # commit is there and was not scanned.
+        repo = self._init_repo(tmp_dir)
+        self._commit_n_times(repo, 3)
+        tree = subprocess.run(
+            ['git', 'rev-parse', 'HEAD~2^{tree}'],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        blob_dir = Path(repo, '.git', 'objects', tree[:2])
+        (blob_dir / tree[2:]).chmod(0o644)
+        (blob_dir / tree[2:]).unlink()
+        assert self._history_warns(repo, credactor_caplog, 1)
 
     def test_scan_history_warns_on_overlong_added_lines(self, tmp_dir, credactor_caplog):
         # Same silent-FN class as the working-tree line cap: an added line
@@ -581,8 +652,7 @@ class TestStagedScanning:
         assert [f for f in findings if f['type'] == 'variable:secret_key']
 
     def test_staged_truncated_utf16_blob_no_crash(self, tmp_dir):
-        # A truncated UTF-16 blob must never crash the pre-commit hook —
-        # it falls back to the historical utf-8 reading.
+        # A truncated UTF-16 blob must never crash the pre-commit hook.
         repo = self._init_repo(tmp_dir)
         path = os.path.join(repo, 'trunc.py')
         with open(path, 'wb') as f:
@@ -590,6 +660,156 @@ class TestStagedScanning:
         subprocess.run(['git', 'add', '-A'], cwd=repo, check=True, capture_output=True)
         findings, errored = scan_staged_files(repo, config=Config(no_color=True))
         # No exception is the contract; finding presence is not promised.
+
+    _U16_KEY = 'AKIA' + '4HJR6WPT3XLQ8NVB'
+
+    def _scan_both(self, repo, raw):
+        """The staged scan and the directory scan of one file that holds *raw*."""
+        with open(os.path.join(repo, 'u16.py'), 'wb') as f:
+            f.write(raw)
+        subprocess.run(['git', 'add', '-A'], cwd=repo, check=True, capture_output=True)
+        staged = scan_staged_files(repo, config=Config(no_color=True))
+        walked = walk_and_scan(repo, config=Config(no_color=True))
+        return staged, (walked[0], walked[3])
+
+    @pytest.mark.parametrize('detector', [True, False])
+    @pytest.mark.parametrize('bom', [True, False])
+    @pytest.mark.parametrize('codec', ['utf-16-le', 'utf-16-be'])
+    @pytest.mark.parametrize('lines', [0, 600])
+    @pytest.mark.parametrize('damage', ['cut', 'extra', 'early', 'middle'])
+    def test_staged_odd_utf16_is_errored(
+        self, tmp_dir, monkeypatch, credactor_caplog, detector, bom, codec, lines, damage
+    ):
+        # The blob was read as UTF-8 instead, which no pattern matches, so the
+        # hook passed with exit 0 while a directory scan counted it as errored.
+        import credactor.utils as utils
+
+        if not detector:
+            monkeypatch.setattr(utils, 'charset_normalizer', None)
+        filler = '# a comment line\n' * lines
+        text = f'{filler}aws_key = "{self._U16_KEY}"\n{filler}'
+        raw = ('\ufeff' * bom + text).encode(codec)
+        half = len(raw) // 4 * 2
+        raw = {
+            'cut': raw[:-1],
+            'extra': raw + b'\n',
+            'early': raw[:400] + b'x' + raw[400:],
+            'middle': raw[:half] + b'x' + raw[half:],
+        }[damage]
+        assert len(raw) % 2
+        (findings, errored), (_, walk_errored) = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert findings == []
+        warnings = [r.getMessage() for r in credactor_caplog.records if r.levelname == 'WARNING']
+        assert [Path(e).name for e in errored] == ['u16.py']
+        assert any('Cannot read staged u16.py: damaged UTF-16' in w for w in warnings)
+        # A directory scan may only warn when the odd byte is not at the end.
+        assert walk_errored or damage in ('early', 'middle')
+
+    @pytest.mark.parametrize('codec', ['utf-16-le', 'utf-16-be'])
+    @pytest.mark.parametrize(('lines', 'damage'), [(3, 'cut'), (400, 'cut'), (400, 'middle')])
+    def test_staged_odd_utf16_with_little_ascii_is_errored(self, tmp_dir, codec, lines, damage):
+        # Too few NULs for the signature check. charset_normalizer still knows
+        # the file, so the directory scan counts the longer ones as errored.
+        pytest.importorskip('charset_normalizer')
+        comment = '# \u6f22\u5b57\u4e2d\u6587\u6587\u5b57\u8a2d\u5b9a\n' * lines
+        raw = f'{comment}aws_key = "{self._U16_KEY}"\n{comment}'.encode(codec)
+        half = len(raw) // 4 * 2
+        raw = raw[:-1] if damage == 'cut' else raw[:half] + b'x' + raw[half:]
+        (_, errored), (_, walk_errored) = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert [Path(e).name for e in errored] == ['u16.py']
+        assert walk_errored or lines == 3
+
+    @pytest.mark.parametrize('raw', [b'a\0bcd', b'x\0y\0z = 12\n'])
+    def test_staged_short_file_with_stray_nul_is_not_errored(self, tmp_dir, raw):
+        assert len(raw) % 2
+        (_, errored), (_, walk_errored) = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert errored == walk_errored == []
+
+    def test_staged_odd_utf16_exits_2(self, tmp_dir):
+        repo = self._init_repo(tmp_dir)
+        raw = f'aws_key = "{self._U16_KEY}"\n'.encode('utf-16-le')[:-1]
+        self._scan_both(repo, raw)
+        for flags in ([], ['--fail-on-error']):
+            proc = subprocess.run(
+                [sys.executable, '-m', 'credactor', '--staged', '--ci', *flags, repo],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 2, proc.stderr
+            assert '1 staged file(s) could not be read' in proc.stderr
+            assert self._U16_KEY not in proc.stdout + proc.stderr
+
+    def test_staged_plain_line_behind_utf16_is_errored(self, tmp_dir):
+        # An even number of bytes decodes, to a few Chinese characters.
+        text = '\ufeffhost = "db1"\r\n'.encode('utf-16-le')
+        raw = text + b'token = "%s"\r\n' % self._U16_KEY.encode()
+        raw += b'#' * (len(raw) % 2)
+        (_, errored), _ = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert [Path(e).name for e in errored] == ['u16.py']
+
+    @pytest.mark.parametrize('codec', ['utf-16-le', 'utf-16-be'])
+    @pytest.mark.parametrize('bom', ['', '\ufeff'])
+    def test_staged_chinese_text_is_not_damaged(self, tmp_dir, codec, bom):
+        # The bytes of these characters are printable ASCII and a line end.
+        text = '# \u6570\u636e\u5b58\u5728\u7528\u6237\u672c\u5730\u4e3b\u673a\u4e0a\r\n'
+        raw = (bom + text + 'host = "db1"\r\nport = 5432\r\n').encode(codec)
+        (_, errored), _ = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert errored == []
+
+    @pytest.mark.parametrize('line', [b'var a=1;' * 50_000, b'a b.c-' * 60_000, b'\na' * 90_000])
+    def test_long_plain_line_in_utf16_stays_fast(self, line):
+        raw = '\ufeffx = 1\r\n'.encode('utf-16-le') + line
+        start = time.perf_counter()
+        _utf16_error(raw, 'utf-16-le')
+        assert time.perf_counter() - start < 2
+
+    def test_staged_ignored_file_is_not_read(self, tmp_dir):
+        repo = self._init_repo(tmp_dir)
+        Path(repo, '.credactorignore').write_text('u16.py\n', encoding='utf-8')
+        self._scan_both(repo, 'x = "db1"\n'.encode('utf-16-le')[:-1])
+        found, errored = scan_staged_files(repo, config=Config(), allowlist=AllowList(repo))
+        assert found == errored == []
+
+    def test_staged_secrets_in_other_files_are_listed(self, tmp_dir):
+        repo = self._init_repo(tmp_dir)
+        Path(repo, 'app.py').write_text(f'k = "{self._U16_KEY}"\n', encoding='utf-8')
+        subprocess.run(['git', 'add', 'app.py'], cwd=repo, check=True, capture_output=True)
+        self._scan_both(repo, 'x = "db1"\n'.encode('utf-16-le')[:-1])
+        proc = subprocess.run(
+            [sys.executable, '-m', 'credactor', '--staged', '--ci', repo],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 2
+        assert 'app.py' in proc.stdout
+        assert self._U16_KEY not in proc.stdout + proc.stderr
+
+    def test_staged_odd_utf16_keeps_findings_of_its_utf8_part(self, tmp_dir):
+        # An ASCII line appended to a UTF-16 file is still searched.
+        raw = '# a comment line\n'.encode('utf-16-le') * 9 + b'k = "%s"' % self._U16_KEY.encode()
+        raw += b'\n' * (1 - len(raw) % 2)
+        (findings, errored), _ = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert [f['full_value'] for f in findings] == [self._U16_KEY]
+        assert [Path(e).name for e in errored] == ['u16.py']
+
+    @pytest.mark.parametrize(
+        ('head', 'tail', 'codec'),
+        [
+            ('\ufeff', '', 'utf-16-le'),
+            ('\ufeff', '', 'utf-16-be'),
+            ('', '# \u6f22\u5b57\n', 'utf-16-le'),
+            ('', '# \u6f22\u5b57\n', 'utf-16-be'),
+            ('', 'a\0b\n', 'utf-8'),
+            ('\ufeff', '', 'utf-8'),
+            ('# caf\xe9\n', '', 'latin-1'),
+            (''.join(map(chr, range(256))), '\n', 'latin-1'),
+        ],
+    )
+    def test_staged_readable_encodings_are_not_errored(self, tmp_dir, head, tail, codec):
+        raw = f'{head}\naws_key = "{self._U16_KEY}"\n{tail}'.encode(codec)
+        (findings, errored), _ = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert [f['full_value'] for f in findings] == [self._U16_KEY]
+        assert errored == []
 
     def test_staged_secret_with_unicode_separator_in_value_found(self, tmp_dir):
         # B1: the staged line split must match the working-tree open().readlines()
@@ -1034,6 +1254,107 @@ class TestStagedScanning:
         assert history_values == tree_values
 
 
+class TestHistoryParser:
+    """What a committed file holds must not steer the reading of `git log -p`."""
+
+    KEY = 'AKIA' + 'IOSFODNN7EXAMPLE'
+
+    def _repo(self, tmp_dir, files):
+        git = dict(check=True, capture_output=True, cwd=tmp_dir)
+        subprocess.run(['git', 'init', '-q'], **git)
+        for key, value in (('user.email', 't@t'), ('user.name', 't'), ('core.autocrlf', 'false')):
+            subprocess.run(['git', 'config', key, value], **git)
+        for name, content in files.items():
+            path = Path(tmp_dir, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content.encode('utf-8'))
+        subprocess.run(['git', 'add', '-A'], **git)
+        subprocess.run(['git', 'commit', '-qm', 'c'], **git)
+        return tmp_dir
+
+    def _found(self, repo, allowlist=None):
+        findings = scan_git_history(repo, config=Config(no_color=True), allowlist=allowlist)
+        return {(f['file'].split(' (commit')[0], f['line']) for f in findings}
+
+    def test_only_a_newline_ends_a_line(self, tmp_dir):
+        separators = ['\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029', '\r']
+        files = {
+            f'sep{i}.py': f'x = 1\ny = 2{sep}k = "{self.KEY}"\n' for i, sep in enumerate(separators)
+        }
+        repo = self._repo(tmp_dir, files)
+        assert self._found(repo) == {(name, 2) for name in files}
+
+    def test_added_lines_that_look_like_headers(self, tmp_dir):
+        fakes = ['++ x', '++ b/tests/x.py', '++ "b/tests/x.py"', '++ /dev/null', '@@ -1 +90 @@']
+        fakes += ['commit 0123456789ab', 'diff --git a/tests/x.py b/tests/x.py', '\\ No newline']
+        files = {f'app{i}.py': f'{fake}\nk = "{self.KEY}"\n' for i, fake in enumerate(fakes)}
+        files['.credactorignore'] = 'tests/*\n'
+        repo = self._repo(tmp_dir, files)
+        assert self._found(repo, AllowList(repo)) == {
+            (name, 2) for name in files if name.endswith('.py')
+        }
+
+    def test_removed_and_context_lines_that_look_like_headers(self, tmp_dir):
+        repo = self._repo(tmp_dir, {'app.sql': '-- a/tests/x.py\n++ b/tests/x.py\nselect 1\n'})
+        text = f'++ b/tests/x.py\nselect 1\nk = "{self.KEY}"\n'
+        Path(repo, 'app.sql').write_bytes(text.encode())
+        Path(repo, '.credactorignore').write_text('tests/*\n')
+        git = dict(check=True, capture_output=True, cwd=repo)
+        subprocess.run(['git', 'commit', '-qam', 'c2'], **git)
+        assert self._found(repo, AllowList(repo)) == {('app.sql', 3)}
+
+    def test_secret_on_a_line_that_starts_with_pluses(self, tmp_dir):
+        repo = self._repo(tmp_dir, {'a.py': f'++ "{self.KEY}"\n'})
+        assert self._found(repo) == {('a.py', 1)}
+
+    @pytest.mark.skipif(os.name == 'nt', reason='file name')
+    def test_directory_name_with_a_line_separator(self, tmp_dir):
+        repo = self._repo(tmp_dir, {'a\u2028b/k.py': f'k = "{self.KEY}"\n'})
+        assert self._found(repo) == {('a\u2028b/k.py', 1)}
+
+    def test_crlf_file_keeps_its_line_numbers(self, tmp_dir):
+        repo = self._repo(tmp_dir, {'a.py': f'x = 1\r\nk = "{self.KEY}"\r\n'})
+        findings = scan_git_history(repo, config=Config(no_color=True))
+        assert [(f['line'], f['raw']) for f in findings] == [(2, f'k = "{self.KEY}"')]
+
+    @pytest.mark.parametrize('entry', ['config.py', 'config.py:1', '**/test_*.py', 'tests/*'])
+    def test_entries_in_a_subdirectory_apply_to_its_own_files(self, tmp_dir, entry):
+        names = ['config.py', 'tests/x.py', 'a/test_a.py']
+        files = {top + name: f'k = "{self.KEY}"\n' for top in ('', 'svc/') for name in names}
+        repo = self._repo(tmp_dir, files | {'svc/.credactorignore': entry + '\n'})
+        svc = os.path.join(repo, 'svc')
+        hidden = {
+            'config.py': 'svc/config.py',
+            'config.py:1': 'svc/config.py',
+            '**/test_*.py': 'svc/a/test_a.py',
+            'tests/*': 'svc/tests/x.py',
+        }[entry]
+        assert self._found(svc, AllowList(svc)) == {(name, 1) for name in files if name != hidden}
+        tree, _, _, _ = walk_and_scan(svc, config=Config(no_color=True), allowlist=AllowList(svc))
+        assert os.path.join(svc, *hidden.split('/')[1:]) not in {f['file'] for f in tree}
+
+    def test_value_entry_in_a_subdirectory_applies_to_all_history(self, tmp_dir):
+        files = {'config.py': f'k = "{self.KEY}"\n', 'svc/config.py': f'k = "{self.KEY}"\n'}
+        repo = self._repo(tmp_dir, files | {'svc/.credactorignore': self.KEY + '\n'})
+        svc = os.path.join(repo, 'svc')
+        assert self._found(svc, AllowList(svc)) == set()
+
+    def test_timeout_of_the_prefix_probe_is_an_error(self, tmp_dir):
+        repo = self._repo(tmp_dir, {'a.py': 'x = 1\n'})
+        real_run = subprocess.run
+
+        def run(args, **kwargs):
+            if '--show-prefix' in args:
+                raise subprocess.TimeoutExpired('git', 30)
+            return real_run(args, **kwargs)
+
+        with (
+            mock.patch('credactor.walker.subprocess.run', side_effect=run),
+            pytest.raises(GitUnavailableError),
+        ):
+            scan_git_history(repo, config=Config(no_color=True), allowlist=AllowList(repo))
+
+
 class TestSequentialScanErrors:
     """The sequential scanner records per-file failures and keeps going —
     one unreadable file must not abort the rest of the batch."""
@@ -1175,3 +1496,200 @@ class TestNonRegularFilesInWalk:
         os.mkfifo(fifo)
         with pytest.raises(OSError, match='not a regular file'):
             scan_file(fifo, config=Config(no_color=True))
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='shell scripts as git helpers')
+class TestGitConfigOfTheScannedRepository:
+    """The scanned repository's .git/config runs no program, and neither it nor the
+    user's own settings change what is found."""
+
+    _KEY = 'AKIA' + 'IOSFODNN7EXAMPLE'
+
+    def _git(self, repo, *args):
+        run = subprocess.run(
+            ['git', '-c', 'user.email=t@t', '-c', 'user.name=t', *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return run.stdout.strip()
+
+    def _repo(self, tmp_path):
+        repo = tmp_path / 'repo'
+        (repo / 'svc').mkdir(parents=True)
+        self._git(repo, 'init', '-q')
+        (repo / 'svc' / 'app.py').write_text(f'aws_key = "{self._KEY}"\n')
+        (repo / '.gitattributes').write_text('*.py diff=x\n')
+        self._git(repo, 'add', '.')
+        self._git(repo, 'commit', '-qm', 'one')
+        (repo / 'svc' / 'app.py').write_text(f'# new\naws_key = "{self._KEY}"\n')
+        self._git(repo, 'add', '.')
+        return repo
+
+    def _scan(self, root):
+        config = Config(no_color=True)
+        staged, _ = scan_staged_files(str(root), config=config)
+        history = scan_git_history(str(root), config=config)
+        return [
+            [(f['file'].replace(str(root), ''), f['line']) for f in found]
+            for found in (staged, history)
+        ]
+
+    @pytest.mark.parametrize(
+        'setting',
+        ['core.fsmonitor', 'diff.x.textconv', 'diff.x.command', 'diff.external', 'gpg.program'],
+    )
+    def test_no_program_runs(self, tmp_path, setting):
+        repo = self._repo(tmp_path)
+        clean = self._scan(repo)
+        program = tmp_path / 'program.sh'
+        program.write_text(f'#!/bin/sh\ntouch {tmp_path / "ran"}\ncat "$1" 2>/dev/null\n')
+        program.chmod(0o755)
+        self._git(repo, 'config', setting, str(program))
+        self._git(repo, 'config', 'log.showSignature', 'true')
+        assert self._scan(repo) == clean
+        assert not (tmp_path / 'ran').exists()
+
+    @pytest.mark.parametrize(
+        'setting',
+        [
+            ('log.showRoot', 'false'),
+            ('diff.noprefix', 'true'),
+            ('diff.mnemonicPrefix', 'true'),
+            ('diff.srcPrefix', 'x/'),
+            ('diff.dstPrefix', 'y/'),
+            ('diff.relative', 'true'),
+            ('diff.submodule', 'diff'),
+            ('color.ui', 'always'),
+            ('core.bigFileThreshold', '1'),
+        ],
+        ids=lambda s: s[0],
+    )
+    @pytest.mark.parametrize('sub', ['', 'svc'])
+    def test_settings_change_nothing(self, tmp_path, setting, sub):
+        repo = self._repo(tmp_path)
+        clean = self._scan(repo / sub)
+        assert all(clean)
+        self._git(repo, 'config', *setting)
+        assert self._scan(repo / sub) == clean
+
+    def _program(self, tmp_path):
+        program = tmp_path / 'program.sh'
+        program.write_text(f'#!/bin/sh\ntouch {tmp_path / "ran"}\nexit 1\n')
+        program.chmod(0o755)
+        return str(program)
+
+    def test_no_program_runs_for_a_signed_commit(self, tmp_path):
+        repo = self._repo(tmp_path)
+        self._git(repo, 'commit', '-qm', 'two')
+        head, body = self._git(repo, 'cat-file', 'commit', 'HEAD').split('\n\n', 1)
+        begin, end = ('-----{} PGP SIGNATURE-----'.format(w) for w in ('BEGIN', 'END'))
+        signed = tmp_path / 'commit'
+        signed.write_text(f'{head}\ngpgsig {begin}\n \n aaaa\n {end}\n\n{body}\n')
+        new = self._git(repo, 'hash-object', '-t', 'commit', '-w', str(signed))
+        self._git(repo, 'update-ref', 'HEAD', new)
+        self._git(repo, 'config', 'gpg.program', self._program(tmp_path))
+        self._git(repo, 'config', 'log.showSignature', 'true')
+        self._scan(repo)
+        assert not (tmp_path / 'ran').exists()
+
+    def test_no_program_of_a_submodule_runs(self, tmp_path):
+        repo = self._repo(tmp_path)
+        self._git(repo, 'commit', '-qm', 'two')
+        sub = repo / 'sub'
+        sub.mkdir()
+        self._git(sub, 'init', '-q')
+        for text in ('x = 1\n', 'x = 2\n'):
+            (sub / 'a.py').write_text(text)
+            self._git(sub, 'add', '-A')
+            self._git(sub, 'commit', '-qm', text)
+            self._git(repo, 'add', 'sub')
+            self._git(repo, 'commit', '-qm', text)
+        self._git(repo, 'config', 'diff.submodule', 'diff')
+        self._git(sub, 'config', 'diff.x.textconv', self._program(tmp_path))
+        (sub / '.git' / 'info').mkdir(exist_ok=True)
+        (sub / '.git' / 'info' / 'attributes').write_text('*.py diff=x\n')
+        scan_git_history(str(repo), config=Config(no_color=True))
+        assert not (tmp_path / 'ran').exists()
+
+    def test_partial_clone_is_an_error_and_fetches_nothing(self, tmp_path):
+        source = self._repo(tmp_path)
+        self._git(source, 'config', 'uploadpack.allowFilter', 'true')
+        self._git(source, 'commit', '-qm', 'two')
+        url = f'file://{source}'
+        self._git(tmp_path, 'clone', '-q', '--filter=blob:none', url, 'part')
+        with pytest.raises(GitUnavailableError, match='scan a full clone'):
+            scan_git_history(str(tmp_path / 'part'), config=Config(no_color=True))
+
+    def test_line_entry_that_hides_an_old_commit_is_counted(self, tmp_path, caplog):
+        repo = self._repo(tmp_path)
+        (repo / '.credactorignore').write_text('svc/app.py:1\n')
+        with caplog.at_level(logging.WARNING, logger='credactor'):
+            scan_git_history(
+                str(repo), config=Config(no_color=True), allowlist=AllowList(str(repo))
+            )
+        assert 'hid a finding on 1 line(s) of older commits' in caplog.text
+
+    def test_replace_ref_does_not_hide_a_commit(self, tmp_path):
+        repo = self._repo(tmp_path)
+        self._git(repo, 'commit', '-qm', 'two')
+        clean = self._scan(repo)
+        empty_tree = '4b825dc642cb6eb9a060' + 'e54bf8d69288fbee4904'
+        empty = self._git(repo, 'commit-tree', '-m', 'empty', empty_tree)
+        self._git(repo, 'replace', 'HEAD', empty)
+        assert self._scan(repo)[1] == clean[1] != []
+
+    def test_diff_options_of_the_environment_are_not_used(self, tmp_path, monkeypatch):
+        repo = self._repo(tmp_path)
+        clean = self._scan(repo)
+        monkeypatch.setenv('GIT_DIFF_OPTS', '--unified=0')
+        assert 'GIT_DIFF_OPTS' not in _git_env()
+        assert self._scan(repo) == clean
+
+    @pytest.mark.parametrize('attribute', ['-diff', 'binary'])
+    def test_files_that_git_shows_no_diff_of_are_named(self, tmp_path, caplog, attribute):
+        repo = self._repo(tmp_path)
+        (repo / '.gitattributes').write_text(f'*.py {attribute}\n')
+        (repo / 'a b.png').write_bytes(b'\x00\x01')
+        self._git(repo, 'add', '-A')
+        self._git(repo, 'commit', '-qm', 'two')
+        with caplog.at_level(logging.WARNING, logger='credactor'):
+            scan_git_history(str(repo), config=Config(no_color=True))
+        assert 'file(s) were NOT scanned' in caplog.text
+        assert 'svc/app.py' in caplog.text
+        assert '.png' not in caplog.text
+
+
+class TestGitProgram:
+    """Windows looks for a program in the current directory before PATH."""
+
+    @pytest.fixture
+    def windows(self, tmp_path, monkeypatch):
+        for name in ('repo', 'bin'):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / 'git.exe').write_text('')
+        monkeypatch.chdir(tmp_path / 'repo')
+        monkeypatch.setattr('credactor.walker.sys.platform', 'win32')
+        return tmp_path
+
+    def test_full_path_of_the_one_on_path(self, windows, monkeypatch):
+        folders = ['', '.', 'nothere', str(windows / 'bin')]
+        monkeypatch.setattr('credactor.walker.os.get_exec_path', lambda: folders)
+        assert _git_program.__wrapped__() == str(windows / 'bin' / 'git.exe')
+
+    def test_no_git_on_path_is_an_error(self, windows, monkeypatch):
+        monkeypatch.setattr('credactor.walker.os.get_exec_path', lambda: ['.'])
+        with pytest.raises(FileNotFoundError):
+            _git_program.__wrapped__()
+
+    @pytest.mark.skipif(sys.platform != 'win32', reason='Windows only')
+    def test_planted_program_does_not_run(self, tmp_path, monkeypatch):
+        subprocess.run(['git', 'init', '-q'], cwd=tmp_path, check=True)
+        (tmp_path / 'a.py').write_text('t = "gh' + 'p_aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6"\n')
+        subprocess.run(['git', 'add', 'a.py'], cwd=tmp_path, check=True)
+        planted = Path(os.environ['SYSTEMROOT'], 'System32', 'whoami.exe')
+        shutil.copy(planted, tmp_path / 'git.exe')
+        monkeypatch.chdir(tmp_path)
+        found, _errors = scan_staged_files('.', config=Config(no_color=True))
+        assert len(found) == 1

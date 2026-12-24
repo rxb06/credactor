@@ -3,6 +3,7 @@
 import random
 import re
 import string
+import time
 
 import pytest
 
@@ -855,7 +856,7 @@ def _changed_rule_samples() -> list[tuple[str, str, str, list[str]]]:
             'gldt-' + 'aB1cD2eF3gH4iJ5kL6mN',
             [
                 'gldt-' + 'aB1cD2eF3gH4iJ5kL6m',  # 19 chars, 1 short
-                'gldt-' + 'a' * 71,  # 71 chars, 1 long
+                'gldt-' + 'a' * 301,  # 301 chars, 1 long
                 'gldt-' + 'aB1cD2eF3gH4iJ5k!6mN',  # invalid char
                 'x' + 'gldt-' + 'aB1cD2eF3gH4iJ5kL6mN',  # glued
             ],
@@ -1120,9 +1121,9 @@ def _vendor_rule_samples() -> dict[str, tuple[str, list[str], list[str]]]:
             'Vault token',
             ['hvs.' + 'aB1cD2eF3gH4iJ5kL6' * 5, 'hvb.' + 'aB1cD2eF3gH4iJ5kL6' * 5],
             [
-                'hvs.' + 'a' * 89,
-                'hvs.' + 'a' * 301,
-                'hvs.' + 'a' * 50 + '!' + 'a' * 40,
+                'hvs.' + 'a' * 23,
+                'hvs.' + 'a' * 401,
+                'hvs.' + 'a' * 20 + '!' + 'a' * 20,
                 'x' + 'hvs.' + 'a' * 90,
             ],
         ),
@@ -1208,7 +1209,7 @@ def _vendor_rule_samples() -> dict[str, tuple[str, list[str], list[str]]]:
             ['whsec_' + 'aB1cD2eF' * 4, 'whsec_' + 'a1b2c3d4' * 8],
             [
                 'whsec_' + 'a' * 31,
-                'whsec_' + 'a' * 65,
+                'whsec_' + 'a' * 89,
                 'whsec_' + 'a' * 16 + '!' + 'a' * 16,
                 'xwhsec_' + 'a' * 32,
             ],
@@ -1543,3 +1544,64 @@ class TestTelegramBotBoundary:
         assert [(f['type'], f['full_value']) for f in findings] == [
             ('pattern:Telegram bot token', token)
         ]
+
+
+class TestTokensWithDots:
+    """Tokens in several dot-separated parts match to their end."""
+
+    _PAYLOAD = 'aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA3bC6dE9fG2h'
+
+    def _whole(self, text):
+        return [m.group() for vp in VALUE_PATTERNS for m in vp.pattern.finditer(text)]
+
+    def test_github_installation_token_with_a_jwt(self):
+        jwt = 'eyJ' + 'hbGciOiJ9' * 4 + '.eyJ' + 'pc3MiOiI3' * 20 + '.' + 'Sg4k_-7Z' * 40
+        token = 'ghs' + '_12345678_' + jwt
+        assert token in self._whole(f'git clone https://x-access-token:{token}@github.com/a/b')
+
+    def test_classic_github_token_leaves_the_full_stop(self):
+        token = 'gh' + 's_' + self._PAYLOAD[:36]
+        assert self._whole(f'the token {token}. Next') == [token]
+
+    @pytest.mark.parametrize('prefix', ['glpat-', 'glrt-', 'glrt-t1_', 'gldt-', 'glptt-'])
+    @pytest.mark.parametrize('size', [27, 43, 200])
+    @pytest.mark.parametrize('tail', ['.01.0a1b2c3d4', '.120a1b2c3', ''])
+    def test_gitlab_token(self, prefix, size, tail):
+        token = prefix[:2] + prefix[2:] + (self._PAYLOAD * 5)[:size] + tail
+        for text in (f'x = "{token}"', f'see {token}. Next'):
+            rule = next(vp for vp in VALUE_PATTERNS if vp.label == 'GitLab token')
+            assert [m.group() for m in rule.pattern.finditer(text)] == [token]
+
+    @pytest.mark.parametrize(('prefix', 'size'), [('hvs.', 24), ('hvb.', 330), ('hvr.', 24)])
+    def test_vault_token_lengths(self, prefix, size):
+        token = prefix + (self._PAYLOAD * 9)[:size]
+        assert token in self._whole(f'VAULT_TOKEN={token}')
+
+
+class TestRegexTimeOnLongLines:
+    def _seconds(self, func, *args):
+        start = time.perf_counter()
+        func(*args)
+        return time.perf_counter() - start
+
+    def test_xml_attributes_on_a_line_of_open_tags(self):
+        line = '<' * 1300 + 'name="a" ' * 420
+        assert self._seconds(lambda: list(xml_attr_finditer(line))) < 1
+
+    @pytest.mark.parametrize(
+        ('line', 'found'),
+        [
+            ('<a key="k1" value="v1"/>', [('k1', 'v1')]),
+            ('<a value="v1" key="k1"/>', [('k1', 'v1')]),
+            (
+                '<a><b name="k1" value="v1"/></a><c key="k2" value="v2"/>',
+                [('k1', 'v1'), ('k2', 'v2')],
+            ),
+            ('<a x="<" key="k1" value="v1"/>', [('k1', 'v1')]),
+            ('<a key="k1" <b key="k2" value="v2"/>', [('k1', 'v2')]),
+            ('<a <a <a key="k1" value="v1"', [('k1', 'v1')]),
+            ('<a> key="k1" value="v1"', []),
+        ],
+    )
+    def test_xml_attributes_found(self, line, found):
+        assert [(k, v) for k, v, _ in xml_attr_finditer(line)] == found

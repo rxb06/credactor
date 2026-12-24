@@ -18,7 +18,7 @@ from ._log import configure as _configure_log
 from ._log import defer_stderr, flush_stderr, logger, set_masker
 from .config import Config, ConfigError, apply_config_file, load_config_file
 from .masking import MASK_MAX_KEEP, MASK_TIERS
-from .redactor import fix_all, interactive_review
+from .redactor import fix_all, interactive_review, is_backup
 from .report import json_report, print_gitignore_skipped, print_report, sarif_report
 from .scanner import scan_file
 from .suppressions import AllowList
@@ -255,8 +255,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         metavar='PATH',
-        help='path to .credactor.toml config file; by default searches current '
-        'directory and up to 5 parent directories',
+        help='path to .credactor.toml config file; by default searches the target '
+        'directory and up to 5 parent directories, not above the root of the '
+        'git repository',
     )
     config_group.add_argument(
         '--scan-json',
@@ -310,7 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
         help='ingest findings from a Betterleaks JSON report file; same rules '
         'as --from-gitleaks: directory target required, FILE is CWD-relative, '
         'finding paths are target-relative, regenerate after redacting. '
-        'Generate with: betterleaks dir . -f json -r report.json',
+        'Generate with Betterleaks 1.x: betterleaks dir . -f json -r report.json',
     )
 
     return parser
@@ -319,6 +320,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     """Console entry point: run the scan and exit (130 on Ctrl-C, 2 on an
     unexpected error)."""
+    # A redirected stdout on Windows has a narrow code page; a name it cannot
+    # hold is escaped instead of ending the run (stderr does so already).
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors='backslashreplace')
     try:
         _main_inner(argv)
     except KeyboardInterrupt:
@@ -643,6 +648,22 @@ def _validate_replacement(config: Config) -> None:
         )
 
 
+def _validate_working_dir(config: Config) -> None:
+    """Exit 2 when a relative path needs a working directory that is gone (a
+    reaped CI workspace). A run that is given absolute paths does not need it.
+    """
+    try:
+        os.getcwd()
+    except OSError as exc:
+        paths = (config.target, config.secure_backup_dir or config.target)
+        if not all(Path(p).is_absolute() for p in paths):
+            _fatal(
+                'the current working directory cannot be used, it may have been deleted: %s. '
+                'Change to another directory, or give absolute paths.',
+                exc,
+            )
+
+
 def _validate_target(target: str) -> Path:
     """Resolve and validate the scan target; exit(2) on protected/home paths.
 
@@ -703,9 +724,10 @@ def _handle_fix_all(
     # With -f json/sarif or redirected stdout the report on stdout must stay
     # clean, so interactive prompts go to stderr instead.
     out = _prompt_stream(config)
-    by_file = group_by_file(findings)
+    planned = [f for f in findings if not is_backup(f['file'])]
+    by_file = group_by_file(planned)
     print(
-        f'\n  --fix-all will modify {len(by_file)} file(s) with {len(findings)} replacement(s).',
+        f'\n  --fix-all will modify {len(by_file)} file(s) with {len(planned)} replacement(s).',
         file=out,
     )
     if not config.no_backup:
@@ -768,6 +790,10 @@ def _collect_findings(
                     len(errored),
                     *errored,
                 )
+                if findings:
+                    # The secrets in the files that could be read.
+                    _activate_log_masker(findings)
+                    _emit_report(findings, target, config)
                 _fatal('Exiting: the staged content could not be checked.')
             return findings, errored, []
         if config.scan_history:
@@ -947,6 +973,7 @@ def _main_inner(argv: list[str] | None = None) -> None:
     _configure_log(verbose=config.verbose)
 
     target = config.target
+    _validate_working_dir(config)
     target_resolved_path = _validate_target(target)
 
     # An explicit --config that doesn't resolve to a file is fatal: silently

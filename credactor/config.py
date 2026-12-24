@@ -4,6 +4,7 @@ Configuration loading from ``.credactor.toml`` files.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -179,20 +180,23 @@ def load_config_file(
             p = p.parent
 
     project_root = _find_project_root(Path(root).resolve())
+    # Without .git the target is the root: its own directory for a single file.
+    scan_dir = Path(root).resolve()
+    if scan_dir.is_file():
+        scan_dir = scan_dir.parent
 
     for candidate in candidates:
         if candidate.is_file():
             _cand = str(candidate.resolve())
-            _scan = str(Path(root).resolve())
 
             if project_root:
                 _root = str(project_root)
                 outside = not is_within_root(_cand, _root)
             else:
-                outside = not is_within_root(_cand, _scan)
+                outside = not is_within_root(_cand, str(scan_dir))
 
             if outside:
-                ref = project_root or root
+                ref = project_root or scan_dir
                 if explicit_path and not ci_mode:
                     # M14: an outside-root config is honoured only when the user
                     # points --config at it explicitly (non-CI). Implicit
@@ -256,10 +260,14 @@ def _parse_toml(path: Path, *, fatal: bool = False) -> TomlData:
             raise ConfigError(f'cannot read config {path}: {exc}') from exc
         logger.warning('Could not read config %s: %s', path, exc)
         return {}
-    except tomllib.TOMLDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
+        # ValueError covers TOMLDecodeError, the UnicodeDecodeError of a file
+        # that is not UTF-8, and a number with more digits than int() takes;
+        # RecursionError is thousands of nested brackets.
+        reason = f'not UTF-8 text ({exc})' if isinstance(exc, UnicodeDecodeError) else str(exc)
         if fatal:
-            raise ConfigError(f'invalid TOML in {path}: {exc}') from exc
-        logger.warning('Invalid TOML in %s: %s', path, exc)
+            raise ConfigError(f'invalid TOML in {path}: {reason}') from exc
+        logger.warning('Invalid TOML in %s: %s', path, reason)
         return {}
 
 
@@ -280,11 +288,17 @@ def _coerce_scalar(
     default: Any,
 ) -> Any:
     """Coerce *raw* via *coerce* and range-check it against *bounds*; warn and
-    return *default* on a type error or out-of-range value."""
+    return *default* on a type error or out-of-range value.
+
+    A value that only converts (a number in quotes, ``true``, a fraction for a
+    whole number) is used, as it always was, with a warning that shows how to
+    write it. A whole float such as ``8.0`` passes for an integer.
+    """
     lo, hi = bounds
     try:
         val = coerce(raw)
-    except (ValueError, TypeError):
+        str(val)  # ValueError above 4,300 digits, which a hex number can have
+    except (ValueError, TypeError, OverflowError):
         logger.warning('%s has invalid type, using default %s', key, default)
         return default
     if not lo <= val <= hi:
@@ -292,6 +306,17 @@ def _coerce_scalar(
             '%s=%s out of valid range (%s-%s), using default %s', key, val, lo, hi, default
         )
         return default
+    if isinstance(raw, bool) or val != raw:
+        # json.dumps writes these three types the way TOML does.
+        logger.warning(
+            '%s = %s is not a %s; it is read as %s. Write it as: %s = %s',
+            key,
+            json.dumps(raw),
+            'whole number' if coerce is int else 'number',
+            val,
+            key,
+            val,
+        )
     return val
 
 

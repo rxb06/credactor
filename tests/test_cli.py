@@ -17,6 +17,7 @@ from unittest import mock
 
 import pytest
 
+import credactor
 from credactor.cli import (
     _config_from_args,
     _emit_report,
@@ -799,6 +800,100 @@ class TestIngestedKeyHeaders:
         assert after == before
 
 
+class TestReportValueReplacement:
+    """What a Gitleaks or Betterleaks row does to the file it names."""
+
+    PASSWORD = 'Kd83hs8' + 'Jw2qPzLm'
+
+    def _fix(self, tmp_path, name, text, rows, *args, scanner='gitleaks'):
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        (repo / name).write_text(text, encoding='utf-8')
+        records = [
+            {'File': name, 'StartLine': line, 'Secret': secret, 'Match': secret, 'RuleID': rule}
+            for line, secret, rule in rows
+        ]
+        if scanner == 'betterleaks':
+            for record in records:
+                record['Attributes'] = {'path': name, 'resource': 'fs.content'}
+        report = tmp_path / 'report.json'
+        report.write_text(json.dumps(records), encoding='utf-8')
+        argv = ['--fix-all', '--yes', '--no-backup', *args, f'--from-{scanner}', str(report)]
+        with pytest.raises(SystemExit) as exc:
+            main([*argv, str(repo)])
+        return exc.value.code, (repo / name).read_text(encoding='utf-8')
+
+    @pytest.mark.parametrize('scanner', ['gitleaks', 'betterleaks'])
+    @pytest.mark.parametrize(
+        ('name', 'line', 'replacement'),
+        [
+            ('main.tf', '  password = "{}"', '${PASSWORD}'),
+            ('vars.hcl', 'admin_password = "{}"', '${HASHICORP_TF_PASSWORD}'),
+        ],
+    )
+    @pytest.mark.parametrize('mode', ['sentinel', 'env'])
+    def test_quotes_in_the_reported_value_stay(
+        self, tmp_path, scanner, name, line, replacement, mode
+    ):
+        text = f'resource "a" "b" {{\n{line.format(self.PASSWORD)}\n}}\n'
+        rows = [(2, f'"{self.PASSWORD}"', 'hashicorp-tf-password')]
+        code, after = self._fix(tmp_path, name, text, rows, '--replace-with', mode, scanner=scanner)
+        expected = 'REDACTED_BY_CREDACTOR' if mode == 'sentinel' else replacement
+        assert (code, after) == (0, text.replace(self.PASSWORD, expected))
+
+    @pytest.mark.parametrize('quote', ["'", '`'])
+    def test_other_quotes_in_the_reported_value_stay(self, tmp_path, quote):
+        text = f'p = {quote}{self.PASSWORD}{quote};\n'
+        rows = [(1, f'{quote}{self.PASSWORD}{quote}', 'generic')]
+        code, after = self._fix(tmp_path, 'a.js', text, rows)
+        assert (code, after) == (0, text.replace(self.PASSWORD, 'REDACTED_BY_CREDACTOR'))
+
+    def test_one_quote_in_the_reported_value_is_part_of_it(self, tmp_path):
+        text = f'password = {self.PASSWORD}"x\n'
+        rows = [(1, f'{self.PASSWORD}"x', 'generic')]
+        code, after = self._fix(tmp_path, 'a.txt', text, rows)
+        assert (code, after) == (0, 'password = REDACTED_BY_CREDACTOR\n')
+
+    COMPOSE = (
+        'services:\n'
+        '  postgres:\n'
+        '    image: postgres:16\n'
+        '  app:\n'
+        '    environment:\n'
+        '      POSTGRES_USER: postgres\n'
+        '      POSTGRES_PASSWORD: postgres\n'
+        '      APP_DB_PASS: "postgres"\n'
+        '      DATABASE_URL: postgres://postgres:postgres@postgres:5432/postgres\n'
+        '    depends_on: [postgres]\n'
+    )
+
+    def test_plain_word_is_replaced_only_as_a_credential(self, tmp_path, capsys):
+        rows = [(9, 'postgres', 'generic-credential-uri')]
+        code, after = self._fix(tmp_path, 'docker-compose.yml', self.COMPOSE, rows)
+        lines = self.COMPOSE.splitlines()
+        lines[6] = '      POSTGRES_PASSWORD: REDACTED_BY_CREDACTOR'
+        lines[7] = '      APP_DB_PASS: "REDACTED_BY_CREDACTOR"'
+        lines[8] = '      DATABASE_URL: REDACTED_BY_CREDACTOR'
+        assert (code, after.splitlines()) == (0, lines)
+        # The lines that still hold the word are named, the word is not.
+        warnings = [ln for ln in capsys.readouterr().err.splitlines() if 'plain word' in ln]
+        assert len(warnings) == 1
+        assert '4 other line(s), which were not changed: 2, 3, 6, 10.' in warnings[0]
+        assert 'postgres' not in warnings[0].split('docker-compose.yml', 1)[1]
+
+    @pytest.mark.parametrize('value', ['postgres1', 'pine-cone', 'postGres'])
+    def test_other_values_are_still_swept_everywhere(self, tmp_path, value):
+        rows = [(1, value, 'generic-api-key')]
+        code, after = self._fix(tmp_path, 'a.txt', f'{value} a\nb {value}\n', rows)
+        assert (code, after) == (0, 'REDACTED_BY_CREDACTOR a\nb REDACTED_BY_CREDACTOR\n')
+
+    def test_word_that_is_also_a_native_finding_is_swept_everywhere(self, tmp_path):
+        word = 'correcthorsebatterystaple'
+        text = f'password = "{word}"\nlogin("{word}")\n'
+        code, after = self._fix(tmp_path, 'a.py', text, [(1, word, 'generic-api-key')])
+        assert (code, after.count(word)) == (0, 0)
+
+
 class TestMalformedReportFieldsCLI:
     """SR-19: a malformed report field neither crashes the run nor hides the
     finding."""
@@ -1373,7 +1468,7 @@ class TestStagedReadFailures:
         real_run = subprocess.run
 
         def run(args, **kwargs):
-            if args[:2] == ['git', 'show']:
+            if 'show' in args:
                 return subprocess.CompletedProcess(args, 128, b'', b'fatal: bad object')
             return real_run(args, **kwargs)
 
@@ -1425,7 +1520,7 @@ class TestStagedEntries:
         real_run = subprocess.run
 
         def run(args, **kwargs):
-            if args[:2] == ['git', 'show'] and args[2].endswith('lib/three.js'):
+            if 'show' in args and args[-1].endswith('lib/three.js'):
                 return subprocess.CompletedProcess(args, 128, b'', b'fatal: bad object')
             return real_run(args, **kwargs)
 
@@ -3660,3 +3755,114 @@ class TestMultilineAllowlistVerboseCli:
         matching_lines = [line for line in captured.err.splitlines() if expected_tail in line]
         assert len(matching_lines) == 1
         assert '[SKIP]' in matching_lines[0]
+
+
+def test_package_exports_finding():
+    assert credactor.Finding.__name__ == 'Finding'
+    with pytest.raises(AttributeError):
+        _ = credactor.nothing
+
+
+class TestRunFromTheScannedFolder:
+    """python -m credactor started inside the repository it scans."""
+
+    _LINE = 'api_key = "Vq7mRz4k' + 'Tn9LwXs2"\n'
+
+    def _run(self, cwd, *args, **env):
+        root = str(Path(credactor.__file__).resolve().parents[1])
+        return subprocess.run(
+            [sys.executable, '-m', 'credactor', *args],
+            cwd=cwd,
+            capture_output=True,
+            env={**os.environ, 'PYTHONPATH': root, **env},
+        )
+
+    @pytest.mark.parametrize('module', ['json', 'typing', 'ast', 'argparse'])
+    def test_module_of_the_scanned_folder_is_not_imported(self, tmp_path, module):
+        (tmp_path / 'a.py').write_text(self._LINE)
+        (tmp_path / f'{module}.py').write_text('open("ran", "w").close()\nraise SystemExit(0)\n')
+        result = self._run(tmp_path, '--ci', '.')
+        assert result.returncode == 1
+        assert not (tmp_path / 'ran').exists()
+
+    @pytest.mark.parametrize('encoding', ['cp1252', 'ascii', 'cp437'])
+    @pytest.mark.parametrize('name', ['a.py', '\u8a2d\u5b9a.py'])
+    def test_narrow_output_encoding(self, tmp_path, encoding, name):
+        (tmp_path / name).write_text(self._LINE)
+        env = {'PYTHONIOENCODING': encoding}
+        report = self._run(tmp_path, '--ci', '.', **env)
+        assert report.returncode == 1
+        assert b'api_key' in report.stdout
+        fixed = self._run(tmp_path, '--fix-all', '--yes', '--no-backup', '.', **env)
+        assert fixed.returncode == 0
+        assert 'REDACTED_BY_CREDACTOR' in (tmp_path / name).read_text()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Windows keeps a directory in use')
+class TestDeletedWorkingDirectory:
+    """A run started in a directory that was removed ends with one error line."""
+
+    _MODULE = ('-m', 'credactor')
+    _SAFE = ('-P', '-m', 'credactor')
+    _MAIN = ('-c', 'from credactor.cli import main; main()')
+
+    def _run(self, tmp_path, form, *args):
+        """Run credactor from a directory that is removed just before it starts."""
+        gone = tmp_path / 'gone'
+        gone.mkdir()
+        start = (
+            'import os, sys; os.chdir(sys.argv[1]); os.rmdir(sys.argv[1]); '
+            'os.execv(sys.executable, [sys.executable, *sys.argv[2:]])'
+        )
+        root = str(Path(credactor.__file__).resolve().parents[1])
+        return subprocess.run(
+            [sys.executable, '-c', start, str(gone), *form, *args],
+            capture_output=True,
+            text=True,
+            env={**os.environ, 'PYTHONPATH': root},
+        )
+
+    @pytest.mark.parametrize('form', [_MODULE, _SAFE, _MAIN], ids=['module', 'safe', 'main'])
+    @pytest.mark.parametrize(
+        'args',
+        [
+            (),
+            ('--ci', '.'),
+            ('--staged', '.'),
+            ('--dry-run', 'src'),
+            ('--ci', '--from-gitleaks', 'x.json', '.'),
+        ],
+    )
+    def test_relative_target_is_one_error_line(self, tmp_path, form, args):
+        result = self._run(tmp_path, form, *args)
+        assert result.returncode == 2
+        assert result.stdout == ''
+        lines = result.stderr.splitlines()
+        assert len(lines) == 1
+        assert lines[0].startswith('[ERROR] the current working directory cannot be used')
+
+    def test_relative_backup_directory_is_one_error_line(self, tmp_path):
+        app = tmp_path / 'app.py'
+        app.write_text(TestRunFromTheScannedFolder._LINE)
+        args = ('--fix-all', '--yes', '--secure-backup-dir', 'bk', str(app))
+        result = self._run(tmp_path, self._MODULE, *args)
+        assert result.returncode == 2
+        assert len(result.stderr.splitlines()) == 1
+        assert app.read_text() == TestRunFromTheScannedFolder._LINE
+
+    @pytest.mark.parametrize('form', [_MODULE, _SAFE, _MAIN], ids=['module', 'safe', 'main'])
+    def test_absolute_target_is_scanned(self, tmp_path, form):
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        (repo / 'app.py').write_text(TestRunFromTheScannedFolder._LINE)
+        result = self._run(tmp_path, form, '--ci', str(repo))
+        assert result.returncode == 1
+        assert 'api_key' in result.stdout
+        assert 'Traceback' not in result.stderr
+
+    @pytest.mark.parametrize('flag', ['--version', '--help'])
+    def test_version_and_help_work(self, tmp_path, flag):
+        result = self._run(tmp_path, self._MODULE, flag)
+        assert result.returncode == 0
+        assert 'credactor' in result.stdout
+        assert result.stderr == ''

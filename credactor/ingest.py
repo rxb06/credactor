@@ -228,6 +228,14 @@ def _is_credential_name(value: str) -> bool:
     )
 
 
+def _unquoted(secret: str) -> str:
+    """*secret* without the one pair of quotes that some rules capture with it
+    (hashicorp-tf-password). Replacing them too would break the file."""
+    if len(secret) > 2 and secret[0] == secret[-1] and secret[0] in '"\'`':
+        return secret[1:-1]
+    return secret
+
+
 def _implausible_secret(secret: str) -> bool:
     return (
         sum(1 for ch in secret if ch.isalnum() or ch == '_') < _MIN_REPORTED_SECRET
@@ -712,6 +720,7 @@ def _parse_gitleaks_record(
         stats['invalid_record'] += 1
         return None
     _reject_redacted_report(secret, scanner_name='Gitleaks', flag='--redact')
+    secret = _unquoted(secret)
 
     # --- File path ---
     # Use SymlinkFile if non-empty, otherwise File
@@ -948,6 +957,7 @@ def _parse_betterleaks_record(
         stats['invalid_record'] += 1
         return None
     _reject_redacted_report(secret, scanner_name='Betterleaks', flag='--redact')
+    secret = _unquoted(secret)
 
     # --- Source metadata ---
     # Attributes is the forward-looking source; File/SymlinkFile/Commit are
@@ -1146,11 +1156,11 @@ def ingest_betterleaks(
         data = []
 
     if not isinstance(data, list):
-        hint = (
-            ' (a SARIF document is a JSON object — pass the JSON report instead)'
-            if isinstance(data, dict)
-            else ''
-        )
+        hint = ''
+        if isinstance(data, dict) and {'findings', 'schema_version'} <= data.keys():
+            hint = ' (this is a Betterleaks 2.x report; only the 1.x format is supported)'
+        elif isinstance(data, dict):
+            hint = ' (a SARIF document is a JSON object, pass the JSON report instead)'
         raise ValueError(
             f'Betterleaks report must be a JSON array at top level '
             f'(got {type(data).__name__}). File: {filepath!r}{hint}'
@@ -1586,6 +1596,7 @@ def deduplicate_findings(
     - A no-commit (working-tree) finding beats a committed finding at the same
       file:line:value — the working-tree one is kept and the committed one is
       dropped.
+    - In both cases the kept finding gets the higher severity of the two.
 
     Expected call order from cli.py: native findings first, then gitleaks,
     then trufflehog, then betterleaks.  First occurrence wins, so priority is
@@ -1614,14 +1625,41 @@ def deduplicate_findings(
     # Pass 2: deduplicate in order; first occurrence wins.
     result: list[Finding] = []
     seen: dict[tuple[str, int, str, str | None], int] = {}
+    covered: list[tuple[BaseKey, Finding]] = []  # committed dups that were dropped
     known: KnownSecrets | None = None  # built on first use (PA-04, SR-07)
+
+    def _raise_severity(survivor: Finding, dropped: Finding) -> None:
+        nonlocal known
+        dropped_sev = dropped.get('severity', 'medium')
+        if SEVERITY_RANK.get(dropped_sev, 1) <= SEVERITY_RANK.get(
+            survivor.get('severity', 'medium'), 1
+        ):
+            return
+        if known is None:
+            known = name_secrets(
+                (x['full_value'] for x in findings),
+                hidden_values(findings),
+            )
+        logger.info(
+            'Dedup raised severity %s -> %s at %s:%s (kept %s, merged %s).',
+            survivor.get('severity'),
+            dropped_sev,
+            known.redact(survivor.get('file', '')),
+            survivor.get('line'),
+            known.redact(survivor.get('type', '')),
+            known.redact(dropped.get('type', '')),
+        )
+        survivor['severity'] = dropped_sev
 
     for f in findings:
         base = _base(f)
-        commit = f.get('commit')
+        commit = f.get('commit') or None
 
         if commit and base in no_commit_bases:
-            # A working-tree finding covers this committed dup — skip.
+            # A working-tree finding covers this committed dup: skip. That
+            # finding can come later in the list, so its severity is raised
+            # after the loop.
+            covered.append((base, f))
             continue
 
         key = (*base, commit)  # None for working-tree, hash for history
@@ -1632,6 +1670,13 @@ def deduplicate_findings(
             # TruffleHog Verified duplicate may carry 'critical'; merge to the
             # higher severity so the escalation is honoured (count unchanged).
             survivor = result[seen[key]]
+            if survivor.get('refuse_reason') and not f.get('refuse_reason'):
+                # The scan refused to rewrite the value by its look alone, and a report
+                # names it. Keep both: this one is replaced, the other still stands
+                # for the rest of its block.
+                seen[key] = len(result)
+                result.append(f)
+                continue
             if survivor.get('no_sweep') and not f.get('no_sweep'):
                 # The survivor is a part cut out of a URL, and this finding
                 # (native or from an external report) names the same value on
@@ -1661,28 +1706,13 @@ def deduplicate_findings(
                     )
                 result[seen[key]] = merged
                 continue
-            dropped_sev = f.get('severity', 'medium')
-            if SEVERITY_RANK.get(dropped_sev, 1) > SEVERITY_RANK.get(
-                survivor.get('severity', 'medium'), 1
-            ):
-                if known is None:
-                    known = name_secrets(
-                        (x['full_value'] for x in findings),
-                        hidden_values(findings),
-                    )
-                logger.info(
-                    'Dedup raised severity %s -> %s at %s:%s (kept %s, merged %s).',
-                    survivor.get('severity'),
-                    dropped_sev,
-                    known.redact(survivor.get('file', '')),
-                    survivor.get('line'),
-                    known.redact(survivor.get('type', '')),
-                    known.redact(f.get('type', '')),
-                )
-                survivor['severity'] = dropped_sev
+            _raise_severity(survivor, f)
             continue
         seen[key] = len(result)
         result.append(f)
+
+    for base, f in covered:
+        _raise_severity(result[seen[(*base, None)]], f)
 
     removed = len(findings) - len(result)
     if removed:

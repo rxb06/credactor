@@ -239,14 +239,36 @@ _SLACK_RE = re.compile(
     r'|\bxox[eor]-\d[0-9A-Za-z-]{9,}\b'
     r'|\bxapp-\d-[A-Z0-9]{1,32}-\d{1,32}-[a-z0-9]{1,128}\b'
 )
-_GITHUB_RE = re.compile(r'\b(?:ghp_|gho_|ghs_|ghu_|ghr_|github_pat_)[0-9A-Za-z_]{16,}\b')
+_GITHUB_RE = re.compile(
+    # Installation tokens since 2026: ghs_<app id>_<JWT>, with two dots.
+    r'\bghs_\d+_eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+'
+    r'|\b(?:ghp_|gho_|ghs_|ghu_|ghr_|github_pat_)[0-9A-Za-z_]{16,}\b'
+)
+# Newer GitLab tokens end in a dot, two characters of version and nine of checksum.
+_GITLAB_TAIL = r'(?:(?:\.[0-9a-z]{2})?\.[0-9a-z]{9}(?![0-9A-Za-z_-]))?'
 _GITLAB_RE = re.compile(
-    r'\bglpat-[0-9A-Za-z_-]{20,}\b'
-    rf'|\b(?:gldt|glrt|glft|glsoat|glffct|glimt|glagent|gloas|glcbt|glptt)-[0-9A-Za-z_-]{{20,70}}{_END}'
+    rf'\bglpat-[0-9A-Za-z_-]{{20,}}\b{_GITLAB_TAIL}'
+    r'|\b(?:gldt|glrt|glft|glsoat|glffct|glimt|glagent|gloas|glcbt|glptt)'
+    rf'-[0-9A-Za-z_-]{{20,300}}{_END}{_GITLAB_TAIL}'
 )
 _NPM_RE = re.compile(r'\bnpm_[0-9a-zA-Z]{36}\b')
 _PYPI_RE = re.compile(
     rf'\bpypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[0-9A-Za-z_-]{{16,}}(?:\.[0-9A-Za-z_-]+)*{_END}'
+)
+
+# host:8080/path is a port and a path, not a password, when the path runs into a
+# query, a fragment or '@scope' (host:8080/path?email=a@b and host:443/@scope).
+# It is one all the same when that query has an '@' and a value under a credential
+# name (jdbc:mysql://host:3306/db?password=p@ss), unless the value is a variable or
+# a format field. The query ends where a joined URL starts. Bounded like the runs
+# below.
+_PORT_AND_PATH = (
+    r'\d{1,5}/(?:@|'
+    r'(?!(?=(?:[^@\s:]|:(?!//)){0,256}@)'
+    r'(?:[^\s:]|:(?!//)){0,256}(?i:(?<!com)(?<!by)pass(?:word|phrase|wd|code)?|pwd|secret|token|'
+    r'(?:api|access|private|secret|auth|consumer|encryption|signing|ssl)[_-]?key)='
+    r'(?!\$[A-Z_{(]|[{<]|%\()[^&;#\s]{8})'
+    r'[^@\s]{0,256}[?#])'
 )
 
 # #17 – Connection strings with embedded credentials (scheme://user:pass@host)
@@ -255,10 +277,9 @@ _CONN_START = (
     # the host/path/query tail stays unbounded so long URLs match whole. The
     # user name may be empty (redis://:pw@host) and cannot hold '/'. The
     # password can, since generated passwords often do, and may even start with
-    # digits followed by '/' unless that path runs into a query, fragment, or
-    # '@scope' (host:8080/path?email=a@b and host:443/@scope are not credentials).
+    # digits followed by '/', see _PORT_AND_PATH.
     r'[a-zA-Z][a-zA-Z0-9+.-]{0,30}://[^:@/\s]{0,256}:'
-    r'(?!\d{1,5}/(?:[^@\s]*[?#]|@))[^@\s]{1,256}@'
+    rf'(?!{_PORT_AND_PATH})[^@\s]{{1,256}}@'
 )
 _CONN_STRING_RE = re.compile(_CONN_START + r'[^\s"\']{3,}')
 # Its start alone, to look for the next URL without reading to the end each time.
@@ -267,16 +288,17 @@ _CONN_START_RE = re.compile(_CONN_START)
 # password written with a raw '@' runs to the last '@' before the path.
 _CONN_USERINFO_RE = re.compile(
     r'://(?P<userinfo>[^:@/\s]{0,256}:'
-    r'(?P<password>(?!\d{1,5}/(?:[^@\s]*[?#]|@))[^@\s]{1,256}'
+    rf'(?P<password>(?!{_PORT_AND_PATH})[^@\s]{{1,256}}'
     r'(?:@[^@/?#\s"\'`]{0,256}(?=@))*))@'
 )
-# What can stand between two URLs written without a space, at the end of the
-# first one.
-_URL_JOIN_RE = re.compile(r'(?:[,;|\\]|\)\(|<br ?/?>)+\Z')
+# A 'password' that is a port, a path and the start of a query, see _PORT_AND_PATH.
+_PORT_AND_QUERY_RE = re.compile(r'\d{1,5}/[^?#]*[?#]')
 # A key=value query or fragment parameter of a connection-string URL. The value
 # stops at a backslash or bracket, which a URL would carry percent-encoded.
+# A bracket or a '>' belongs to the value when a letter or digit follows it.
 _URL_PARAM_RE = re.compile(
-    r'[?&;#](?P<key>[A-Za-z0-9_.-]{1,64})=(?P<value>[^&;#\s"\'`<>()\\\[\]{}]+)'
+    r'[?&;#](?P<key>[A-Za-z0-9_.-]{1,64})='
+    r'(?P<value>(?:[^&;#\s"\'`<>()\\\[\]{}]|(?<!=)[()\[\]>](?=[A-Za-z0-9]))+)'
 )
 
 # #18 – PEM private key header. T29d: PKCS#8 ENCRYPTED and PGP armoured keys too.
@@ -303,7 +325,7 @@ _AZURE_STORAGE_RE = re.compile(r'(?<=AccountKey=)[A-Za-z0-9+/]{86}==')
 _VERCEL_RE = re.compile(rf'\bvc[parik]_[A-Za-z0-9_-]{{56}}{_END}')
 _CLOUDFLARE_RE = re.compile(r'\bcf[ua]t_[A-Za-z0-9]{40}[a-f0-9]{8}\b')
 _DATABRICKS_RE = re.compile(r'\bdapi[a-f0-9]{32}(?:-\d)?\b')
-_VAULT_RE = re.compile(rf'\bhv[sb]\.[A-Za-z0-9_-]{{90,300}}{_END}')
+_VAULT_RE = re.compile(rf'\bhv[sbr]\.[A-Za-z0-9_-]{{24,400}}{_END}')
 _TERRAFORM_CLOUD_RE = re.compile(
     r'\b[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{60,}(?:\.[A-Za-z0-9_=-]+)*(?![A-Za-z0-9_=-])'
 )
@@ -340,7 +362,7 @@ _TWILIO_RE = re.compile(
     rf'\bSK[0-9a-f]{{32}}(?::[A-Za-z0-9_-]+)?{_END}'
     rf'|\bAC[0-9a-f]{{32}}:[0-9a-fA-F]{{32,}}{_END}'
 )
-_STRIPE_WEBHOOK_RE = re.compile(r'\bwhsec_[A-Za-z0-9]{32,64}\b')
+_STRIPE_WEBHOOK_RE = re.compile(r'\bwhsec_[A-Za-z0-9+/]{32,88}={0,2}(?![A-Za-z0-9+/=_])')
 _SQUARE_RE = re.compile(rf'\b(?:sq0atp|sq0csp)-[A-Za-z0-9_-]{{22,43}}{_END}')
 # EAAA is a weak prefix: base64 of zero-padded binary data (fonts) often
 # contains it, so this row also needs the line to mention Square or Bearer,
@@ -524,7 +546,7 @@ VALUE_PATTERNS: list[ValuePattern] = [
         'Vault token',
         0.0,
         'critical',
-        keywords=('hvs.', 'hvb.'),
+        keywords=('hvs.', 'hvb.', 'hvr.'),
         env_name='VAULT_TOKEN',
     ),
     ValuePattern(
@@ -702,7 +724,7 @@ ASSIGNMENT_RE = re.compile(
             (?P<val_q>(?:(?!(?P=q)).)+)  # value: everything up to matching quote
             (?P=q)                     # closing quote
         |
-            `?                         # unclosed multiline backtick opening
+            `{0,3}                     # unclosed multiline or doubled backtick opening
             (?P<val_u>
                 \$\{[A-Za-z_][A-Za-z0-9_]*\}   # complete ${POSIX_NAME}: keep the
                                                # closing brace so the safe-value
@@ -742,7 +764,16 @@ def xml_attr_finditer(line: str) -> Iterator[tuple[str, str, tuple[int, int]]]:
         return
     seen = set()
     for pattern in (_XML_KEY_FIRST, _XML_VAL_FIRST):
-        for m in pattern.finditer(line):
+        # Try one '<' per run of text without a '>': a later '<' of the same run
+        # can only match where the first one does, and trying them all is cubic.
+        pos = line.find('<')
+        while pos >= 0:
+            m = pattern.match(line, pos)
+            if m is None:
+                gt = line.find('>', pos)
+                pos = line.find('<', gt) if gt >= 0 else -1
+                continue
+            pos = line.find('<', m.end())
             key, val = m.group('xml_key'), m.group('xml_val')
             if (key, val) not in seen:
                 seen.add((key, val))

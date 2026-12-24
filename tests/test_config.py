@@ -4,6 +4,7 @@ import os
 
 import pytest
 
+from credactor.cli import main
 from credactor.config import (
     ENTROPY_DEFAULT,
     Config,
@@ -195,6 +196,61 @@ class TestLoadConfigFile:
         assert result == {}
         assert 'invalid toml' in credactor_caplog.text.lower()
 
+    # Files that tomllib refuses with something other than a TOMLDecodeError.
+    _NOT_TOML = pytest.mark.parametrize(
+        'data',
+        [
+            b'# caf\xe9\nmin_value_length = 150\n',
+            b'skip_dirs = ["caf\xe9"]\n',
+            'min_value_length = 150\n'.encode('utf-16'),
+            b'min_value_length = 150\n\x00',
+            b'min_value_length = ' + b'9' * 5000 + b'\n',
+            b'skip_dirs = ' + b'[' * 100_000,
+        ],
+        ids=['latin-1 comment', 'latin-1 value', 'utf-16', 'null byte', 'long number', 'nested'],
+    )
+
+    @_NOT_TOML
+    @pytest.mark.parametrize('ci_mode', [False, True])
+    def test_unreadable_text_acts_like_invalid_toml(
+        self, tmp_path, credactor_caplog, data, ci_mode
+    ):
+        config = tmp_path / '.credactor.toml'
+        config.write_bytes(data)
+        assert load_config_file(str(tmp_path), ci_mode=ci_mode) == {}
+        assert [r.levelname for r in credactor_caplog.records] == ['WARNING']
+        assert f'Invalid TOML in {config.resolve()}' in credactor_caplog.text
+        with pytest.raises(ConfigError, match='invalid TOML in '):
+            load_config_file(str(tmp_path), explicit_path=str(config), ci_mode=ci_mode)
+
+    @_NOT_TOML
+    def test_unreadable_text_through_the_cli(self, tmp_path, capsys, data):
+        (tmp_path / 'a.py').write_text('password = "Vq7mRz4k' + 'Tn9LwXs2"\n')
+        config = tmp_path / '.credactor.toml'
+        config.write_bytes(data)
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', str(tmp_path)])
+        out = capsys.readouterr()
+        assert exc.value.code == 1  # the finding, with default settings
+        assert '[WARN] Invalid TOML in ' in out.err
+        assert 'Traceback' not in out.err
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '--config', str(config), str(tmp_path)])
+        out = capsys.readouterr()
+        assert exc.value.code == 2
+        assert out.err.startswith('[ERROR] invalid TOML in ')
+        assert len(out.err.splitlines()) == 1
+
+    def test_message_names_the_encoding(self, tmp_path, credactor_caplog):
+        (tmp_path / '.credactor.toml').write_bytes(b'# caf\xe9\n')
+        load_config_file(str(tmp_path))
+        assert 'not UTF-8 text' in credactor_caplog.text
+
+    def test_directory_named_like_the_config_is_passed_over(self, tmp_path, credactor_caplog):
+        (tmp_path / '.credactor.toml').mkdir()
+        assert load_config_file(str(tmp_path)) == {}
+        assert credactor_caplog.records == []
+
     def test_load_config_ingest_section(self, tmp_dir):
         config_path = os.path.join(tmp_dir, '.credactor.toml')
         with open(config_path, 'w') as f:
@@ -252,6 +308,62 @@ class TestApplyConfigFile:
             'min_value_length' in r.message and 'out of valid range' in r.message
             for r in credactor_caplog.records
         )
+
+    @pytest.mark.parametrize(
+        ('key', 'raw', 'value', 'written', 'advice'),
+        [
+            ('min_value_length', '150', 150, '"150"', 'min_value_length = 150'),
+            ('min_value_length', 150.7, 150, '150.7', 'min_value_length = 150'),
+            ('min_value_length', True, 1, 'true', 'min_value_length = 1'),
+            ('entropy_threshold', '2.0', 2.0, '"2.0"', 'entropy_threshold = 2.0'),
+            ('entropy_threshold', True, 1.0, 'true', 'entropy_threshold = 1.0'),
+            ('entropy_threshold', False, 0.0, 'false', 'entropy_threshold = 0.0'),
+        ],
+    )
+    def test_converted_number_is_used_with_a_warning(
+        self, credactor_caplog, key, raw, value, written, advice
+    ):
+        c = Config()
+        apply_config_file(c, {key: raw})
+        assert getattr(c, key) == value
+        messages = [r.getMessage() for r in credactor_caplog.records]
+        assert len(messages) == 1
+        assert f'{key} = {written} ' in messages[0]
+        assert messages[0].endswith(f'Write it as: {advice}')
+
+    @pytest.mark.parametrize(
+        ('key', 'raw'),
+        [
+            ('min_value_length', 150),
+            ('min_value_length', 8.0),
+            ('entropy_threshold', 2.5),
+            ('entropy_threshold', 3),
+        ],
+    )
+    def test_plain_number_gives_no_warning(self, credactor_caplog, key, raw):
+        c = Config()
+        apply_config_file(c, {key: raw})
+        assert getattr(c, key) == raw
+        assert credactor_caplog.records == []
+
+    @pytest.mark.parametrize(
+        ('key', 'raw'),
+        [
+            ('min_value_length', '9999'),
+            ('min_value_length', float('inf')),
+            ('min_value_length', float('nan')),
+            ('entropy_threshold', float('inf')),
+            pytest.param('entropy_threshold', 10**400, id='entropy_threshold-huge'),
+            # A hex number has no digit limit when read, only when printed.
+            pytest.param('min_value_length', 16**5000, id='min_value_length-huge'),
+        ],
+    )
+    def test_unusable_number_uses_default_with_one_warning(self, credactor_caplog, key, raw):
+        c = Config()
+        apply_config_file(c, {key: raw})
+        assert getattr(c, key) == getattr(Config(), key)
+        assert len(credactor_caplog.records) == 1
+        assert 'using default' in credactor_caplog.text
 
     def test_apply_skip_dirs(self):
         c = Config()

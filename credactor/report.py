@@ -118,18 +118,23 @@ def print_report(
         print(_c(f'  FILE: {shown_rel}', 'bold', use_color=color), file=stream)
         if shown_rel != sanitize_for_display(rel):
             print(f'  Note: {_NAME_NOTE}.', file=stream)
-        print(f'  {"─" * 60}', file=stream)
+        print(f'  {"-" * 60}', file=stream)
+        unsafe = short.get(filepath, set())
+        holds: dict[str, bool] = {}  # by line text: findings on one line share it
         for finding in file_findings:
             severity = finding['severity']
+            line_text = finding['raw']
+            if line_text not in holds:
+                holds[line_text] = _holds_short(line_text, unsafe)
             sev_color = _SEVERITY_COLOR.get(severity, 'dim')
 
             # #2/#29: mask the credentials in the raw line display.
             safe_raw = _mask_in_line(
-                finding['raw'],
+                line_text,
                 finding['full_value'],
                 masker,
                 hidden=hidden_idx,
-                unsafe=short.get(filepath, set()),
+                unsafe=holds[line_text],
             )
             safe_type = masker.show_name(finding['type'])
             sev_label = _c(f'[{severity.upper()}]', sev_color, use_color=color)
@@ -178,7 +183,7 @@ def _mask_in_line(
     masker: OutputMasker,
     *,
     hidden: _Hidden | Iterable[str] = (),
-    unsafe: set[str] | frozenset[str] = frozenset(),
+    unsafe: bool = False,
 ) -> str:
     """Return the raw line with every known value masked, safe to display and
     cut to ``_RAW_DISPLAY`` characters after masking.
@@ -190,13 +195,9 @@ def _mask_in_line(
     show only the masked value rather than the raw line, so a credential is
     never emitted unmasked. The same holds for a value too short for
     ``KnownSecrets`` to mask inside other text, and for a line that holds a
-    short *unsafe* value (a hidden one the masker cannot find in text).
+    short hidden value the masker cannot find in text (*unsafe*).
     """
-    if (
-        len(full_value) >= KNOWN_MIN_LEN
-        and full_value in raw_line
-        and not _holds_short(raw_line, unsafe)
-    ):
+    if len(full_value) >= KNOWN_MIN_LEN and full_value in raw_line and not unsafe:
         return masker.show_line(raw_line, limit=_RAW_DISPLAY)
     return sanitize_for_display(mask_value(full_value, hidden))
 

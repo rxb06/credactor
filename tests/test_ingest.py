@@ -6,6 +6,7 @@ Target: ~23 tests for the Gitleaks ingestion path.
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ from unittest import mock
 
 import pytest
 
+from credactor.cli import main
 from credactor.ingest import (
     _BETTERLEAKS_VALIDATION_SEVERITY,
     _GITLEAKS_SEVERITY,
@@ -1320,6 +1322,96 @@ class TestA12DedupCommitAwareness:
         result = deduplicate_findings([gl, th])
         assert len(result) == 1
         assert result[0]['type'] == 'external:gitleaks:aws-access-token'
+
+
+class TestSeverityOfCommittedDuplicate:
+    """A report record with a commit id that is merged into a finding without
+    one still raises the severity of that finding."""
+
+    _SECRET = 'Vq7mRz4k' + 'Tn9LwXs2'
+    _SHA = '3f2a9c' * 6 + 'beef'
+
+    @staticmethod
+    def _raised(records) -> list[str]:
+        return [r.getMessage() for r in records if 'Dedup raised severity' in r.getMessage()]
+
+    @pytest.mark.parametrize('order', list(itertools.permutations(range(4))))
+    def test_raised_in_every_order(self, order, credactor_caplog):
+        findings = [
+            _make_finding(ftype='variable:password', severity='high'),
+            _make_finding(ftype='external:gitleaks:generic', severity='medium'),
+            _make_finding(ftype='external:trufflehog:AWS', commit='abc123def456'),
+            _make_finding(ftype='external:betterleaks:aws', commit='deadbeef1234'),
+        ]
+        ordered = [findings[i] for i in order]
+        kept_type = next(f['type'] for f in ordered if 'commit' not in f)
+        with credactor_caplog.at_level(logging.INFO, logger='credactor'):
+            result = deduplicate_findings(ordered)
+        assert [(f['type'], f['severity']) for f in result] == [(kept_type, 'critical')]
+        assert 'commit' not in result[0]
+        assert '-> critical' in self._raised(credactor_caplog.records)[-1]
+        assert 'Deduplicated 3 finding(s).' in credactor_caplog.text
+
+    def test_not_lowered_and_nothing_logged(self, credactor_caplog):
+        native = _make_finding(ftype='variable:password', severity='high')
+        old = _make_finding(severity='low', commit='abc123def456')
+        with credactor_caplog.at_level(logging.INFO, logger='credactor'):
+            result = deduplicate_findings([old, native])
+        assert [f['severity'] for f in result] == ['high']
+        assert self._raised(credactor_caplog.records) == []
+
+    def test_other_line_or_value_is_not_raised(self):
+        native = _make_finding(ftype='variable:password', severity='high')
+        line = _make_finding(line=11, commit='abc123def456')
+        value = _make_finding(full_value='another-value', commit='abc123def456')
+        result = deduplicate_findings([native, line, value])
+        assert [f['severity'] for f in result] == ['high', 'critical', 'critical']
+
+    def test_refused_finding_is_kept_and_raised(self):
+        native = _make_finding(ftype='variable:password', severity='high')
+        native['refuse_reason'] = 'part of a longer block'
+        result = deduplicate_findings([native, _make_finding(commit='abc123def456')])
+        assert len(result) == 1
+        assert result[0]['refuse_reason'] == 'part of a longer block'
+        assert result[0]['severity'] == 'critical'
+
+    @pytest.mark.parametrize('scanner', ['trufflehog', 'betterleaks'])
+    @pytest.mark.parametrize('commit', [True, False])
+    def test_verified_record_through_the_cli(self, tmp_path, capsys, scanner, commit):
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        (repo / 'app.py').write_text(f'password = "{self._SECRET}"\n', encoding='utf-8')
+        if scanner == 'trufflehog':
+            where = {'file': 'app.py', 'line': 1}
+            data = {'Git': {**where, 'commit': self._SHA}} if commit else {'Filesystem': where}
+            record = {
+                'DetectorName': 'Generic',
+                'Verified': True,
+                'Raw': self._SECRET,
+                'SourceMetadata': {'Data': data},
+            }
+            text = json.dumps(record) + '\n'
+        else:
+            attributes = {'path': 'app.py', 'git.sha': self._SHA if commit else ''}
+            record = {
+                'RuleID': 'generic-api-key',
+                'StartLine': 1,
+                'EndLine': 1,
+                'Match': self._SECRET,
+                'Secret': self._SECRET,
+                'ValidationStatus': 'valid',
+                'Attributes': attributes,
+            }
+            text = json.dumps([record])
+        report = tmp_path / 'report.json'
+        report.write_text(text, encoding='utf-8')
+        with pytest.raises(SystemExit) as exc:
+            main(['--ci', '-v', '-f', 'json', f'--from-{scanner}', str(report), str(repo)])
+        assert exc.value.code == 1
+        out = capsys.readouterr()
+        found = json.loads(out.out)['findings']
+        assert [(f['type'], f['severity']) for f in found] == [('variable:password', 'critical')]
+        assert out.err.count('Dedup raised severity high -> critical') == 1
 
 
 class TestA13SelfReferentialReport:
@@ -4514,3 +4606,11 @@ class TestExternalDuplicateOfUrlPasswordIsSwept:
         assert unresolved == 0
         assert pw not in app.read_text(encoding='utf-8')
         assert pw[:4] not in out.out + out.err
+
+
+def test_betterleaks_2_report_names_the_version(tmp_path):
+    target, _ = _make_bl_target(tmp_path)
+    report = tmp_path / 'bl2.json'
+    report.write_text(json.dumps({'schema_version': '1', 'findings': []}), encoding='utf-8')
+    with pytest.raises(ValueError, match=r'2\.x report'):
+        ingest_betterleaks(str(report), str(target))

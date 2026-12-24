@@ -17,8 +17,8 @@ Credactor is a static analysis tool that uses regex patterns and entropy heurist
 ### Detection
 
 - **Regex-based.** Credactor matches known patterns (AWS keys, GitHub tokens, JWTs, etc.) and heuristics (entropy, variable names). Novel or obfuscated credential formats will be missed.
-- **Recognised file types only.** Credactor scans a fixed set of source/config extensions (`.py`, `.js`, `.env`, `.yaml`, `.toml`, `.txt`, …), **not every file**. Binaries, images, archives, encrypted blobs, and text files of unrecognised types (e.g. `.md`, custom extensions) are skipped **during directory scans** unless added via `extra_extensions` in `.credactor.toml` (a file named explicitly as the scan target is always scanned, whatever its extension). General-purpose scanners that read every file will catch secrets in types Credactor skips.
-- **No cross-file tracking.** A credential split across two files (e.g. key in one, secret in another) is not detected.
+- **Recognised file types only.** Credactor scans a fixed set of source/config extensions (`.py`, `.js`, `.env`, `.yaml`, `.toml`, `.txt`, …), **not every file**. Binaries, images, archives, encrypted blobs, and text files of unrecognised types (e.g. `.md`, custom extensions) are skipped **during directory scans** unless added via `extra_extensions` in `.credactor.toml` (a file named explicitly as the scan target is scanned whatever its extension, up to 50 MB). General-purpose scanners that read every file will catch secrets in types Credactor skips.
+- **No cross-file tracking.** Each file is scanned on its own. A key in one file and its secret in another are two separate findings, and a value that code joins from parts in two files is not put together.
 - **Entropy thresholds are tunable, not perfect.** Lowering them catches more but increases false positives. The defaults balance precision and recall for common codebases.
 - **No semantic analysis.** The tool does not understand code execution flow. A credential constructed at runtime from multiple variables will not be detected.
 - **External-scanner reports are untrusted input.** `--from-gitleaks`, `--from-trufflehog` and `--from-betterleaks` read a third-party report. An ingested finding is only as accurate as the scanner that produced it, and only `.credactorignore` filters it (an inline `credactor:ignore` does not), so preview with `--dry-run` before redacting.
@@ -49,13 +49,13 @@ Always run `--dry-run` first and review findings before redacting. Use `.credact
 
 - Credentials in formats not covered by built-in patterns.
 - Credentials below the entropy threshold.
-- Values shorter than the minimum length (default 8 characters).
+- Values shorter than the minimum length (default 8 characters), except passwords in a URL (`scheme://user:pass@host`).
 - Credentials in binary, CSV, PDF, or other non-scanned file types.
 - Files covered by `.gitignore` when scanning a directory, which often includes a local `.env`. The text report lists them, but `-f json` and `-f sarif` say nothing about them. To check one, name it directly, for example `credactor --dry-run .env`.
 - `.json` files when scanning a directory, unless `--scan-json` is given.
 - Commits older than the 100 most recent file-changing commits under `--scan-history`.
-- Files that could not be read. By default this is only a warning, so add `--fail-on-error` to a gate that must read every file.
-- Base64-encoded or otherwise obfuscated credentials.
+- Files that could not be read. By default this is only a warning, so add `--fail-on-error` to a gate. Files over 50 MB are skipped with a warning, and `--fail-on-error` does not fail on them.
+- Base64-encoded or otherwise obfuscated credentials, unless they stand under a credential name or are quoted Base64 of 60 or more characters.
 
 ## Safe Usage
 

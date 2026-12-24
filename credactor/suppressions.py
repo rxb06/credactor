@@ -38,7 +38,10 @@ class AllowList:
         self._file_line: dict[str, set[int]] = {}
         self._value_literals: set[str] = set()
         self._root = Path(root).resolve()
-        self._rel_cache: dict[str, str] = {}
+        self._rel_cache: dict[str, str | None] = {}
+        # The scan root's place in its repository: history paths start at the
+        # top of it, entries at the scan root. Set by scan_git_history.
+        self.history_prefix = ''
         # Ignore files that could not be read safely; the CLI reports them
         # with the files the scan could not read (SR-13).
         self.errored: list[str] = []
@@ -126,15 +129,21 @@ class AllowList:
                 sum(len(v) for v in self._file_line.values()),
             )
 
-    def _rel(self, filepath: str) -> str:
+    def _rel(self, filepath: str) -> str | None:
+        """*filepath* as an entry names it, or None for a history path outside
+        the scan root, which no entry can name."""
         # resolve() does per-component lstat syscalls and is called once per
         # candidate on a constant filepath across a whole file — memoize it.
-        cached = self._rel_cache.get(filepath)
-        if cached is not None:
-            return cached
+        if filepath in self._rel_cache:
+            return self._rel_cache[filepath]
+        rel: str | None
         if _HISTORY_COMMIT_RE.search(filepath):
             stripped = _HISTORY_COMMIT_RE.sub('', filepath)
             rel = Path(stripped).as_posix() if stripped else ''
+            if not rel.startswith(self.history_prefix):
+                rel = None
+            else:
+                rel = rel.removeprefix(self.history_prefix)
             self._rel_cache[filepath] = rel
             return rel
         try:
@@ -148,16 +157,16 @@ class AllowList:
     def is_file_suppressed(self, filepath: str) -> bool:
         """Return True if the entire file is suppressed by a glob pattern."""
         rel = self._rel(filepath)
-        return any(fnmatch.fnmatch(rel, g) for g in self._file_globs)
+        return rel is not None and any(fnmatch.fnmatch(rel, g) for g in self._file_globs)
 
     def is_line_suppressed(self, filepath: str, lineno: int) -> bool:
         """Return True if a specific file:line is suppressed."""
         rel = self._rel(filepath)
-        return lineno in self._file_line.get(rel, set())
+        return rel is not None and lineno in self._file_line.get(rel, set())
 
     def suppressed_lines(self, filepath: str) -> frozenset[int]:
         """The line numbers of *filepath* named by file:line entries."""
-        return frozenset(self._file_line.get(self._rel(filepath), ()))
+        return frozenset(self._file_line.get(self._rel(filepath) or '', ()))
 
     def is_value_suppressed(self, value: str) -> bool:
         """Return True if the value literal is in the allowlist."""
