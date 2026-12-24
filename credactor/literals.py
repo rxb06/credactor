@@ -167,7 +167,9 @@ _INSERT = {
 }
 _CLOSER = {'(': ')', '[': ']', '{': '}'}
 _PERCENT_RE = re.compile(r'%[qQwWiIrsx]?([^\w\s])')
-_RUBY_HEREDOC_RE = re.compile(r'<<(?:[~-](["\'`]?)(\w+)\1|(["\'`])(\w+)\3|([A-Z_]+)\b)')
+_RUBY_HEREDOC_RE = re.compile(
+    r'<<(?:[~-]?(["\'`])([^\r\n]+?)\1|[~-](\w+)|([A-Z_][A-Z0-9_]*)\b|(?<==\s<<)([a-z]\w*))'
+)
 _PHP_HEREDOC_RE = re.compile(r'<<<[ \t]*(["\']?)(\w+)\1[ \t]*(?=[\r\n])')
 _REGEX_RE = re.compile(r'/(?![/*])(?:[^\\/\[\r\n]|\\.|\[(?:[^\]\\\r\n]|\\.)*\])+/\w*')
 _RUBY_REGEX_RE = re.compile(r'/(?:[^\\/]|\\.)*/\w*', re.DOTALL)
@@ -361,7 +363,7 @@ class _Reader:
             if self.lang == 'rb':
                 return self.prev_word != 'in'
             return self.prev_word in _VALUE_WORDS or (
-                self.lang == 'js' and self.prev_word == 'default'
+                self.lang == 'js' and self.prev_word in ('default', 'throw')
             )
         if self.prev in (')', '}'):
             return self.lang != 'go'
@@ -385,6 +387,8 @@ class _Reader:
         if first == 'case' and not (frame.assigned and len(words) == 1):
             return self.lang != 'rb'
         if self.lang == 'js':
+            if frame.kind not in ('block', 'insert'):
+                return False
             return first == 'import' or (first == 'type' and len(words) > 1 and frame.assigned)
         if self.lang == 'go':
             return first in ('const', 'import')
@@ -422,7 +426,12 @@ class _Reader:
         if (
             self.lang not in ('java', 'php')
             and self.frames[-1].kind in ('block', 'insert')
-            and (token in ('word', 'string', '@') or (token == '{' and self.prev == '}'))
+            and (
+                token in ('word', 'string', '@')
+                or (token == '{' and self.prev == '}')
+                # import x from "x", and code that starts with a bracket below it.
+                or (self.frames[-1].words[:1] == ['import'] and self.prev == 'string')
+            )
             and (self._operand_before() or (self.prev == 'word' and self.prev_word == 'return'))
         ):
             self.frames[-1].new_statement()
@@ -503,10 +512,10 @@ class _Reader:
             self.lost = close is None
             return close.end() if close else len(text)
         if self.lang == 'rb' and (m := _RUBY_HEREDOC_RE.match(text, pos)):
-            if m[5] and self._operand_before() and text[pos - 1 : pos] != ' ':
+            if m[4] and self._operand_before() and text[pos - 1 : pos] != ' ':
                 return None
             self._string_token(pos, pos)
-            self.heredocs.append(m[2] or m[4] or m[5])
+            self.heredocs.append(m[2] or m[3] or m[4] or m[5])
             return m.end()
         if self.jsx and not self._operand_before() and (m := _JSX_TAG_RE.match(text, pos)):
             return self._open_tag(m)
@@ -542,7 +551,7 @@ class _Reader:
 
     def _skip_heredocs(self, pos: int) -> int:
         for word in self.heredocs:
-            close = re.compile(rf'^[ \t]*{word}[ \t]*(?=[\r\n]|\Z)', re.MULTILINE)
+            close = re.compile(rf'^[ \t]*{re.escape(word)}[ \t]*(?=[\r\n]|\Z)', re.MULTILINE)
             m = close.search(self.text, pos)
             if m is None:
                 self.lost = True

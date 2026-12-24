@@ -264,6 +264,30 @@ def test_a_reference_moves_with_the_text_in_front_of_it(tmp_path):
     assert after == f'f("a {MARK} b", {ref}, {{"{MARK}": {ref}}});\n'
 
 
+@pytest.mark.parametrize(
+    'text',
+    [
+        'import a from "a"\nimport { b } from "./b"\n\n(async () => {\n  const k = {T}\n})()\n',
+        'import a from "a"\n[1].map(() => { const k = {T} })\n',
+        'function f({ type, k = {T} }) { return k; }\n',
+        'if (bad) throw {T};\n',
+    ],
+)
+def test_expression_in_javascript(tmp_path, text):
+    after = fix(tmp_path, 'a.js', text.replace('{T}', '"<T>"'))
+    assert after == text.replace('{T}', 'process.env["GITHUB_TOKEN"]')
+
+
+@pytest.mark.parametrize(
+    ('start', 'end'),
+    [("<<-'END-SQL'", 'END-SQL'), ('<<"MY DOC"', 'MY DOC'), ('<<sql', 'sql'), ('<<EOT1', 'EOT1')],
+)
+def test_ruby_heredoc_with_another_tag(tmp_path, start, end):
+    text = f'x = {start}\nk = "<T>"\n{end}\ny = "<L>"\n'
+    after = fix(tmp_path, 'a.rb', text)
+    assert after == f'x = {start}\nk = "{MARK}"\n{end}\ny = ENV[\'GITLAB_TOKEN\']\n'
+
+
 @pytest.mark.parametrize('end', ['\r\n', '\r'])
 def test_other_line_ends(tmp_path, end):
     text = 'x = """\na = "<T>"\n"""\ny = "<L>"\n'.replace('\n', end)
