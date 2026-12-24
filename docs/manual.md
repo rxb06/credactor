@@ -1,6 +1,6 @@
 # Credactor Manual
 
-Complete reference for every flag, mode, and combination. 
+Complete reference for every flag, mode, and combination.
 Reflects Credactor 2.8.0 (see the [CHANGELOG](../CHANGELOG.md)). For installation see [Setup](setup.md).
 For limitations and safe usage see the
 [Disclaimer](DISCLAIMER.md); for the threat model see [Security](security.md).
@@ -59,10 +59,10 @@ credactor path/to/file.py   # scan one file
 
 ## Detection & severity
 
-Every finding carries a severity, used for triage. Verified assignments (scan
+Every finding carries a severity, used for triage. Assignments (scan
 with `-f json` and read the `severity` field):
 
-| Severity | What earns it | Examples (verified) |
+| Severity | What earns it | Examples |
 |----------|---------------|---------------------|
 | **critical** | Deterministic provider prefixes and PEM private-key blocks: unambiguous, **no entropy floor** | AWS `AKIA…`/`ASIA…`/`ABIA…`/`ACCA…`, GCP `AIza…`, Google OAuth `GOCSPX-…`, Azure AD `…Q~…` and storage `AccountKey=…`, OpenAI `sk-proj-…`/`sk-svcacct-…`/`sk-admin-…`, Anthropic `sk-ant-…`, Hugging Face `hf_…`/`api_org_…`, Groq `gsk_…`, GitHub `ghp_`/`gho_`/`ghs_`/`ghu_`/`ghr_`/`github_pat_`, GitLab `glpat-`/`gldt-`/`glrt-`/`glft-`/`glsoat-`/`glffct-`/`glimt-`/`glagent-`/`gloas-`/`glcbt-`/`glptt-`, Atlassian `ATATT3…`, Docker Hub `dckr_pat_…`/`dckr_oat_…`, DigitalOcean `doo_v1_…`/`dop_v1_…`/`dor_v1_…`, Vercel `vcp_…`/`vca_…`/`vcr_…`/`vci_…`/`vck_…`, Cloudflare `cfut_…`/`cfat_…`, Databricks `dapi…`, Vault `hvs.…`/`hvb.…`/`hvr.…`, Terraform Cloud `….atlasv1.…`, Slack tokens `xox…`/`xapp-…`, Telegram `…:AA…`, SendGrid `SG.…`, Twilio `SK…`, `SK…:secret`, `AC…:secret` (32+ hex), Stripe live `sk_live_…`/`rk_live_…` and webhook `whsec_…`, Square `sq0atp-…`/`sq0csp-…`/`EAAA…` (the last only on a line that mentions Square or `Bearer`), Shopify `shpat_…`/`shpca_…`/`shppa_…`/`shpss_…`, Sentry `sntryu_…`/`sntrys_…`, New Relic `NRAK-…`/`NRII-…`/`NRJS-…`, Grafana `glsa_…`/`glc_…`, Postman `PMAK-…`, Notion `ntn_…`, npm `npm_`, PyPI `pypi-AgE…`, `-----BEGIN … PRIVATE KEY-----` (encrypted ones included), `-----BEGIN PGP PRIVATE KEY BLOCK-----` |
 | **high** | JWTs, connection strings, webhook URLs (scoped to one channel rather than a whole account), and credential variables whose name implies a secret | `eyJ…` JWT, `postgresql://user:pass@host`, Slack `hooks.slack.com/…`, Discord `discord.com/api/…/webhooks/…`, `password`/`api_key`/`token`/`secret_key`/`access_key` `= …` |
@@ -87,15 +87,15 @@ default rule sets.
   blocks flag regardless of randomness, so most *format-valid example keys also
   flag* (suppress via `.credactorignore`). The exceptions are a token whose whole
   body is placeholder words (`your-token-here`) or a run of `x`, and an `ACCA…`
-  key whose body holds only the letters A, C, G and T (it reads as DNA). Verified:
-  a `ghp_…` token is found even with `entropy_threshold = 6.0`. These are also
+  key whose body holds only the letters A, C, G and T (it reads as DNA).
+  A `ghp_…` token is found even with `entropy_threshold = 6.0`. These are also
   scanned **inside comments**, so a commented-out live-shaped key is still caught.
   Slack and Discord webhook URLs are deterministic too, so they are scanned with
   no entropy floor and found inside comments. The finding covers the whole URL,
   `https://` included, so `--replace-with env` swaps it for a single variable.
 - **Each heuristic value detector has its own fixed floor, independent of the
   config threshold:** JWT 3.3, connection string 2.5, hex 3.5, Base64 3.8,
-  Stripe-test 3.0 (bits/char). Verified: a JWT and a connection string are still
+  Stripe-test 3.0 (bits/char). A JWT and a connection string are still
   found with `entropy_threshold = 6.0`. Unlike the deterministic matches, these
   are **not** scanned inside comments, where "comment" means a **full line
   starting with `#` or `//`**: a value in a `/* … */` block, on a ` * `
@@ -109,13 +109,13 @@ default rule sets.
   `DB_PASSWORD` and `smtp_password`, but not `pwd`; the clamp does *not* apply to
   XML pairs such as `<add key="Password" value="…"/>`, but it does to an attribute
   that has such a name itself, `<user password="…"/>`) use a lower floor of
-  `min(entropy_threshold, 3.0)`: verified, `password = "Summer2024!"` (entropy ≈
+  `min(entropy_threshold, 3.0)`: `password = "Summer2024!"` (entropy ≈
   3.1) is flagged **high** even at `entropy_threshold = 6.0` (the floor clamps at
   3.0), so a memorable password below the default 3.5 is still caught.
 
 Standalone hex/Base64 fires **only when the value is quoted**; an unquoted
 high-entropy value is caught only when assigned to a credential-named variable
-(verified: unquoted hex on `api_key = …` → `variable:api_key`; the same value
+(unquoted hex on `api_key = …` → `variable:api_key`; the same value
 bare → nothing). This deliberately spares unquoted git SHAs and checksums.
 
 ---
@@ -136,7 +136,7 @@ unattended). Git Bash/mintty on Windows is seen as a pipe by native Python; run
 `winpty credactor …` there. Exit code is **1** if any finding is left unresolved,
 and **0** if all are resolved or none were found.
 
-Each finding is shown before its prompt (verified output):
+Each finding is shown before its prompt:
 
 ```text
   [1/2]  config.py  --  line 1
@@ -162,7 +162,7 @@ finding is refused (see [Multi-line findings](#multi-line-findings)): it prints
 
 ### `--dry-run`
 
-Reports findings and **modifies nothing**. Verified: a directory with one secret
+Reports findings and **modifies nothing**. A directory with one secret
 exits **1** and the file is unchanged; a clean directory exits **0**.
 
 ```bash
@@ -172,7 +172,7 @@ credactor --dry-run .          # exit 1 if anything found, 0 if clean
 ### `--ci`
 
 Pipeline gate. Forces read-only (`--dry-run`), suppresses prompts, exits 1 on
-findings. Verified: `--ci` on a secret exits **1** and leaves the file unchanged.
+findings. The files are left unchanged.
 **`--ci` + `--fix-all` is rejected with exit 2** (read-only by design).
 
 ```bash
@@ -184,7 +184,7 @@ credactor --ci --fail-on-error .       # also exit 2 if files were unreadable
 
 Batch-redacts every finding in one pass. Prints a summary and asks for **one**
 confirmation (`Proceed? [y/N]`) before writing. With `--replace-with mask` there
-are two: the mask question first, then `Proceed?`. Verified:
+are two: the mask question first, then `Proceed?`.
 
 - `--fix-all --yes` redacts the secret and exits **0** (no per-finding prompts).
   With `--replace-with mask`, `--yes` does not answer the mask confirmation.
@@ -206,7 +206,7 @@ credactor --fix-all --yes .      # unattended (CI / scripts)
 
 Scans only files staged in git (`git diff --cached`), reading the **staged index
 blob**. **Read-only: it forces dry-run even with `--fix-all`** (a pre-commit hook
-must never rewrite the tree mid-commit). Verified: `--staged --fix-all --yes` on a
+must never rewrite the tree mid-commit). `--staged --fix-all --yes` on a
 staged secret exits **1** and leaves the working file **unmodified**.
 
 - **Errors.** Exits **2** in a non-git directory (see below), when git cannot list
@@ -266,8 +266,8 @@ credactor --staged --ci          # canonical pre-commit gate
 ### `--scan-history`
 
 Scans up to the 100 most recent **file-changing** commits of `git log -p`,
-reporting the commit hash where each secret was introduced. Verified: finds a
-secret that was committed then removed from the working tree. **Read-only: it
+reporting the commit hash where each secret was introduced. It finds a
+secret that was committed and then removed from the working tree. **Read-only: it
 forces dry-run even with `--fix-all`**, because history findings are committed
 content, not files on disk. To purge a committed secret, rewrite history (e.g.
 `git filter-repo`) and rotate the key.
@@ -317,14 +317,14 @@ credactor --scan-history .
 ```
 
 > **Non-git hard error:** `--staged` and `--scan-history` exit **2** when the
-> target is not a git repository (verified), a deliberate guard against a
+> target is not a git repository, a deliberate guard against a
 > false-clean exit 0. `--scan-history` still works on a *bare* repository.
 
 ---
 
 ## Replacement strategies
 
-Apply to `--fix-all` and interactive redaction. Verified outputs for the line
+Apply to `--fix-all` and interactive redaction. Results for the line
 `api_key = "ghp_…"`:
 
 | `--replace-with` | result | notes |
@@ -335,7 +335,7 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
 | `mask` | `api_key = "ghp_....e4Io"` | keeps a few edge chars around `....`; needs terminal confirm |
 
 - **`--replacement` works in `sentinel` mode too**: it overrides the sentinel
-  string (verified: `--replacement JUSTREPL` → `api_key = "JUSTREPL"`).
+  string (`--replacement JUSTREPL` → `api_key = "JUSTREPL"`).
 - **Re-scan with the same `--replacement`.** A URL whose password was replaced
   by your own string is reported again by a plain `--ci`, which cannot know the
   string. Pass the same `--replacement`, or set `replacement` in
@@ -349,16 +349,16 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   secrets of the same kind get the same name, without a warning. Give them
   different names by hand. Vendor pattern rules write the vendor's usual variable
   name (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `HF_TOKEN`, `SENDGRID_API_KEY`,
-  `SLACK_WEBHOOK_URL`, and similar). Verified for Python (`os.environ[...]`), JS
-  (`process.env[...]`), Ruby (`ENV[...]`) and Kotlin (`System.getenv(...)`, the
-  same form as Java); the Java, Go and PHP forms are covered by the test suite. A
+  `SLACK_WEBHOOK_URL`, and similar). There are forms for Python
+  (`os.environ[...]`), JS (`process.env[...]`), Ruby (`ENV[...]`), Java and Kotlin
+  (`System.getenv(...)`), Go and PHP. A
   name that would share 8 letters or digits in a row with the secret itself, or
   hold the whole of a shorter one (case and separators ignored; only the secret
   part of a URL or PEM value is compared), becomes `CREDENTIAL`, so the rewritten
   line cannot hold a copy of the secret.
 - **Replacement is validated** (allowlist `[A-Za-z0-9_-]+`): in sentinel, custom
   and mask mode a dangerous value (`bad;rm -rf`, markup, newlines, control
-  chars) is **rejected with exit 2** (verified). Env mode ignores
+  chars) is **rejected with exit 2**. Env mode ignores
   `--replacement`, an empty one included, prints a `[WARN]` and does not check
   the value. This guards against injection into rewritten files. An **empty**
   `--replacement` (e.g. from an unset shell variable) is **also rejected with
@@ -366,12 +366,9 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   silently excise the secret with no marker.
 - For a secret in quotes, env mode keeps code in the languages below parseable. A
   false alarm on unquoted code can still break a line: `password = self._users[
-  auth["name"] ]` became `password = REDACTED_BY_CREDACTOR auth["name"] ]`. Several
-  thousand Python,
-  JavaScript, TypeScript, Ruby and Go files with secrets put into their strings
-  were run through it, and each still parsed afterwards. The Java forms below were
-  compiled with JDK 25. The Kotlin and PHP forms are covered by the test suite only,
-  without a compiler. Types are not checked: Go refuses `os.Getenv(…)` where the
+  auth["name"] ]` became `password = REDACTED_BY_CREDACTOR auth["name"] ]`. The
+  Kotlin and PHP forms have not been checked with a compiler. Types are not
+  checked: Go refuses `os.Getenv(…)` where the
   literal became a named string type (`var t Token = "<token>"`). Note it emits an
   env **reference** (e.g. `os.environ["KEY"]`), not the import it needs. Add the matching import (e.g. `import os`) if the file
   doesn't already have one, or it will raise `NameError` at runtime.
@@ -436,11 +433,12 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   so use the sentinel for those files. The duplicate-copy sweep also uses the
   sentinel in env mode, so a single env-mode run can legitimately leave a mix of
   `os.environ[…]` / `${…}` and sentinel styles in one file.
-- **The duplicate-copy sweep never overrides an adjudication.** When a
-  rewritten file still holds exact copies of a redacted value beyond the
-  adjudicated findings (e.g. a detector deduplicated a repeated value, or a
+- **Other copies in the same file are replaced too, except on lines you
+  skipped.** When a rewritten file still holds exact copies of a redacted value beyond the
+  reported findings (e.g. a detector deduplicated a repeated value, or a
   second occurrence sits on the finding's own line), they are cleared in the
-  same pass and a `[WARN]` states how many. Adjudication owns the **line**:
+  same pass and a `[WARN]` states how many. Your answer counts for the whole
+  **line**:
   answering `n` in interactive review preserves that finding's whole line,
   including any copy of a *different* redacted value on it (recoverable from
   the `.bak`), and the `replaced/skipped` summary always matches the file
@@ -560,7 +558,7 @@ Residual risks to weigh before keeping fragments in files:
 ## Backup & safety
 
 By default Credactor writes a `.bak` copy of each modified file before changing
-it. Verified behaviour:
+it. Behaviour:
 
 | Flags | `.bak` beside file? | backup location | after redaction |
 |-------|--------------------|------------------|-----------------|
@@ -572,7 +570,7 @@ it. Verified behaviour:
 - **`--secure-backup-dir` fails closed.** If the directory is unwritable, or its
   path resolves through a symlink (leaf or any ancestor), Credactor refuses to
   leave an in-repo plaintext `.bak`: it **skips the file** (no backup, no
-  redaction) and exits 1. The macOS system link `/tmp` is accepted. Verified: a
+  redaction) and exits 1. The macOS system link `/tmp` is accepted. A
   symlinked backup dir leaves the source file unredacted.
 - `.bak` files contain the secret in **plaintext**, and general scanners will flag
   them. Use `--secure-delete` or `--secure-backup-dir` (outside the repo) for a
@@ -616,7 +614,7 @@ credactor --fix-all --secure-backup-dir /tmp/cred-bak .
 
 ### Recovering an over-redaction
 
-The `.bak` is your undo (verified):
+The `.bak` is your undo:
 
 ```bash
 diff src/config.py.bak src/config.py   # see exactly what changed
@@ -656,7 +654,7 @@ that at `.gitignore:39,42`), or use `--secure-delete` /
 ### What `--secure-delete` does
 
 On a successful redaction the `.bak` is overwritten with `os.urandom()` bytes,
-`fsync`'d, then unlinked (`_remove_own` in `redactor.py`). Verified: no `.bak`
+`fsync`'d, then unlinked (`_remove_own` in `redactor.py`). No `.bak`
 remains afterwards. If the rewrite fails, the backup is wiped too and the file
 keeps its content. On Linux and macOS this also works when the file's directory was
 moved during the run. Where the backup cannot be found again, a `[WARN]` says that it
@@ -667,7 +665,7 @@ interrupted with Ctrl-C between the backup and the rewrite, the plaintext `.bak`
 stays, so check for one after an interrupted run. A single-pass overwrite is
 **not** a forensic guarantee on copy-on-write / SSD / journaling filesystems.
 
-### Other safety properties (verified)
+### Other safety properties
 
 - **Atomic writes:** both the backup and the rewrite go through a temp file then
   `os.replace`, so a crash leaves the original intact (`_write_atomic` and
@@ -718,7 +716,7 @@ unchanged. A text report line in the same file holding a URL password under 4
 characters as a whole word (no `[A-Za-z0-9_]` on either side) is replaced by the
 masked value alone, while longer bare URL passwords repeated on the same line are
 also masked. Multi-line findings store only their own source line in `raw`, so
-suppressed sibling lines are not printed. Verified output:
+suppressed sibling lines are not printed. Output:
 
 ```text
 ======================================================================
@@ -735,9 +733,9 @@ suppressed sibling lines are not printed. Verified output:
 
 ### `--format json`
 
-Machine-readable. Verified top-level keys: `findings`, `count`; each finding:
+Machine-readable. Top-level keys: `findings`, `count`; each finding:
 `file`, `line`, `type`, `severity`, `value` (masked), `commit`. The full secret
-never appears (verified: masked in JSON and SARIF).
+never appears (masked in JSON and SARIF).
 
 A secret found in the run is also masked where it appears in a path, in every
 format (the `Scanning:` line on stderr is printed before the scan and shows the
@@ -756,7 +754,7 @@ credactor --ci -f json . > findings.json
 
 ### `--format sarif`
 
-SARIF **2.1.0** for GitHub Code Scanning. Verified: valid document (`version`
+SARIF **2.1.0** for GitHub Code Scanning. A valid document (`version`
 `2.1.0`, `runs[].tool.driver.name = Credactor`, `runs[].results`), with
 column-level regions (`startColumn`/`endColumn`). `multiline:*` findings, and
 ingested findings whose value is not on the line as reported, have line numbers
@@ -791,14 +789,14 @@ Under `--ci` an outside-root config is always refused, and when it was named
 explicitly via `--config`, the refusal is **fatal, exit 2** (like a missing or
 unparseable `--config`): a CI gate must never silently fall back to defaults
 when the pipeline expected config-driven settings or
-`[ingest]` sources. Verified keys:
+`[ingest]` sources. Keys:
 
 | Key | Effect |
 |-----|--------|
-| `entropy_threshold` | Float 0.0 to 6.0 (default 3.5). Does **not** apply to deterministic provider prefixes. Verified: `entropy_threshold = 6.0` still finds a `ghp_…` token. |
-| `min_value_length` | Int 1 to 200 (default 8). Like `entropy_threshold`, does **not** apply to deterministic provider prefixes or PEM blocks (their regexes pin their own length, so a `ghp_…` token is found even at 200); gates heuristic and assignment values only. Verified: a generic password assignment is suppressed at 200. |
+| `entropy_threshold` | Float 0.0 to 6.0 (default 3.5). Does **not** apply to deterministic provider prefixes. `entropy_threshold = 6.0` still finds a `ghp_…` token. |
+| `min_value_length` | Int 1 to 200 (default 8). Like `entropy_threshold`, does **not** apply to deterministic provider prefixes or PEM blocks (their regexes pin their own length, so a `ghp_…` token is found even at 200); gates heuristic and assignment values only. A generic password assignment is suppressed at 200. |
 | `skip_dirs` | List of directory names to skip (case-sensitive). A name matches at any depth. A path (`a/b`) or a trailing slash (`a/`) matches nothing, and there is no warning. |
-| `skip_files` | List of exact file names to skip, in any directory (case-sensitive; no paths, no wildcards). Verified: `skip_files = ["app.py"]` → 0 findings. |
+| `skip_files` | List of exact file names to skip, in any directory (case-sensitive; no paths, no wildcards). `skip_files = ["app.py"]` → 0 findings. |
 | `extra_extensions` | List of extra extensions to scan (lowercased; warn if a leading dot is missing). |
 | `extra_safe_values` | List of values to never flag (case-insensitive). |
 | `replacement` | Default custom replacement (an explicit `--replacement` wins). |
@@ -812,7 +810,7 @@ is therefore reported. The replacement mode (`sentinel`/`env`/`custom`/`mask`) a
 
 ### `--config PATH`
 
-Use a specific config file (verified: `--config cfg.toml` with
+Use a specific config file (`--config cfg.toml` with
 `min_value_length = 200` suppresses a generic password assignment). An explicit
 `--config` is honored even outside the project root (non-CI). A `--config` path
 that cannot be honored (it does not exist, is not a file, is unreadable, or
@@ -835,7 +833,7 @@ string is ignored with a warning.
 ### `--scan-json`
 
 `.json` files are **not scanned by default** (high false-positive rate from API
-data). Verified: a secret in a `.json` is found **only** with `--scan-json`
+data). A secret in a `.json` is found **only** with `--scan-json`
 (0 → 1).
 
 ### Scanned file types
@@ -869,7 +867,7 @@ symlink that leaves the scan root. A directory named `.credactorignore` in the
 scan root counts too, and so does one named `.gitignore` in any folder that is
 walked; the files inside such a directory are still scanned. The scan goes on
 without that file's patterns. An ignore file over 1 MiB
-is read up to 1 MiB, with a warning, and is not an error. Verified: a directory
+is read up to 1 MiB, with a warning, and is not an error. A directory
 whose only file is unreadable exits **0** without the flag (a warning only) and
 **2** with it. Two scope notes: size- and type-based skips (the 50 MB per-file
 cap, unscanned extensions, `.json` without `--scan-json`, `.gitignore`d files) are
@@ -879,8 +877,8 @@ nothing is redacted in that case.
 
 ### `--verbose` / `-v`
 
-Logs scan activity to stderr, including why findings were suppressed. Verified
-sample: `[SKIP] …/app.py:2 suppressed by inline credactor:ignore`. Suppression
+Logs scan activity to stderr, including why findings were suppressed. For
+example: `[SKIP] …/app.py:2 suppressed by inline credactor:ignore`. Suppression
 breadcrumbs name the kind: `inline`, `allowlist
 (file-level|glob|file:line|value-literal)`, `safe value heuristic`, or
 `hash context`. A whole-file allowlist match in a directory walk logs
@@ -920,7 +918,7 @@ In the scan root. A `.credactorignore` is loaded only for a **directory scan**
 does **not** apply one; point Credactor at the directory instead, or use inline
 `# credactor:ignore` (which works on any target). A single-file run that finds a
 `.credactorignore` beside the target **warns** rather than silently ignoring it.
-Entry types (verified against a 2-secret file, baseline 2):
+Entry types (the effect is shown for a file with 2 secrets):
 
 | Entry | Example | Effect |
 |-------|---------|--------|
@@ -944,7 +942,7 @@ Entry types (verified against a 2-secret file, baseline 2):
 ## What is not flagged
 
 Beyond explicit suppression, Credactor auto-skips a range of values and
-locations. Verified: each of the following yields 0 findings:
+locations. Each of the following yields 0 findings:
 
 - **Safe values:** placeholders (`your_api_key`, `changeme`, `placeholder`,
   `TODO`, `change_this`), the literal strings `test_password` / `mock_api_key` /
@@ -1019,7 +1017,7 @@ locations. Verified: each of the following yields 0 findings:
   staged blobs). The skip does not trip `--fail-on-error`.
 
 > Point Credactor **directly** at a skipped file or directory and it is scanned
-> anyway (verified), by the same rule that lets a named single file bypass the
+> anyway, by the same rule that lets a named single file bypass the
 > extension list. The 50 MB cap still applies: a larger file is not scanned even
 > when named.
 
@@ -1028,8 +1026,7 @@ locations. Verified: each of the following yields 0 findings:
 ## External scanner ingestion
 
 Ingest another scanner's report and run its findings through Credactor's redaction
-pipeline. Verified end-to-end (gitleaks/trufflehog → ingest → redact → clean
-re-scan).
+pipeline.
 
 ```bash
 gitleaks dir . -f json -r gl.json
@@ -1059,13 +1056,13 @@ credactor --from-betterleaks bl.json --dry-run .
 > report. Two further rules: generate the report **without** Betterleaks'
 > `--redact` flag (see [Stale reports](#stale-reports)), and note that
 > `--validation` is opt-in and makes live provider API calls, so a plain
-> `betterleaks dir` stays offline. Verified against Betterleaks 1.8.1 and 1.10.1.
+> `betterleaks dir` stays offline. Tested with Betterleaks 1.8.1 and 1.10.1.
 > Betterleaks 2.x does not work here. Checked with 2.0.3: it has no `dir`
 > subcommand and no `-f` flag, so the command above fails and writes no
 > report. A report written with its own `betterleaks filesystem . -o FILE.json`
 > is refused with exit 2, also when it holds no findings.
 
-Verified behaviour and **requirements**:
+Behaviour and **requirements**:
 
 - Ingested findings are **merged** with native findings and **deduplicated**.
   One exception: when the native scan reports a value but refuses to rewrite
@@ -1129,7 +1126,7 @@ Verified behaviour and **requirements**:
   `betterleaks dir` report carries no validation fields at all. A rule id absent from the
   table maps to **medium**, which is the common case rather than the exception:
   the shared table names 22 ids and Betterleaks 1.8.1 ships 417.
-- The target **must be a directory**: a **file target exits 2** (verified).
+- The target **must be a directory**: a **file target exits 2**.
 - **Path bases differ, deliberately:** the *report path* (flag or `[ingest]`
   entry) resolves against the **current working directory**, never the target
   or the config file's directory; the *finding paths inside the report*
@@ -1141,7 +1138,7 @@ Verified behaviour and **requirements**:
   (warn + skip, and the run can exit 0) or, worse, resolve to an
   equally-named nested file which is then redacted while the real secret
   survives. Run both tools from the same root.
-- Ingestion **cannot be combined with `--scan-history`**: it **exits 2** (verified).
+- Ingestion **cannot be combined with `--scan-history`**: it **exits 2**.
 - `--staged` **can** be combined with ingestion: staged-file findings and
   ingested working-tree findings merge into one report under the usual
   forced-read-only rules (`--fix-all` is ignored with a warning). See
@@ -1247,7 +1244,7 @@ Verified behaviour and **requirements**:
   Betterleaks does not match. With 2.0.3, `REDACTED` is not reported, while
   `REMOVED`, `CHANGE_ME` and `EXAMPLE` are. Betterleaks 2.0.3 reads a
   `.betterleaksignore` file only when it is passed with `--ignore-file`, and
-  the entry is the finding's fingerprint. Verified against Betterleaks
+  the entry is the finding's fingerprint. Tested with Betterleaks
   1.8.1 and 1.10.1: the ingest, redact and native re-scan steps all pass; only the
   Betterleaks re-scan reports the sentinel.
 
@@ -1414,8 +1411,6 @@ reports have not been checked on macOS.
 
 ## Exit codes
 
-Verified across the scenarios above:
-
 | Code | Meaning |
 |------|---------|
 | `0` | No findings, or all resolved/redacted |
@@ -1431,7 +1426,7 @@ invalid choice, missing value) also exit **2** with usage text.
 
 ## Flag combinations & precedence
 
-Verified rules:
+Rules:
 
 | Combination | Result |
 |-------------|--------|
@@ -1627,7 +1622,8 @@ detail; these are the behaviours most likely to surprise.)
   short key in `<td>API_KEY:</td><td>...</td>` is missed as often as on a line of its
   own.
 - **An unquoted value in angle brackets.** `Password: <value>` is taken for a
-  placeholder or a tag, unless the value starts with a digit.
+  placeholder or a tag, unless the value starts with a digit or with a sign such
+  as `!`, `$`, `+`, `-`, `_` or `@`.
 - **A sign in a URL secret that is not percent-encoded.** A `)`, `]`, `}`, `<`,
   `>`, `;` or backtick in the query can end the URL, and so can any of these or a
   `,` in the fragment. In the password they do not. Next to a provider token a
