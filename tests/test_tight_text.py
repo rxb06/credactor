@@ -603,9 +603,8 @@ class TestKnownLimits:
             ('a.ts', 'const password = `lamp-river-stone${n}`;\n'),
             # A bracket in a password in a connection string.
             ('a.php', '$c = pg_connect("host=h password=ab]{S} dbname=x");\n'),
-            # Behind a variable, in a quoted $(...), and the first argument of a call.
+            # Behind a variable, and the first argument of a call.
             ('.env', 'DB_PASSWORD="${STAGE}-{S}"\n'),
-            ('a.sh', 'OUT="$(cmd --password={S} x)"\n'),
             ('a.py', 'db = connect(password="{S}")\n'),
         ],
     )

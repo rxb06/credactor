@@ -204,6 +204,7 @@ credactor/
     ingest.py            # external scanner ingestion (Gitleaks, TruffleHog, Betterleaks)
     masking.py           # partial masks
     patterns.py          # regexes, constants
+    quoted.py            # name=value pairs inside quoted text
     redactor.py          # file modification, backups
     report.py            # text/JSON/SARIF output
     scanner.py           # detection logic
@@ -229,6 +230,7 @@ tests/
     test_ingest.py
     test_masking.py
     test_patterns.py
+    test_quoted.py
     test_redactor.py
     test_redactor_properties.py
     test_regressions.py   # Single shapes that broke once

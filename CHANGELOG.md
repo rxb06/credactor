@@ -120,6 +120,13 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 
 ### Fixed
 
+- **Passwords inside quoted text.** A password in a quoted text that is assigned to a
+  name was not found, and the run exited 0: `conn = "host=h password=<password>"`,
+  `cmd = "mysql --password=<password> db"`, `connectionString="Server=h;Password=..."`,
+  the same as a dict or YAML value, as a keyword argument, or as the default of
+  `os.environ.get`. Only the password is replaced.
+- **Passwords in triple quotes.** `password = """<password>"""` was not found, on one
+  line or with the value on a line of its own.
 - **Password next to a provider token in a URL.** When a credentialed URL
   also held a provider token (`https://user:pass@host/?key=<token>`), only the
   token was reported and redacted, and `--fix-all` left the password in the

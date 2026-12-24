@@ -1558,9 +1558,8 @@ detail; these are the behaviours most likely to surprise.)
   (`https://app:${PW}@host/hook/<secret>`,
   `https://app:<password>@host/hook/<secret>?token=<token>`), or a bare one after its
   `#`, are not found. They stay in the file and the run exits 0.
-- **A password after a variable, or in a quoted `"$(...)"`.** In
-  `DB_PASSWORD="${ENV}-<password>"` and `OUT="$(cmd --password=<password> x)"` it is
-  not found. In front of a variable, and in `OUT=$(cmd --password=<password> x)`, it is.
+- **A password after a variable.** In `DB_PASSWORD="${ENV}-<password>"` it is not
+  found. In front of a variable it is.
   The same holds for a JavaScript or TypeScript template under a credential name
   (`` const password = `${env}-<password>` ``): text after a variable is not found. Text
   in front of the variable is found when it mixes letters and digits, often when it mixes
@@ -1597,16 +1596,24 @@ detail; these are the behaviours most likely to surprise.)
   is cut at that sign: the part behind it stays in the file, and when the part in
   front is too short nothing is found. One with a `(` is missed most of the time.
   One with a `)` is found, but a `)` at its very end stays.
-- **A password inside a quoted text that is assigned to a name.** In
-  `conn = "host=h password=<password> dbname=x"`, in
-  `"dsn": "host=h password=<password>"` and in
-  `os.environ.get("D", "host=h password=<password>")` the password is not found,
-  and the run exits 0. It is found when the text is a positional argument of
-  another call, stands in brackets, follows `return` or `+=`, or is an f-string.
-  As a keyword argument (`connect(dsn="host=h password=<password>")`) it is not
-  found, unless the call is assigned to a name.
-- **A password in triple quotes.** `password = """<password>"""` is not found, unless
-  it is a provider token.
+- **A password inside a quoted text that is assigned to a name**
+  (`conn = "host=h password=<password> dbname=x"`, `cmd = "mysql --password=<password>"`,
+  a dict or YAML value, a keyword argument, the default of `os.environ.get`). It is
+  found, with stricter rules than a value of its own. Behind `password: ` with a space,
+  as in a sentence, and in a quoted value with spaces in it
+  (`"password='two words'"`), only text that mixes letters and digits or reads as
+  random counts. Names joined by `_` or `-`, paths made of words
+  (`/run/secrets/db_password`) and text that reads as code or as a regular expression are
+  left. Random passwords of 16 letters and digits were all found, and of those with
+  `!@#$%^&*` about 97 in 100. With all kinds of punctuation about 5 in 6 were found whole.
+  One that reads as code, such as `word.word` or `word(word`, is missed, as it is in
+  `password = "..."`. About 1 in 20 was cut, mostly at a `;`, and left its end in the
+  file. The rest was not reported.
+- **A password further inside a quoted argument.** In
+  `send("user=bob&password=<password>")` and in
+  `json.loads("{\"password\": \"<password>\"}")` the password is not found. The same holds
+  behind `return` and in a list. It is found when the text is assigned to a name, but not
+  with plain quotes inside the quotes, as in `OUT="$(cmd --password="<password>" x)"`.
 - **The first argument of a call.** In `db = connect(password="<password>")` the
   password is not found. It is found as a later argument, and when the call is not
   assigned to a name.

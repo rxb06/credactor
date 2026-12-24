@@ -42,6 +42,7 @@ from .patterns import (
     _known_format,
     xml_attr_finditer,
 )
+from .quoted import iter_quoted_texts, iter_text_values
 from .suppressions import AllowList, has_inline_suppression
 from .types import SEVERITY_RANK, Finding
 from .utils import entropy, preview, read_lines
@@ -1408,6 +1409,105 @@ def _scan_assignments(
     return candidates
 
 
+# What a template or a command inserts in a text: {name}, ${name}, %(name)s, $(cmd), <name>.
+_TEXT_FIELD_RE = re.compile(
+    r'[$#]?\{[^{}]*\}|%\(\w+\)[a-z]|%[sdr]|\$\([^()]*\)|<[^<>\s]*>'
+    r'|\\(?:x1[bB]|033|e|u001[bB])\[[\d;]*m'  # a colour in a terminal
+)
+_REGEX_SIGN_RE = re.compile(r'\\[wdsSWDbB]|\(\?|\[\^|\[\w-\w|[.\])][*+]')
+# [A-Za-z0-9_-]{20,} and (?=: no password holds these, and their letters read as random.
+_REGEX_CLASS_RE = re.compile(
+    r'\[\^?(?=[^\]]{0,64}(?:\w-\w|\\[wds]))(?:\\.|[\w.-])+\](?:[+*?]|\{\d+,?\d*\})'
+)
+_REGEX_GROUP_RE = re.compile(r'\(\?(?:[=!:]|P?<)')
+
+
+# Names joined by signs (tls_password, DB_PASSWORD:latest, /run/secrets/db_password) and
+# code that starts with a name (basic[1], parser.read(x), &oauth2.Token{).
+_NAMES_RE = re.compile(
+    r'(?:(?:file://)?(?:\.{0,2}|~)/)?'
+    r'(?:[a-z]+|[A-Z]+|[A-Z][a-z]+)(?:[_:./-](?:[a-z]+|[A-Z]+|[A-Z][a-z]+))+\)?'
+)
+_CODE_IN_TEXT_RE = re.compile(r'(?:[&*]|\[\])?(?P<name>[A-Za-z_][\w.]*)(?:::\w+[\w.]*)?[\[({]')
+
+
+def _is_text_secret(val: str, loose: bool) -> bool:
+    """Whether *val*, which follows a credential name inside a quoted text, can be a
+    secret and is not a word of a sentence, code, a field of a template or part of a
+    regular expression. Behind a sign with spaces around it (*loose*), as in "enter
+    your password: then press OK", and with a space in it, only text that reads as
+    random counts."""
+    if (
+        _PRINTF_OR_MASK_RE.fullmatch(val)
+        or _NAMED_PLACEHOLDER_RE.fullmatch(val)
+        or _BARE_NAME_RE.fullmatch(val)
+        or _NAMES_RE.fullmatch(val)
+        or _REGEX_GROUP_RE.search(val)
+    ):
+        return False
+
+    def reads_as_random(word: str) -> bool:
+        mixed = any(c.isdigit() for c in word) and any(c.isalpha() for c in word)
+        return (mixed and len(word) >= 8) or _is_random_text(word)
+
+    if (code := _CODE_IN_TEXT_RE.match(val)) and not all(
+        _looks_generated(word) for word in code['name'].split('.')
+    ):
+        return False
+    rest = _TEXT_FIELD_RE.sub('', _REGEX_CLASS_RE.sub('', val))
+    if _REGEX_SIGN_RE.search(val) or rest != val or loose or ' ' in val:
+        return any(reads_as_random(word) for word in rest.split())
+    return True
+
+
+# A line end written as \n, or a further name=value, behind a value in a text.
+_TEXT_AFTER_VALUE_RE = re.compile(r'\\[nrt]|[|&]{1,2}[\w.-]{1,64}=')
+# Each credential name holds one of these. Looking for them first is quick.
+_NAME_PARTS = ('pass', 'pwd', 'secret', 'token', 'key', 'id', 'ur', 'conn')
+
+
+def _scan_quoted_texts(
+    *,
+    full_line: str,
+    capped: bool,
+    filepath: str,
+    lineno: int,
+    every: bool,
+    known: list[tuple[int, int, Finding]],
+    judge: Callable[[str, int, int], tuple[int, int, Finding] | None],
+) -> list[tuple[int, int, Finding]]:
+    """Run pass 4 (credentials inside quoted text) and return candidate spans. The
+    assignment pass, whose findings are *known*, reads the text of an argument but steps
+    over one that is assigned to a name. *every* is set when that pass did not run."""
+    candidates: list[tuple[int, int, Finding]] = []
+    lowered = full_line[:_MAX_LINE_LENGTH].lower()
+    if not any(part in lowered for part in _NAME_PARTS):
+        return candidates
+    line = full_line[: _MAX_LINE_LENGTH + _KEYWORD_RETRY_ENDPOS] if capped else full_line
+    for text in iter_quoted_texts(line, _MAX_LINE_LENGTH, every=every):
+        if any(s <= text.start and text.end <= e for s, e, _ in known):
+            continue
+        if len(text.quote) == 3 and text.name_end >= 0 and not every:
+            # password = """x""": the assignment pass knows one quote only.
+            name = _ASSIGN_LHS_RE.search(line[max(0, text.name_end - 200) : text.name_end])
+            if name and len(line[text.start : text.end].split()) == 1:
+                cand = judge(name.group('var'), text.start, text.end)
+                if cand is not None:
+                    candidates.append(cand)
+                    continue
+        for value in iter_text_values(line, text, _MAX_LINE_LENGTH):
+            if value.end == len(line) < len(full_line):
+                continue  # it goes on past the part of a long line that is read
+            if candidates and value.start < candidates[-1][1]:
+                continue
+            if not _is_text_secret(line[value.start : value.end], value.loose):
+                continue
+            cand = judge(value.var, value.start, value.end)
+            if cand is not None:
+                candidates.append(cand)
+    return candidates
+
+
 def scan_line(
     lineno: int,
     line: str,
@@ -1526,6 +1626,44 @@ def scan_line(
                 logged_allowlist_lines=logged_allowlist_lines,
             )
         )
+
+    # --- 4. Credentials inside quoted text ---
+    if has_sign and ('"' in scan_text or "'" in scan_text):
+        texts = _scan_quoted_texts(
+            full_line=full_line,
+            capped=capped,
+            filepath=filepath,
+            lineno=lineno,
+            every=not run_assignment,
+            known=candidates,
+            judge=lambda var, start, end: _evaluate_assignment_candidate(
+                var,
+                full_line[start:end],
+                start,
+                end,
+                full_line=full_line,
+                capped=capped,
+                filepath=filepath,
+                lineno=lineno,
+                min_len=min_len,
+                ent_threshold=ent_threshold,
+                config=config,
+                allowlist=allowlist,
+                safe_set=safe_set,
+                accept_part=accept_part,
+                logged_allowlist_lines=logged_allowlist_lines,
+            ),
+        )
+        # The assignment pass can have cut the same value at a sign in it, or have taken
+        # the text after it as well. A token or a URL at that place is kept as it is.
+        ends = {start: end for start, end, _finding in texts}
+        candidates = [
+            (start, end, f)
+            for start, end, f in candidates
+            if start not in ends
+            or not f['type'].startswith('variable:')
+            or (end >= ends[start] and not _TEXT_AFTER_VALUE_RE.match(full_line, ends[start], end))
+        ] + texts
 
     return _dedup_findings(candidates, accept_part)
 
@@ -3165,6 +3303,56 @@ def _refuse_encoded_lines(findings: list[Finding], block_lines: set[int]) -> Non
             f['refuse_reason'] = _ENCODED_REASON
 
 
+# The quotes are looked for first, then the name in front of them: a search that starts at
+# each word is slow in a file of encoded data.
+_NAMED_BLOCK_RE = re.compile(
+    r'(?P<q>"""|\'\'\')'
+    r'(?=(?P<text>\\?\s{0,256}(?P<val>[^\s"\'`]{1,4096})\\?\s{0,256})(?P=q))'
+)
+_BLOCK_NAME_RE = re.compile(r'(?P<var>[\w.\-]{1,128})["\']?\s*(?::=|[:=])\s*[A-Za-z]{0,2}\Z')
+
+
+def _scan_named_blocks(
+    filepath: str,
+    lines: list[str],
+    full_text: str,
+    findings: list[Finding],
+    config: Config | None,
+    allowlist: AllowList | None,
+    line_offset: int,
+    only_lines: set[int] | None,
+) -> None:
+    """Find a value that stands alone on its line in triple quotes under a credential
+    name. The line passes see the name and the value on different lines."""
+    if '"""' not in full_text and "'''" not in full_text:
+        return
+    taken = {f['line'] for f in findings}
+    pos, lineno = 0, 1
+    for m in _NAMED_BLOCK_RE.finditer(full_text):
+        if '\n' not in m['text']:
+            continue
+        name = _BLOCK_NAME_RE.search(full_text, max(0, m.start() - 200), m.start())
+        if name is None or CRED_VAR_PATTERNS.search(name['var']) is None:
+            continue
+        lineno += full_text.count('\n', pos, m.start('val'))
+        pos = m.start('val')
+        text = lines[lineno - 1].rstrip()
+        number = lineno + line_offset
+        if (
+            (only_lines is not None and number not in only_lines)
+            or has_inline_suppression(text)
+            or DYNAMIC_LOOKUP_RE.search(text)
+            or number in taken
+        ):
+            continue
+        # Judged as the same value in plain quotes is.
+        line = f'{name["var"]} = "{m["val"]}"'
+        for f in scan_line(number, line, filepath, config=config, allowlist=allowlist):
+            f['raw'] = text
+            findings.append(f)
+            taken.add(number)
+
+
 def _scan_multiline_strings(
     filepath: str,
     lines: list[str],
@@ -3181,6 +3369,11 @@ def _scan_multiline_strings(
     string blocks and runs the value-pattern scan on the combined text. With
     *only_lines* (the lines a commit adds), a value counts on those lines alone.
     """
+    full_text = ''.join(lines)
+    _scan_named_blocks(
+        filepath, lines, full_text, existing_findings, config, allowlist, line_offset, only_lines
+    )
+
     # A value already reported (by the line scan, for a token on a normal line
     # inside the block, or by another rule here) is not reported again at the
     # block's opening line, where the redactor would not find it and would
@@ -3205,7 +3398,6 @@ def _scan_multiline_strings(
     # Find triple-quote blocks (Python) and template literal blocks (JS/TS)
     delimiters = [('"""', '"""'), ("'''", "'''"), ('`', '`')]
 
-    full_text = ''.join(lines)
     # Values found in blocks, in scan order, with the copies of each:
     # (block, opening line, rule label, severity, value, copies). Findings are
     # made after every block is read, so whether a copy in a hash field counts

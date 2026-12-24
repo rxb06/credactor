@@ -5,7 +5,7 @@ Credactor is a **developer-side tool** that finds hardcoded credentials in sourc
 ## What Credactor Protects Against
 
 - Accidentally committing hardcoded API keys, tokens, passwords, and private keys.
-- Credentials in assignment statements, XML attributes, connection strings, PEM blocks, and multi-line strings. A random value assigned directly as a Python triple-quoted string (`password = """..."""`) is missed when it has no known token format.
+- Credentials in assignment statements, XML attributes, connection strings, PEM blocks, and multi-line strings.
 - Re-flagging already-redacted values (the sentinel `REDACTED_BY_CREDACTOR` is in the safe-values list).
 - **Ingesting external scanner output:** findings from Gitleaks (`--from-gitleaks FILE`), TruffleHog (`--from-trufflehog FILE`) or Betterleaks (`--from-betterleaks FILE`) are merged into the redaction pipeline, deduplicated against native findings (severity merged to the higher value on a duplicate), and still pass through `.credactorignore` suppression. Ingestion requires a **directory** target so report-relative file paths resolve correctly. Only Betterleaks 1.x reports are read. A 2.x report exits 2.
 

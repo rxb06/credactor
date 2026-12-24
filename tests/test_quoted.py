@@ -1,0 +1,191 @@
+"""Credentials inside quoted text that is assigned to a name, and in triple quotes.
+
+All values are synthetic and built while the tests run."""
+
+import random
+import string
+import time
+
+import pytest
+
+from credactor.config import Config
+from credactor.redactor import fix_all
+from credactor.scanner import _scan_named_blocks, scan_file, scan_line
+
+MARK = 'REDACTED_BY_CREDACTOR'
+PW = 'aB3xK7' + 'qLm2Zt9R'
+
+FORMS = [
+    ('a.py', 'conn = "host=h password={S} dbname=x"\n'),
+    ('a.py', "conn = 'host=h password={S} dbname=x'  # local\n"),
+    ('a.py', 'cmd = "mysql --password={S} db"\n'),
+    ('a.py', 'run(c="PASSWORD={S}&&run_me", t=3)\n'),
+    ('a.py', 'cmd = "PASSWORD={S}|grep x"\n'),
+    ('a.py', 'cmd = "sh -c \'mysql --password={S}\' x"\n'),
+    ('a.py', 'cfg = {"dsn": "host=h password={S}"}\n'),
+    ('a.py', 'dsn = os.environ.get("D", "host=h password={S} dbname=x")\n'),
+    ('a.py', 'connect(dsn="host=h password={S}")\n'),
+    ('a.py', 'def f(dsn="host=h password={S}"):\n'),
+    ('a.py', 'msg = "login with password: {S} now"\n'),
+    ('a.py', 'body = \'{"user": "bob", "password": "{S}"}\'\n'),
+    ('a.py', 'body = "user=bob&password={S}&x=1"\n'),
+    ('a.py', 'text = "password={S}\\n"\n'),
+    ('a.js', 'const d = process.env.D || "host=h password={S} dbname=x";\n'),
+    ('a.java', 'String j = "{\\"password\\": \\"{S}\\"}";\n'),
+    ('a.cs', 'var c = "Server=h;Password={S};Db=x";\n'),
+    ('web.config', '<add connectionString="Server=h;Password={S};Db=x" />\n'),
+    ('a.yaml', 'dsn: "host=h password={S} dbname=x"\n'),
+    ('.env', 'DSN="host=h password={S} dbname=x"\n'),
+    ('a.py', 'password = """{S}"""\n'),
+    ('a.py', "api_key = '''{S}'''\n"),
+    ('a.py', 'f(password="""{S}""", t=3)\n'),
+    ('a.py', 'password = """\n{S}\n"""\n'),
+    ('a.py', 'password = """\\\n{S}"""\n'),
+    ('a.py', 'x = """a b"""\npassword="""\n{S}\n"""\n'),
+    ('a.py', 'password = r"""{S}"""\n'),
+    ('a.py', 'conn = r"user=a|password={S}|x=2"\n'),
+    ('a.py', 'conn = r"password={S}\\n"\n'),
+    ('a.rb', 'c => "user=a password={S}\\nx=2",\n'),
+    ('a.py', 'x = \'"\'; conn = "password={S}"\n'),
+    ('a.py', 'x = "\\\\"; conn = "password={S}"\n'),
+    ('a.xml', '<add connectionString="Server=h;Password=&quot;{S}&quot;;Db=x" />\n'),
+    ('a.xml', '<add cfg="{&#34;password&#34;: &#34;{S}&#34;, &#34;a&#34;: 1}" />\n'),
+    ('a.xml', '<add value="user=bob&amp;password={S}&amp;x=1" />\n'),
+]
+
+
+def fix(make_file, name, text, **options):
+    path = make_file(name, text)
+    config = Config(no_backup=True, **options)
+    root = path[: -len(name)]
+    assert fix_all(scan_file(path, config=config), root, config) == 0
+    with open(path, encoding='utf-8') as fh:
+        after = fh.read()
+    assert scan_file(path, config=config) == []
+    return after
+
+
+def values(line, name='a.py'):
+    return [f['full_value'] for f in scan_line(1, line, name)]
+
+
+@pytest.mark.parametrize('name,text', FORMS)
+def test_found_and_nothing_else_replaced(make_file, name, text):
+    assert fix(make_file, name, text.replace('{S}', PW)) == text.replace('{S}', MARK)
+
+
+@pytest.mark.parametrize('name,text', FORMS)
+@pytest.mark.parametrize('mode', ['env', 'mask'])
+def test_other_modes(make_file, name, text, mode):
+    after = fix(make_file, name, text.replace('{S}', PW), replace_mode=mode)
+    before, _, behind = text.partition('{S}')
+    assert PW not in after
+    assert after.startswith(before.rstrip('"\'\\'))
+    assert after.endswith(behind.lstrip('"\'\\'))
+
+
+@pytest.mark.parametrize('sign', list('!#$%&)*+,-/:<=>?@[]^_{|}~'))
+@pytest.mark.parametrize(
+    'text', ['conn = "host=h password={S} dbname=x"', 'c = "Server=h;Password={S};Db=x";']
+)
+def test_password_with_a_sign_is_taken_whole(text, sign):
+    password = 'aB3xK7' + sign + 'Lm2Zt9R'
+    assert values(text.replace('{S}', password)) == [password]
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        'enter your password: then press OK',
+        'Password: must have at least 8 characters',
+        'missing token: check the documentation',
+        'password: required, token: optional',
+        'invalid password=%s for user=%s',
+        'password={password} dbname={name}',
+        'password=${DB_PASSWORD} dbname=x',
+        'password=$DB_PASSWORD dbname=x',
+        'password=<your-password> host=h',
+        'password=request.form.password',
+        'password=basic_credentials[1]',
+        'password=your_password_here',
+        'password=changeme host=h',
+        'password=' + MARK + ' host=h',
+        'token=([A-Za-z0-9]+)&',
+        'UPDATE users SET password=:new_password',
+        'grant_type=client_credentials&client_secret=',
+        'https://h.example.com/x?page_token=next&token=first',
+        "password='the name of the user'",
+        'token=(?P<token>[0-9a-f]{40})',
+        'token=[A-Za-z0-9_-]{20,}',
+        '^token: ([a-zA-Z0-9]+)$',
+        r'password: ^(?=.*[A-Z])(?=.*\d).{8,}$',
+        r'password: \x1b[31m%s\x1b[0m',
+        'docker login --password-file=/run/secrets/db_password',
+    ],
+)
+@pytest.mark.parametrize('line', ['x = "{T}"', 'f(help="{T}")', 'x = os.getenv("X", "{T}")'])
+def test_ordinary_text_is_not_reported(line, text):
+    assert values(line.replace('{T}', text)) == []
+
+
+@pytest.mark.parametrize('sign', ['.', '('])
+def test_password_that_reads_as_code_is_missed(sign):
+    # The same holds for password = "...": a member or a call. The manual says so.
+    password = 'aB3xK7' + sign + 'Lm2Zt9R'
+    assert values(f'password = "{password}"') == []
+    assert values(f'conn = "host=h password={password} dbname=x"') == []
+
+
+def test_text_between_two_strings_is_code():
+    assert values('u = "password=" + quote(password=user1.name9) + "&x=1"') == []
+
+
+def test_two_passwords_on_one_line():
+    other = PW[::-1]
+    line = f'a, b = dict(d="password={PW} x"), dict(d="password={other} x")'
+    assert values(line) == [PW, other]
+
+
+def test_token_and_url_inside_a_quoted_value_are_kept_apart(make_file):
+    # The whole value took the place of the two findings, and the URL stayed.
+    token = 'AKIA' + 'RA5X6OW3KDHKGE4K'
+    text = 'f(dsn=\'api_key = "{U}, Bearer {T} and more"\')\n'
+    line = text.replace('{U}', f'https://bob:{PW}@h/db').replace('{T}', token)
+    expected = text.replace('{U}', MARK).replace('{T}', MARK)
+    assert fix(make_file, 'a.py', line) == expected
+
+
+@pytest.mark.parametrize('password', ['yZIe*f7Ja1hR&&56', 'DByvp7KX7b75m8Q&'])
+def test_whole_value_of_an_argument_is_kept(password):
+    line = 'c = connect(dsn="host=h password={S} dbname=x")'
+    assert values(line.replace('{S}', password)) == [password]
+
+
+def test_ignore_comment_covers_the_block(make_file):
+    path = make_file('a.py', f'password = """\n{PW}  # credactor:ignore\n"""\n')
+    assert scan_file(path, config=Config()) == []
+
+
+def test_random_passwords_are_found():
+    rng = random.Random(5)
+    signs = string.ascii_letters + string.digits
+    for _ in range(300):
+        password = 'a1' + ''.join(rng.choice(signs) for _ in range(14))
+        assert values(f'conn = "host=h password={password} dbname=x"') == [password]
+
+
+@pytest.mark.parametrize('part', ['x="', 'x="\\"', 'x = "password=a,', 'x = "password: then" '])
+def test_long_lines_stay_fast(part):
+    line = part * (200_000 // len(part))
+    start = time.perf_counter()
+    scan_line(1, line, 'a.py')
+    assert time.perf_counter() - start < 2
+
+
+def test_block_search_stays_fast_in_a_file_of_encoded_data():
+    text = 'a' * 2_000_000 + '"""'
+    start = time.perf_counter()
+    findings = []
+    _scan_named_blocks('a.py', text.splitlines(True), text, findings, None, None, 0, None)
+    assert findings == []
+    assert time.perf_counter() - start < 2
