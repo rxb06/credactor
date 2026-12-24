@@ -3796,3 +3796,73 @@ class TestRunFromTheScannedFolder:
         fixed = self._run(tmp_path, '--fix-all', '--yes', '--no-backup', '.', **env)
         assert fixed.returncode == 0
         assert 'REDACTED_BY_CREDACTOR' in (tmp_path / name).read_text()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Windows keeps a directory in use')
+class TestDeletedWorkingDirectory:
+    """A run started in a directory that was removed ends with one error line."""
+
+    _MODULE = ('-m', 'credactor')
+    _SAFE = ('-P', '-m', 'credactor')
+    _MAIN = ('-c', 'from credactor.cli import main; main()')
+
+    def _run(self, tmp_path, form, *args):
+        """Run credactor from a directory that is removed just before it starts."""
+        gone = tmp_path / 'gone'
+        gone.mkdir()
+        start = (
+            'import os, sys; os.chdir(sys.argv[1]); os.rmdir(sys.argv[1]); '
+            'os.execv(sys.executable, [sys.executable, *sys.argv[2:]])'
+        )
+        root = str(Path(credactor.__file__).resolve().parents[1])
+        return subprocess.run(
+            [sys.executable, '-c', start, str(gone), *form, *args],
+            capture_output=True,
+            text=True,
+            env={**os.environ, 'PYTHONPATH': root},
+        )
+
+    @pytest.mark.parametrize('form', [_MODULE, _SAFE, _MAIN], ids=['module', 'safe', 'main'])
+    @pytest.mark.parametrize(
+        'args',
+        [
+            (),
+            ('--ci', '.'),
+            ('--staged', '.'),
+            ('--dry-run', 'src'),
+            ('--ci', '--from-gitleaks', 'x.json', '.'),
+        ],
+    )
+    def test_relative_target_is_one_error_line(self, tmp_path, form, args):
+        result = self._run(tmp_path, form, *args)
+        assert result.returncode == 2
+        assert result.stdout == ''
+        lines = result.stderr.splitlines()
+        assert len(lines) == 1
+        assert lines[0].startswith('[ERROR] the current working directory cannot be used')
+
+    def test_relative_backup_directory_is_one_error_line(self, tmp_path):
+        app = tmp_path / 'app.py'
+        app.write_text(TestRunFromTheScannedFolder._LINE)
+        args = ('--fix-all', '--yes', '--secure-backup-dir', 'bk', str(app))
+        result = self._run(tmp_path, self._MODULE, *args)
+        assert result.returncode == 2
+        assert len(result.stderr.splitlines()) == 1
+        assert app.read_text() == TestRunFromTheScannedFolder._LINE
+
+    @pytest.mark.parametrize('form', [_MODULE, _SAFE, _MAIN], ids=['module', 'safe', 'main'])
+    def test_absolute_target_is_scanned(self, tmp_path, form):
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        (repo / 'app.py').write_text(TestRunFromTheScannedFolder._LINE)
+        result = self._run(tmp_path, form, '--ci', str(repo))
+        assert result.returncode == 1
+        assert 'api_key' in result.stdout
+        assert 'Traceback' not in result.stderr
+
+    @pytest.mark.parametrize('flag', ['--version', '--help'])
+    def test_version_and_help_work(self, tmp_path, flag):
+        result = self._run(tmp_path, self._MODULE, flag)
+        assert result.returncode == 0
+        assert 'credactor' in result.stdout
+        assert result.stderr == ''

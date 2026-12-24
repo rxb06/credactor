@@ -648,6 +648,22 @@ def _validate_replacement(config: Config) -> None:
         )
 
 
+def _validate_working_dir(config: Config) -> None:
+    """Exit 2 when a relative path needs a working directory that is gone (a
+    reaped CI workspace). A run that is given absolute paths does not need it.
+    """
+    try:
+        os.getcwd()
+    except OSError as exc:
+        paths = (config.target, config.secure_backup_dir or config.target)
+        if not all(Path(p).is_absolute() for p in paths):
+            _fatal(
+                'the current working directory cannot be used, it may have been deleted: %s. '
+                'Change to another directory, or give absolute paths.',
+                exc,
+            )
+
+
 def _validate_target(target: str) -> Path:
     """Resolve and validate the scan target; exit(2) on protected/home paths.
 
@@ -952,6 +968,7 @@ def _main_inner(argv: list[str] | None = None) -> None:
     _configure_log(verbose=config.verbose)
 
     target = config.target
+    _validate_working_dir(config)
     target_resolved_path = _validate_target(target)
 
     # An explicit --config that doesn't resolve to a file is fatal: silently

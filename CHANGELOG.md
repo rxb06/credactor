@@ -262,6 +262,10 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   `credactor app.py` refused the `.credactor.toml` in the same directory, because
   the file itself was taken as the project root. It is now loaded, also with
   `--config` under `--ci`. A config in a parent directory is still refused.
+- **Deleted working directory.** `python -m credactor` started in a directory
+  that was removed ended with a traceback and exit 1, the code for findings, and
+  `credactor .` with a traceback and exit 2. Both now print one `[ERROR]` line and
+  exit 2. With absolute paths both scan as usual.
 
 ## [2.7.5] - 2026-10-22
 
