@@ -225,8 +225,10 @@ staged secret exits **1** and leaves the working file **unmodified**.
   read. A `[WARN]` names it and the run exits 2, with or without `--fail-on-error`.
   Save the file again, best as UTF-8. A directory scan warns about such a file too,
   and exits 2 only with `--fail-on-error`. If the odd byte is not at the end, or is
-  an extra NUL, it can exit 0 even then. A line of plain text that was appended to a
-  UTF-16 file (`echo >>`) is treated the same way by `--staged`. A directory scan reads
+  an extra NUL, it can exit 0 even then. A line such as `TOKEN=<token>` in plain text
+  that was appended to a UTF-16 file (`echo >>`) is treated the same way by `--staged`.
+  When the number of bytes stays even, a line without a name and a `=` or `:` in front
+  of the secret is not noticed there either. A directory scan reads
   it as Chinese characters when the number of bytes stays even: it finds no secret in
   it and exits 0 without a warning. Look at such a line before you save the file again.
 - **Secrets beside a file that cannot be read.** `--staged` lists what it found in the
@@ -1642,7 +1644,9 @@ detail; these are the behaviours most likely to surprise.)
   (`PASSWORD=<part>&river`), it stays in the file, so put quotes around such a password.
   `&&` and `||` always end an unquoted value. In quotes, in a heredoc and in a comment
   one sign belongs to the value. `&&` and `||` end it there only in front of a word in
-  small letters, a path, a `$` or a `NAME=`.
+  small letters, a path, a `$` or a `NAME=`. When the part in front of the sign is a
+  placeholder (`PASSWORD=Test&London`), nothing is reported and the run can exit 0,
+  unless the part behind it is 8 or more characters that mix letters and digits.
   A short or plain password that stands twice on the line
   (`USER=admin PASSWORD=admin&&deploy_all`) is reported but not rewritten, and the run
   exits 1. Remove it by hand: quotes do not help here, since `PASSWORD="admin"` is not
@@ -1671,13 +1675,15 @@ detail; these are the behaviours most likely to surprise.)
   (`"password='two words'"`), only text counts that has a word of 8 or more characters
   with letters and digits, or one that reads as random. Names joined by `_` or `-`, paths made of words
   (`/run/secrets/db_password`) and text that reads as code or as a regular expression are
-  left. So are references: `{name}`, `${NAME}`, `$(command)`, `@NewPassword`, `%NAME%`,
+  left. So are references: `{name}`, `${NAME}`, `$(command)`, `@NewPassword` in an SQL
+  statement, `%NAME%`,
   `((name))`, `__NAME__`, `arn:aws:...` and `@Microsoft.KeyVault(...)`. Random passwords of 16 letters and digits were all found, and of those with
   `!@#$%^&*` about 97 in 100. With all kinds of punctuation about 7 in 10 were found whole.
   One that reads as code, such as `word.word` or `word(word`, is missed, as it is in
   `password = "..."`. About 1 in 9 was cut, mostly at a `;`, and left its end in the
   file, and the run exits 0. The rest was not reported. When the same file holds the whole
-  password as a value of its own, it is replaced whole in both places.
+  password in quotes of its own, under a credential name, it is replaced whole in both
+  places.
 - **A password further inside a quoted argument.** In
   `send("user=bob&password=<password>")` and in
   `json.loads("{\"password\": \"<password>\"}")` the password is not found. The same holds

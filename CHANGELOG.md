@@ -265,8 +265,8 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 - **`--staged` and damaged UTF-16.** A staged UTF-16 file with an odd number of
   bytes was read as UTF-8. Its secrets were missed and the run exited 0, mostly
   without a warning. The file is now named in a `[WARN]` and the run exits 2, as
-  for any staged file that cannot be read. The same holds for a line of plain text
-  appended to a UTF-16 file. The findings in the other files are listed first; they
+  for any staged file that cannot be read. The same holds for a line such as
+  `TOKEN=<token>` in plain text appended to a UTF-16 file. The findings in the other files are listed first; they
   were dropped when a staged file could not be read.
 - **False 100-commit warning.** `--scan-history` said that older commits were not
   scanned when the repository held more than 100 commits in all, although the
