@@ -772,7 +772,7 @@ def scan_git_history(
         # Without this, an all-clear looks the same as for a clean repository
         # that was scanned to its first commit.
         logger.warning(
-            'history scan covered only the most recent %d commits — older '
+            'history scan covered only the most recent %d commits, older '
             'commits were NOT scanned. To audit full history use a '
             'dedicated history scanner (see manual: Limitations).',
             max_commits,

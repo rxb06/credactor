@@ -685,7 +685,7 @@ stays, so check for one after an interrupted run. A single-pass overwrite is
   skipped.
 - **Encoding:** UTF-8 (including BOM), Latin-1, and UTF-16 with an ASCII-dominant
   payload (with or without BOM, recognised by its NUL byte-parity signature) work
-  out of the box. Other encodings (for example UTF-32, mixed-script UTF-16) need
+  without an extra. Other encodings (for example UTF-32, mixed-script UTF-16) need
   the optional `charset-normalizer` (`[encoding]`) extra
   (`pip install 'credactor[encoding]'` or `uv tool install 'credactor[encoding]'`;
   the Homebrew formula already includes it). Without it such a file is read as
@@ -1700,8 +1700,8 @@ detail; these are the behaviours most likely to surprise.)
   text that is assigned to a name, `--fix-all` also replaces a URL without a password
   (`run: "DATABASE_URL=postgres://localhost:5432/test npm test"`), the path of a key
   file such as `--private-key=/root/.ssh/id_ed25519`, and the name of a secret with a
-  number of its own (`orders-db-password-2:latest`). Look at the output of `--dry-run` first, and put `credactor:ignore` in a comment
-  on such a line.
+  number of its own (`orders-db-password-2:latest`). Look at the output of `--dry-run`
+  first, and put `credactor:ignore` in a comment on such a line.
 - **A password further inside a quoted argument.** In
   `send("user=bob&password=<password>")` and in
   `json.loads("{\"password\": \"<password>\"}")` the password is not found. The same holds
