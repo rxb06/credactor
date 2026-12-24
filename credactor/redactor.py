@@ -22,6 +22,7 @@ from ._log import logger, use_log_masker
 from .config import DEFAULT_REPLACEMENT, Config
 from .masking import mask_spans, partial_mask
 from .patterns import ASSIGNMENT_RE, VALUE_PATTERN_ENV_NAMES, _hash_keyed, _known_format
+from .scanner import scan_line
 from .suppressions import AllowList, has_inline_suppression
 from .types import Finding
 from .utils import (
@@ -421,6 +422,67 @@ def _is_key_block(text: str) -> bool:
     return begin >= 0 and 'PRIVATE KEY' in upper and upper.find('-----END', begin) > begin
 
 
+def _whole_key_lines(findings: list[Finding]) -> set[tuple[str, int]]:
+    """The (file, line) of each finding whose value is a whole private key on
+    one line and may be replaced. Only a report names such a value."""
+    return {
+        (f['file'], f['line'])
+        for f in findings
+        if f['type'].startswith('external:')
+        and _is_key_block(f['full_value'])
+        and '\n' not in f['full_value']
+        and '\r' not in f['full_value']
+        and not _is_key_header(f)
+        and not f.get('refuse_reason')
+    }
+
+
+def _is_key_header(finding: Finding) -> bool:
+    """Whether *finding* stands for a private key by its header line. It is not
+    replaced itself, since that would leave the key without its header."""
+    value = finding['full_value']
+    return finding['type'].endswith('private key block') or (
+        _holds_key_marker(value) and not _is_key_block(value)
+    )
+
+
+# The scan reports only the key on a key's line, so replacing the key alone would
+# end the run as resolved with the other secret unseen.
+_BESIDE_KEY_REASON = (
+    'another secret stands on this line beside the private key; once the key is '
+    'gone, the next scan reports it, so run credactor again'
+)
+
+
+def _secret_beside_key(
+    header: Finding, findings: list[Finding], config: Config, allowlist: AllowList | None
+) -> bool:
+    """Whether the line of *header*, the scan's own finding with the whole line
+    as its value, still holds a secret without the values that *findings* name."""
+    text = header['full_value']
+    on_line = [
+        f['full_value']
+        for f in findings
+        if (f['file'], f['line']) == (header['file'], header['line']) and not _is_key_header(f)
+    ]
+    for value in sorted(on_line, key=len, reverse=True):
+        text = text.replace(value, DEFAULT_REPLACEMENT)
+    if _holds_key_marker(text):
+        return False  # refused for the marker, see _apply_findings
+    return bool(scan_line(header['line'], text, header['file'], config=config, allowlist=allowlist))
+
+
+def _warn_key_header(filepath: str, lineno: int) -> None:
+    logger.warning(
+        '%s:%d: refusing to redact a multi-line private key block: '
+        'replacing its header line would leave the key material in the '
+        'file while the next scan reports it clean. Rotate the key and '
+        'remove the block manually.',
+        filepath,
+        lineno,
+    )
+
+
 def _format_url_part_replacement(finding: Finding, value: str, replacement: str) -> str:
     """Keep the ':' before and the '@' after a URL password when the
     finding includes them."""
@@ -451,9 +513,8 @@ def _replace_one(
     """Replace *finding* in *lines*, warning when it cannot be. Returns
     'replaced', 'failed', or 'refused' for a replacement refused on purpose.
     *marker_lines* caches, per line index, whether the line holds a key marker
-    (a replacement never adds one, and a marker line is only ever changed when
-    the whole key goes). *shell_states* is filled once per shell script, for env
-    mode."""
+    (a replacement never adds one, and takes away all of them or none).
+    *shell_states* is filled once per shell script, for env mode."""
     lineno = finding['line']
     value = finding['full_value']
     idx = lineno - 1
@@ -523,6 +584,7 @@ def _replace_one(
         )
         return 'refused'
     lines[idx] = new_line
+    marker_lines[idx] = False  # any marker went with the key just replaced
     if config.replace_mode == 'mask':
         if finding.get('no_sweep'):
             config.mask_fallback += 1
@@ -1369,7 +1431,12 @@ def _refuse_reason(filepath: str, finding: Finding) -> str | None:
     return _BACKUP_REASON if name.endswith('.bak') else finding.get('refuse_reason')
 
 
-def _writable_findings(filepath: str, file_findings: list[Finding]) -> tuple[list[Finding], int]:
+def _writable_findings(
+    filepath: str,
+    file_findings: list[Finding],
+    config: Config,
+    allowlist: AllowList | None = None,
+) -> tuple[list[Finding], int]:
     """Split off the findings that must not be written here, warning for
     each; returns the rest and how many were refused."""
     # SR-16: nothing under .git (repository metadata and hooks, not source) is
@@ -1380,13 +1447,12 @@ def _writable_findings(filepath: str, file_findings: list[Finding]) -> tuple[lis
         logger.warning('%s: not rewritten: the path is inside .git.', filepath)
         return [], len(file_findings)
     writable: list[Finding] = []
+    whole_keys = _whole_key_lines(file_findings)
     for f in file_findings:
         if reason := _refuse_reason(filepath, f):
             # A backup, or marked at ingest: reported, never written.
             logger.warning('%s:%d: not rewritten: %s.', filepath, f['line'], reason)
-        elif f['type'].endswith('private key block') or (
-            _holds_key_marker(f['full_value']) and not _is_key_block(f['full_value'])
-        ):
+        elif _is_key_header(f):
             # The finding carries only its BEGIN header line as the match
             # value: a line-based replacement would rewrite the header, leave
             # the key material and END marker in the file, and, with the
@@ -1394,15 +1460,14 @@ def _writable_findings(filepath: str, file_findings: list[Finding]) -> tuple[lis
             # the value decides, so an ingested header typed by a report's
             # rule id is refused too; the type is only an extra trigger. A
             # value holding the whole block (BEGIN to END on one line) takes
-            # the key with it, so it may be replaced.
-            logger.warning(
-                '%s:%d: refusing to redact a multi-line private key block: '
-                'replacing its header line would leave the key material in the '
-                'file while the next scan reports it clean. Rotate the key and '
-                'remove the block manually.',
-                filepath,
-                f['line'],
-            )
+            # the key with it, so it may be replaced. When a report names the
+            # whole key on the same line, _apply_findings decides.
+            if (f['file'], f['line']) not in whole_keys:
+                _warn_key_header(filepath, f['line'])
+            elif _secret_beside_key(f, file_findings, config, allowlist):
+                logger.warning('%s:%d: not resolved: %s.', filepath, f['line'], _BESIDE_KEY_REASON)
+            else:
+                writable.append(f)
         elif '\n' in f['full_value'] or '\r' in f['full_value']:
             # A replacement works within one line; a value holding a line break
             # cannot match there, and one ending in it would join two lines.
@@ -1441,7 +1506,7 @@ def batch_replace_in_file(
     if not file_findings:
         return 0, 0
 
-    writable, refused = _writable_findings(filepath, file_findings)
+    writable, refused = _writable_findings(filepath, file_findings, config, allowlist)
     if refused:
         # Re-enter with the refused findings stripped, so every downstream
         # outcome (success, symlink refusal, read/write errors) counts them
@@ -1554,6 +1619,8 @@ def _apply_findings(
     orig_lines: dict[int, str] = {}
     replaced_spans: dict[int, list[tuple[int, int]]] = {}
 
+    headers = [f for f in file_findings if _is_key_header(f)]
+    file_findings = [f for f in file_findings if not _is_key_header(f)]
     ordered = sorted(
         file_findings,
         key=lambda f: (f['line'], len(f['full_value']), not f['type'].startswith('external:')),
@@ -1585,6 +1652,15 @@ def _apply_findings(
         if outcome == 'refused':
             refused_here += 1
             refused_values.add(finding['full_value'])
+    for finding in headers:
+        # The header is gone only when another finding took the whole key.
+        if finding['line'] in replaced_lines and not _holds_key_marker(lines[finding['line'] - 1]):
+            replaced += 1
+            continue
+        _warn_key_header(filepath, finding['line'])
+        failed += 1
+        failed_lines.add(finding['line'])
+        refused_here += 1
     # H10 + value-global sweep: see _sweep_stray_copies. Lines owned by known
     # findings the caller did not approve here (sweep_exclude_lines) and lines
     # whose own replacement just failed keep their content: each finding's
@@ -1648,13 +1724,22 @@ def interactive_review(
         return _interactive_review_inner(findings, root, config, allowlist)
 
 
-def _one_per_value(findings: list[Finding]) -> list[Finding]:
+def _one_per_value(
+    findings: list[Finding], config: Config, allowlist: AllowList | None = None
+) -> list[Finding]:
     """The findings to ask about, one for each value on a line. Two cannot be judged
     apart: an exclusion covers the whole line, and the first 'y' would replace the copy
-    that a later 'n' is about. One answer covers every copy on the line."""
+    that a later 'n' is about. One answer covers every copy on the line. It also covers
+    the header of a private key when a report names the whole key on that line. The
+    header stays, marked, when another secret stands beside the key."""
     seen: dict[tuple[str, int, str], int] = {}
     kept: list[Finding] = []
+    whole_keys = _whole_key_lines(findings)
     for f in findings:
+        if _is_key_header(f) and (f['file'], f['line']) in whole_keys:
+            if _secret_beside_key(f, findings, config, allowlist):
+                kept.append({**f, 'refuse_reason': _BESIDE_KEY_REASON})
+            continue
         key = (f['file'], f['line'], f['full_value'])
         if key not in seen:
             seen[key] = len(kept)
@@ -1683,7 +1768,7 @@ def _interactive_review_inner(
 ) -> int:
     root_path = Path(root).resolve()
 
-    findings = _one_per_value(findings)
+    findings = _one_per_value(findings, config, allowlist)
 
     total = len(findings)
     replaced = 0

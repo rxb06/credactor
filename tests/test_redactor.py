@@ -33,6 +33,7 @@ from credactor.redactor import (
 )
 from credactor.report import print_report
 from credactor.scanner import scan_file, scan_line
+from credactor.suppressions import AllowList
 from credactor.utils import preview
 from credactor.walker import walk_and_scan
 from tests._straddle_samples import (
@@ -7222,3 +7223,107 @@ class TestOnlyOwnFilesAreRemoved:
         before = len(os.listdir('/dev/fd'))
         assert self._run(sub) == (1, 0)
         assert len(os.listdir('/dev/fd')) == before
+
+
+class TestScanAlsoReportsTheReplacedKey:
+    """The scan reports a private key by its header line. When a report names
+    the whole key on that line and it is replaced, both findings are resolved."""
+
+    def _found(self, path, line=1, value=_JSON_KEY):
+        native = scan_file(path, config=Config())
+        assert [f['type'] for f in native] == ['pattern:private key block']
+        return deduplicate_findings([*native, _external(path, value, line, rule='private-key')])
+
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'mask'])
+    @pytest.mark.parametrize('name', ['sa.json', 'k.py', 'k.yml', '.env'])
+    def test_fix_all_counts_both_as_replaced(self, make_file, credactor_caplog, name, mode):
+        path = make_file(name, f'{{"private_key": "{_JSON_KEY}"}}\n')
+        config = Config(no_backup=True, replace_mode=mode)
+        assert fix_all(self._found(path), os.path.dirname(path), config) == 0
+        assert not any('private key' in r.getMessage() for r in credactor_caplog.records)
+        assert scan_file(path, config=config) == []
+
+    @pytest.mark.parametrize(('answer', 'unresolved'), [('y', 0), ('n', 1)])
+    def test_interactive_review_asks_once(self, make_file, monkeypatch, answer, unresolved):
+        path = make_file('k.py', f'KEY = "{_JSON_KEY}"\n')
+        asked = []
+        monkeypatch.setattr('builtins.input', lambda *a: asked.append(1) or answer)
+        config = Config(no_backup=True)
+        found = self._found(path)
+        assert interactive_review(found, os.path.dirname(path), config) == unresolved
+        assert len(asked) == 1
+        assert ('PRIVATE KEY' in Path(path).read_text(encoding='utf-8')) == bool(unresolved)
+
+    @pytest.mark.parametrize('interactive', [False, True])
+    def test_other_secret_on_the_line_is_not_passed_over(
+        self, make_file, monkeypatch, capsys, credactor_caplog, interactive
+    ):
+        # The scan reports only the key on this line, so exit 0 would hide the password.
+        path = make_file('k.py', f'KEY = "{_JSON_KEY}"; password = "{_PW}"\n')
+        root = os.path.dirname(path)
+        config = Config(no_backup=True)
+        monkeypatch.setattr('builtins.input', lambda *a: 'y')
+        run = interactive_review if interactive else fix_all
+        assert run(self._found(path), root, config) == 1
+        text = Path(path).read_text(encoding='utf-8')
+        assert text == f'KEY = "{_MARK}"; password = "{_PW}"\n'
+        out, err = capsys.readouterr()
+        said = out + err + ''.join(r.getMessage() for r in credactor_caplog.records)
+        assert 'another secret stands on this line' in said
+        assert run(scan_file(path, config=config), root, config) == 0
+        assert _PW not in Path(path).read_text(encoding='utf-8')
+
+    @pytest.mark.parametrize('named', [False, True])
+    def test_other_secret_that_is_named_or_allowed_does_not_count(self, make_file, named):
+        path = make_file('k.py', f'KEY = "{_JSON_KEY}"; password = "{_PW}"\n')
+        root = os.path.dirname(path)
+        found = self._found(path)
+        allowlist = None
+        if named:
+            found.append(_external(path, _PW))
+        else:
+            make_file('.credactorignore', f'value:{_PW}\n')
+            allowlist = AllowList(root)
+        assert fix_all(found, root, Config(no_backup=True), allowlist) == 0
+        assert (_PW in Path(path).read_text(encoding='utf-8')) == (not named)
+
+    def test_second_key_on_the_line_leaves_both_unresolved(self, make_file, credactor_caplog):
+        text = f'KEYS = ["{_JSON_KEY}", "{_JSON_KEY.replace("7", "8")}"]\n'
+        path = make_file('k.py', text)
+        tally = {}
+        result = batch_replace_in_file(path, self._found(path), Config(no_backup=True), tally=tally)
+        assert result == (0, 2)
+        assert tally == {'refused': 2}
+        assert Path(path).read_text(encoding='utf-8') == text
+        assert any('refusing to redact' in r.getMessage() for r in credactor_caplog.records)
+
+    @pytest.mark.parametrize('native_too', [False, True])
+    def test_key_with_the_scanners_own_type_stays_unresolved(
+        self, make_file, monkeypatch, native_too
+    ):
+        # Refused by its type, so it cannot stand in for the header's finding.
+        text = f'KEY = "{_JSON_KEY}"\n'
+        path = make_file('k.py', text)
+        found = [_external(path, _JSON_KEY, rule='private key block')]
+        if native_too:
+            found += scan_file(path, config=Config())
+        monkeypatch.setattr('builtins.input', lambda *a: 'y')
+        root = os.path.dirname(path)
+        assert interactive_review(found, root, Config(no_backup=True)) == len(found)
+        assert fix_all(found, root, Config(no_backup=True)) == len(found)
+        assert Path(path).read_text(encoding='utf-8') == text
+
+    def test_key_the_report_puts_on_another_line_is_still_refused(self, make_file):
+        path = make_file('k.py', f'\nKEY = "{_JSON_KEY}"\n')
+        result = batch_replace_in_file(path, self._found(path), Config(no_backup=True))
+        assert result == (0, 2)
+
+    def test_multi_line_key_in_the_same_file_is_still_refused(self, make_file, credactor_caplog):
+        block = _JSON_KEY.replace('\\n', '\n')
+        path = make_file('k.py', f'KEY = "{_JSON_KEY}"\nOTHER = """{block}"""\n')
+        native = scan_file(path, config=Config())
+        assert [f['line'] for f in native] == [1, 2]
+        found = [*native, _external(path, _JSON_KEY, rule='private-key')]
+        assert batch_replace_in_file(path, found, Config(no_backup=True)) == (2, 1)
+        assert Path(path).read_text(encoding='utf-8') == f'KEY = "{_MARK}"\nOTHER = """{block}"""\n'
+        assert any(':2: refusing' in r.getMessage() for r in credactor_caplog.records)

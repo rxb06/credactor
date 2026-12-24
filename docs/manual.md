@@ -1322,9 +1322,15 @@ a finding on that line is counted failed, and a copy left on it is named in a
 warning. The one exception is an ingested finding whose value holds the whole key,
 BEGIN to END, on one line (a service-account JSON file keeps its key that way).
 It is redacted, as long as no marker is left on the line afterwards. The native
-scan alone never redacts such a key. When the native scan reads the same file,
-its own finding is still counted as failed, so the run warns and exits 1 even
-though the key is gone. The next scan is clean.
+scan alone never redacts such a key. When the native scan reads the same file, it
+reports the key too. With the key gone from the line, `--fix-all` counts both
+findings as replaced (`2 replaced | 0 failed`) and exits 0. Interactive review asks
+once for the two and shows the ingested finding. The scan reports only the key on
+such a line. If another secret stands beside it that the report does not name, the
+key is replaced, but Credactor's own finding stays unresolved (`another secret stands
+on this line beside the private key`) and the run exits 1. Run it again to replace
+the other secret. If a marker is left, for example
+of a second key on the line, nothing on it changes and both count as failed.
 
 Betterleaks findings follow the external rule above. Betterleaks' `Match`
 field can span lines for some rules, so the `raw` context line of an ingested

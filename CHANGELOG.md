@@ -278,6 +278,12 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   the scan target. Only the file that this run made is now overwritten or removed. On
   Linux and macOS it is also found in the moved directory. A `[WARN]` names a backup or
   temp file that could not be removed.
+- **One-line private keys named by a report.** `--fix-all` removed a key that stands
+  on one line, as in a service-account JSON file, but counted Credactor's own finding
+  for the same line as failed and exited 1. It now counts as replaced when the whole
+  key is gone. Interactive review asks once for both. If another secret stands on the
+  same line, the finding stays unresolved and a message says to run again, since the
+  scan reports only the key there.
 
 ## [2.7.5] - 2026-10-22
 
