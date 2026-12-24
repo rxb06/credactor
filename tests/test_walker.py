@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -18,6 +19,7 @@ from credactor.walker import (
     _git_program,
     _is_safe_relpath,
     _parse_diff_plus_path,
+    _utf16_error,
     scan_git_history,
     scan_staged_files,
     walk_and_scan,
@@ -744,6 +746,22 @@ class TestStagedScanning:
         raw += b'#' * (len(raw) % 2)
         (_, errored), _ = self._scan_both(self._init_repo(tmp_dir), raw)
         assert [Path(e).name for e in errored] == ['u16.py']
+
+    @pytest.mark.parametrize('codec', ['utf-16-le', 'utf-16-be'])
+    @pytest.mark.parametrize('bom', ['', '\ufeff'])
+    def test_staged_chinese_text_is_not_damaged(self, tmp_dir, codec, bom):
+        # The bytes of these characters are printable ASCII and a line end.
+        text = '# \u6570\u636e\u5b58\u5728\u7528\u6237\u672c\u5730\u4e3b\u673a\u4e0a\r\n'
+        raw = (bom + text + 'host = "db1"\r\nport = 5432\r\n').encode(codec)
+        (_, errored), _ = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert errored == []
+
+    @pytest.mark.parametrize('line', [b'var a=1;' * 50_000, b'a b.c-' * 60_000, b'\na' * 90_000])
+    def test_long_plain_line_in_utf16_stays_fast(self, line):
+        raw = '\ufeffx = 1\r\n'.encode('utf-16-le') + line
+        start = time.perf_counter()
+        _utf16_error(raw, 'utf-16-le')
+        assert time.perf_counter() - start < 2
 
     def test_staged_ignored_file_is_not_read(self, tmp_dir):
         repo = self._init_repo(tmp_dir)

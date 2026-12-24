@@ -290,10 +290,12 @@ def _has_no_commits(root: str) -> bool:
     return not probe.stdout.strip()
 
 
-# A line of plain text with a sign in it, as "echo >>" adds it to a UTF-16 file. Read as
-# UTF-16 it becomes a few Chinese characters. Such characters can hold the same bytes,
-# but hardly a dozen in a row with a line end behind them.
-_PLAIN_LINE_RE = re.compile(rb'(?=[\t -~]{0,200}[=:])[\t -~]{16,}\r?\n(?!\x00)')
+# A line such as TOKEN=... in plain text, as "echo >>" adds it to a UTF-16 file. Read as
+# UTF-16 it becomes a few Chinese characters. Chinese text can hold the same bytes, but
+# hardly a name, a sign and a line end in this order right behind another line.
+_PLAIN_LINE_RE = re.compile(
+    rb'(?<=[\x00\n])[\w."\'$ \t-]{2,100}+[=:][\t -~]{6,}+(?:\r?\n(?!\x00)|\Z)'
+)
 _UTF16_BOMS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
 
 
