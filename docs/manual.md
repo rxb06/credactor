@@ -738,13 +738,13 @@ the project root. The **nearest** file found wins and is the only one loaded (no
 merging with parent configs). A config discovered **outside** the project root is
 refused unless passed explicitly with `--config`. The project root is the nearest
 ancestor directory that holds `.git`. With no `.git` above the target, the target
-itself is the root, so a `.credactor.toml` in a parent directory is found, refused
-with an `[ERROR]` naming it, and the scan runs on defaults. For a single-file
-target this includes the config in the file's own directory: scan the directory,
-or pass `--config` (without `--ci`). Under `--ci` an outside-root config is always
-refused, and when it was named explicitly via `--config`, the refusal is **fatal,
-exit 2** (like a missing or unparseable `--config`): a CI gate must never silently
-fall back to defaults when the pipeline expected config-driven settings or
+itself is the root, or for a single-file target the directory that holds the
+file. A `.credactor.toml` in that directory is loaded. One in a parent directory
+is found, refused with an `[ERROR]` naming it, and the scan runs on defaults.
+Under `--ci` an outside-root config is always refused, and when it was named
+explicitly via `--config`, the refusal is **fatal, exit 2** (like a missing or
+unparseable `--config`): a CI gate must never silently fall back to defaults
+when the pipeline expected config-driven settings or
 `[ingest]` sources. Verified keys:
 
 | Key | Effect |

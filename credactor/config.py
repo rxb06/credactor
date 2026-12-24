@@ -180,20 +180,23 @@ def load_config_file(
             p = p.parent
 
     project_root = _find_project_root(Path(root).resolve())
+    # Without .git the target is the root: its own directory for a single file.
+    scan_dir = Path(root).resolve()
+    if scan_dir.is_file():
+        scan_dir = scan_dir.parent
 
     for candidate in candidates:
         if candidate.is_file():
             _cand = str(candidate.resolve())
-            _scan = str(Path(root).resolve())
 
             if project_root:
                 _root = str(project_root)
                 outside = not is_within_root(_cand, _root)
             else:
-                outside = not is_within_root(_cand, _scan)
+                outside = not is_within_root(_cand, str(scan_dir))
 
             if outside:
-                ref = project_root or root
+                ref = project_root or scan_dir
                 if explicit_path and not ci_mode:
                     # M14: an outside-root config is honoured only when the user
                     # points --config at it explicitly (non-CI). Implicit

@@ -258,6 +258,10 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   The value is still used as before, and a `[WARN]` now names the key and shows
   how to write it. `inf` or a number too large to convert gives a `[WARN]` and
   the default instead of a traceback.
+- **Config beside a single-file target.** Outside a git repository,
+  `credactor app.py` refused the `.credactor.toml` in the same directory, because
+  the file itself was taken as the project root. It is now loaded, also with
+  `--config` under `--ci`. A config in a parent directory is still refused.
 
 ## [2.7.5] - 2026-10-22
 
