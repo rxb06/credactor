@@ -194,6 +194,8 @@ are two: the mask question first, then `Proceed?`. Verified:
   [Limitations](#limitations)). Always `--dry-run` first.
 - **Private key blocks are refused** (warned, counted failed, exit 1); see
   [Multi-line findings](#multi-line-findings).
+- **`.bak` files are refused** (warned, counted failed, exit 1); see
+  [Backup & safety](#backup--safety).
 
 ```bash
 credactor --fix-all .            # interactive confirm, then redact
@@ -546,6 +548,13 @@ it. Verified behaviour:
   clean tree. Credactor does not scan `.bak` files in a directory walk (except
   backups of `.env` files), so a clean re-scan does not mean that the backups are
   gone.
+- **A `.bak` file is never rewritten.** `.env.bak` and `.env.production.bak` match
+  the `.env.*` file type, so a scan and `--staged` report the secrets in them until
+  you delete them or ignore `*.bak`. `--fix-all` leaves them byte for byte as they
+  are, warns `not rewritten: it is a backup (.bak)`, counts each finding as failed
+  and exits 1. Interactive review prints `-- Not rewritten: it is a backup` and does
+  not ask. The same holds for any file whose name ends in `.bak` (in any case) that
+  a report names or that you name on the command line. Delete such a file by hand.
 - **A file with nothing to replace is left alone.** Every edit is planned in
   memory first, so when no value in a file can be replaced (typically a stale
   ingested report) the file is neither backed up nor rewritten, and keeps its

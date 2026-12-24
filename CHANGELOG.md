@@ -266,6 +266,11 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   that was removed ended with a traceback and exit 1, the code for findings, and
   `credactor .` with a traceback and exit 2. Both now print one `[ERROR]` line and
   exit 2. With absolute paths both scan as usual.
+- **Backups are not rewritten.** `.env.bak` and `.env.production.bak` are scanned
+  like any `.env.*` file, so the next `--fix-all` redacted the backup itself and
+  moved the original to `.env.bak.bak`. The secrets in a file whose name ends in
+  `.bak` are still reported, but the file is never changed: `--fix-all` warns,
+  counts them as failed and exits 1, and interactive review does not ask.
 
 ## [2.7.5] - 2026-10-22
 

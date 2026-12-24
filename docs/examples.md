@@ -79,7 +79,8 @@ holds the original secret in plaintext, and Credactor does not add it to
 `.gitignore`, so a plain `git add .` would stage it. Add `*.bak` and
 `*.credactor.tmp` to `.gitignore` and delete the backups once you have checked
 the result, or pass `--secure-backup-dir DIR` (outside the repository) on the
-fix run.
+fix run. A `.env.bak` that is not ignored is reported by the next scan. It is never
+rewritten, so another `--fix-all` counts it as failed and exits 1.
 
 ## 3. Batch redact
 

@@ -127,8 +127,9 @@ as `winpty credactor .`.
 **3. Check, then clean up the backups.** Each `.bak` still holds the original
 secret, and Credactor never edits your `.gitignore`, so a plain `git add .`
 would stage it. The backup of a `.env` file (`.env.bak`) is scanned like any
-`.env.*` file: until you delete it or ignore `*.bak`, the next scan reports it
-and the next `--fix-all` rewrites it.
+`.env.*` file: until you delete it or ignore `*.bak`, the next scan reports it.
+A `.bak` file is never rewritten, so the next `--fix-all` leaves it as it is,
+counts the finding as failed and exits 1.
 
 ```bash
 diff config.py.bak config.py         # check what changed

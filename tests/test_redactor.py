@@ -34,6 +34,7 @@ from credactor.redactor import (
 from credactor.report import print_report
 from credactor.scanner import scan_file, scan_line
 from credactor.utils import preview
+from credactor.walker import walk_and_scan
 from tests._straddle_samples import (
     CAP_ALNUM,
     CAP_ALNUM_DASH,
@@ -6986,3 +6987,58 @@ class TestCopiesOfAReportedValue:
         after = self._sweep(make_file, 'postgres', 'a = "postgres"\n' + 'x postgres y\n' * 50_000)
         assert time.perf_counter() - start < 10
         assert after.count('postgres') == 50_000
+
+
+class TestBackupsAreNotRewritten:
+    """A .env.bak matches the .env.* file type, so it is scanned. Its secrets are
+    reported, but a rewrite would destroy the original that the backup is for."""
+
+    def _files(self, root):
+        return {p.name: p.read_bytes() for p in Path(root).rglob('*') if p.is_file()}
+
+    @pytest.mark.parametrize('backup_dir', [None, 'backups'])
+    def test_later_runs_change_nothing(self, tmp_path, credactor_caplog, backup_dir):
+        for name in ('.env', '.env.production', '.env-local'):
+            (tmp_path / name).write_text(f'DB_PASSWORD={_PW}\n', encoding='utf-8')
+        config = Config(secure_backup_dir=backup_dir and str(tmp_path / backup_dir))
+
+        def run():
+            found, _, _, _ = walk_and_scan(str(tmp_path), config=config)
+            return fix_all(found, str(tmp_path), config)
+
+        assert run() == 0
+        after = self._files(tmp_path)
+        assert len(after) == 6
+        assert not any('not rewritten' in r.getMessage() for r in credactor_caplog.records)
+        for _ in range(2):
+            assert run() == 3  # each backup is still reported, and stays unresolved
+            assert self._files(tmp_path) == after
+        assert any('it is a backup' in r.getMessage() for r in credactor_caplog.records)
+
+    @pytest.mark.parametrize('no_backup', [False, True])
+    @pytest.mark.parametrize(
+        'name', ['.env.bak', '.ENV.Production.BAK', '.env.bak.bak', 'config.py.bak']
+    )
+    @pytest.mark.parametrize('ftype', ['variable:password', 'external:gitleaks:password'])
+    def test_no_caller_can_rewrite_one(self, make_file, name, ftype, no_backup):
+        path = make_file(name, f'DB_PASSWORD={_PW}\n')
+        before = self._files(os.path.dirname(path))
+        tally = {}
+        result = batch_replace_in_file(
+            path, [_mk_finding(path, _PW, ftype)], Config(no_backup=no_backup), tally=tally
+        )
+        assert result == (0, 1)
+        assert tally == {'refused': 1}  # not a sign of a stale report
+        assert self._files(os.path.dirname(path)) == before
+
+    def test_interactive_review_does_not_ask(self, make_file, monkeypatch, capsys):
+        path = make_file('.env.bak', f'DB_PASSWORD={_PW}\n')
+        monkeypatch.setattr('builtins.input', lambda *a: pytest.fail('asked'))
+        found = [_mk_finding(path, _PW, 'variable:DB_PASSWORD')]
+        assert interactive_review(found, os.path.dirname(path), Config()) == 1
+        out, err = capsys.readouterr()
+        assert 'Not rewritten: it is a backup' in out + err
+
+    def test_name_that_only_holds_bak_is_rewritten(self, make_file):
+        path = make_file('.env.bakery', f'DB_PASSWORD={_PW}\n')
+        assert batch_replace_in_file(path, [_mk_finding(path, _PW)], Config()) == (1, 0)

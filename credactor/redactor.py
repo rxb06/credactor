@@ -1258,6 +1258,19 @@ def _report_sweep(filepath: str, counts: _SweepCounts, config: Config) -> None:
         )
 
 
+# A .bak of any file, not only of a .env file: a report can name every one.
+_BACKUP_REASON = (
+    'it is a backup (.bak), and rewriting it would destroy the original it holds; '
+    'delete it once you have checked the redacted file'
+)
+
+
+def _refuse_reason(filepath: str, finding: Finding) -> str | None:
+    """Why *finding* is reported but never written to *filepath*, or None."""
+    name = Path(filepath).name.casefold().rstrip('. ')
+    return _BACKUP_REASON if name.endswith('.bak') else finding.get('refuse_reason')
+
+
 def _writable_findings(filepath: str, file_findings: list[Finding]) -> tuple[list[Finding], int]:
     """Split off the findings that must not be written here, warning for
     each; returns the rest and how many were refused."""
@@ -1270,9 +1283,9 @@ def _writable_findings(filepath: str, file_findings: list[Finding]) -> tuple[lis
         return [], len(file_findings)
     writable: list[Finding] = []
     for f in file_findings:
-        if f.get('refuse_reason'):
-            # Marked at ingest: reported, never written.
-            logger.warning('%s:%d: not rewritten: %s.', filepath, f['line'], f['refuse_reason'])
+        if reason := _refuse_reason(filepath, f):
+            # A backup, or marked at ingest: reported, never written.
+            logger.warning('%s:%d: not rewritten: %s.', filepath, f['line'], reason)
         elif f['type'].endswith('private key block') or (
             _holds_key_marker(f['full_value']) and not _is_key_block(f['full_value'])
         ):
@@ -1661,11 +1674,8 @@ def _interactive_review_inner(
         print(file=out)
 
         # SR-16: nothing to ask about a finding that must not be rewritten.
-        if finding.get('refuse_reason'):
-            print(
-                f'  -- Not rewritten: {sanitize_for_display(finding["refuse_reason"])}.\n',
-                file=out,
-            )
+        if reason := _refuse_reason(finding['file'], finding):
+            print(f'  -- Not rewritten: {sanitize_for_display(reason)}.\n', file=out)
             skipped += 1
             continue
 
