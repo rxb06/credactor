@@ -279,7 +279,7 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 - **Redirected output on Windows.** The text report stopped with an error when
   stdout could not hold a character. Such characters are now escaped.
 - **Slow lines.** Some crafted lines of a few kilobytes took from seconds to
-  minutes. All tested ones of 64 KB now take under half a second. One line of many
+  minutes, and most now take well under a second. One line of many
   backticks or triple quotes took time that grew with the square of its length: 0.4 MB
   of backticks took 10 seconds and now takes half a second.
 - **Severity of verified report records with a commit id.** A TruffleHog
