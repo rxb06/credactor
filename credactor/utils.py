@@ -1,7 +1,5 @@
 """
 Utility functions: entropy calculation and file encoding detection.
-
-Addresses: #16 (encoding detection), #28 (optimized entropy)
 """
 
 from __future__ import annotations
@@ -135,7 +133,7 @@ def detect_encoding(filepath: str) -> str:
     # encoding here, so warn — installing the optional encoding extra
     # (pip install "credactor[encoding]") enables real detection and avoids this.
     logger.warning(
-        'could not confirm encoding of %s; reading as latin-1 — if it is UTF-16 '
+        'could not confirm encoding of %s; reading as latin-1. If it is UTF-16 '
         'or another multibyte encoding, secrets may be missed. For reliable '
         'detection install the encoding extra: pip install "credactor[encoding]"',
         filepath,

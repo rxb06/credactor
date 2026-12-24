@@ -22,17 +22,17 @@
  "log": [
   [
    "WARNING",
-   "<root>/at_cap.py: 1 line(s) longer than 4096 chars \u2014 content past that limit was not scanned by per-line matching",
+   "<root>/at_cap.py: 1 line(s) longer than 4096 chars; content past that limit was not scanned by per-line matching",
    1
   ],
   [
    "WARNING",
-   "<root>/at_cap_crlf.py: 1 line(s) longer than 4096 chars \u2014 content past that limit was not scanned by per-line matching",
+   "<root>/at_cap_crlf.py: 1 line(s) longer than 4096 chars; content past that limit was not scanned by per-line matching",
    1
   ],
   [
    "WARNING",
-   "<root>/block_straddle.py: 1 line(s) longer than 4096 chars \u2014 content past that limit was not scanned by per-line matching",
+   "<root>/block_straddle.py: 1 line(s) longer than 4096 chars; content past that limit was not scanned by per-line matching",
    1
   ],
   [
@@ -42,12 +42,12 @@
   ],
   [
    "WARNING",
-   "<root>/over_cap.py: 1 line(s) longer than 4096 chars \u2014 content past that limit was not scanned by per-line matching",
+   "<root>/over_cap.py: 1 line(s) longer than 4096 chars; content past that limit was not scanned by per-line matching",
    1
   ],
   [
    "WARNING",
-   "<root>/straddle.py: 1 line(s) longer than 4096 chars \u2014 content past that limit was not scanned by per-line matching",
+   "<root>/straddle.py: 1 line(s) longer than 4096 chars; content past that limit was not scanned by per-line matching",
    1
   ]
  ],

@@ -1,8 +1,5 @@
 """
 Output formatting: text (with colors), JSON, SARIF.
-
-Addresses: #2/#29 (masked secrets), #7 (JSON/SARIF), #31 (ANSI color),
-           #32 (progress indicator)
 """
 
 from __future__ import annotations

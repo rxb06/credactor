@@ -392,7 +392,7 @@ class TestTtyGates:
         assert exc_info.value.code == 1
         with open(path) as f:
             assert self._KEY in f.read()
-        assert 'pass --yes' in capsys.readouterr().err
+        assert 'Pass --yes' in capsys.readouterr().err
 
     def test_interactive_with_tty_redacts(self, make_file, monkeypatch):
         # Control: a real TTY (pty wrappers included) keeps working.
@@ -1163,7 +1163,7 @@ class TestConfigFileIngestCLI:
     def test_config_file_ingest_with_scan_history_rejected(self, tmp_dir, credactor_caplog):
         """A config-file [ingest] table must not slip past the --scan-history
         rejection. The check runs after the config file is applied, so a
-        config-sourced ingest path exits 2 just like the CLI flag does (Codex P2)."""
+        config-sourced ingest path exits 2 just like the CLI flag does."""
         repo, _ = self._setup_project(tmp_dir)
         report = os.path.join(tmp_dir, 'report.json')
         with open(report, 'w') as f:
@@ -3190,7 +3190,7 @@ class TestHiddenUrlPartCliRegression:
             main(['--fix-all', '--yes', '--no-backup', '--no-color', str(repo)])
         assert exc.value.code == 0
         captured = capsys.readouterr()
-        assert 'value-global sweep' in captured.err
+        assert 'of the same secret(s) in this file' in captured.err
         assert 'Error scanning' in captured.err
         assert '[REDACTED]' in captured.err
         for run in runs:

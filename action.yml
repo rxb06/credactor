@@ -55,7 +55,7 @@ inputs:
     required: false
     default: 'false'
   scan-json:
-    description: 'Pass --scan-json to also scan .json files (off by default upstream).'
+    description: 'Pass --scan-json to also scan .json files.'
     required: false
     default: 'false'
   scan-history:
@@ -130,7 +130,7 @@ runs:
     - name: Install Credactor
       shell: bash
       # Run from the runner's temp directory in isolated mode (-I), so only
-      # the installed pip and the standard library can be imported (SR-02).
+      # the installed pip and the standard library can be imported.
       working-directory: ${{ runner.temp }}
       env:
         CREDACTOR_VERSION: ${{ inputs.version }}
@@ -168,7 +168,7 @@ runs:
         set -uo pipefail
 
         # Values that reach messages, $GITHUB_OUTPUT or the argument list must
-        # be single lines (SR-04). The working directory is checked both as
+        # be single lines. The working directory is checked both as
         # given and as resolved on disk. extra-args is split on whitespace, so
         # its line breaks (for example from a YAML block) become spaces.
         reject_line_breaks() {
@@ -267,7 +267,7 @@ runs:
         # to DEST afterwards, and only if DEST is not a symlink, is a regular
         # file or absent, and resolves inside the workspace or the runner temp
         # directory (a directory symlink on the way must resolve there too).
-        # A destination that fails the check fails the step (SR-03).
+        # A destination that fails the check fails the step.
         dest_is_safe() {
           if [ -L "$DEST" ] || { [ -e "$DEST" ] && [ ! -f "$DEST" ]; }; then
             echo "::error::output-file '$DEST' is a symlink or not a regular file; refusing to write the report there."
@@ -341,18 +341,18 @@ runs:
           abs="$("$PYBIN" -I -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$DEST")"
           reject_line_breaks output-file "$abs"
           echo "report-file=$abs" >> "$GITHUB_OUTPUT"
-          # -I so no module in the working directory can be imported (SR-02).
+          # -I so no module in the working directory can be imported.
           count="$("$PYBIN" -I -c 'import json,sys;d=json.load(open(sys.argv[1],encoding="utf-8"));print(sum(len(r.get("results",[])) for r in d.get("runs",[])) if sys.argv[2]=="sarif" else d.get("count",0))' "$DEST" "$FORMAT" 2>/dev/null)" || count=""
         fi
         echo "findings-count=$count" >> "$GITHUB_OUTPUT"
-        # Exit 1 means findings only when there is a report of them. An uncaught
-        # error in the CLI also exits 1; with json/sarif there is then no valid
-        # report, so treat it as the error it is rather than as findings.
+        # Exit 1 means findings only when there is a report of them. Before
+        # 2.7.5 an uncaught error in the CLI also exited 1; with json/sarif there is
+        # then no valid report, so treat it as the error it is rather than as findings.
         if [ "$code" = "1" ] && [ -n "$DEST" ] && [ -z "$count" ]; then
           echo "::error::Credactor exited 1 without writing a valid $FORMAT report; treating this as an error, not a findings result."
           code=2
         fi
-        # Written last (SR-04); the gate step reads this value.
+        # Written last; the gate step reads this value.
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
 
         # --- Job summary.

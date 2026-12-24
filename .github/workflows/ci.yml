@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [main, develop]
 
-# SR-29: read-only by default; the one job that uploads SARIF asks for more.
+# Read-only by default; the one job that uploads SARIF asks for more.
 permissions:
   contents: read
 
@@ -22,13 +22,11 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     strategy:
-      # Don't cancel sibling legs on first failure: while the Windows leg is
-      # young, seeing every leg's result per push beats saving runner minutes.
+      # Do not cancel the other legs on the first failure, so every result shows.
       fail-fast: false
       matrix:
         # windows-latest: the package has deliberate Windows code paths
-        # (drive-root guard, fcntl fallback, path-case handling) that were
-        # never executed by CI before.
+        # (drive-root guard, fcntl fallback, path-case handling).
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13"]
 

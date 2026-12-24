@@ -1,9 +1,5 @@
 """
 Core scanning logic: line-level and file-level credential detection.
-
-Addresses: #3 (inline suppression in scan), #10 (multi-line awareness),
-           #12 (severity), #13 (fixed ASSIGNMENT_RE), #15 (.env.* files),
-           #18 (PEM key blocks)
 """
 
 from __future__ import annotations
@@ -1844,7 +1840,7 @@ def scan_line(
     # on the --verbose audit trail. (Restores visibility of the suppression; it does
     # not change detection — a hardcoded default inside the lookup is still skipped.)
     if dynamic_lookup and not run_assignment:
-        logger.debug('%s:%d assignment scan skipped — runtime/dynamic lookup', filepath, lineno)
+        logger.debug('%s:%d assignment scan skipped: runtime or dynamic lookup', filepath, lineno)
 
     if run_assignment:
         candidates.extend(
@@ -2752,7 +2748,7 @@ def scan_lines(
     truncated = sum(1 for ln in lines if len(ln) > _MAX_LINE_LENGTH)
     if truncated:
         logger.warning(
-            '%s: %d line(s) longer than %d chars \u2014 content past that limit '
+            '%s: %d line(s) longer than %d chars; content past that limit '
             'was not scanned by per-line matching',
             filepath,
             truncated,
@@ -2808,7 +2804,7 @@ def scan_lines(
                 in_pem_block = False
                 pem_block_lines = 0
                 logger.warning(
-                    '%s:%d: unclosed PEM block (>%d lines) — resuming scan',
+                    '%s:%d: unclosed PEM block (>%d lines), resuming scan',
                     filepath,
                     lineno,
                     _MAX_PEM_BLOCK_LINES,

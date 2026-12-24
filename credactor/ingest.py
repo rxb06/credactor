@@ -814,7 +814,7 @@ def ingest_gitleaks(
         # of an NDJSON report fed to the wrong flag — say so instead of leaving
         # only the raw decoder text.
         hint = (
-            ' (the file looks like NDJSON — TruffleHog reports go to --from-trufflehog)'
+            ' (the file looks like NDJSON; TruffleHog reports go to --from-trufflehog)'
             if exc.msg.startswith('Extra data')
             else ''
         )
@@ -871,8 +871,8 @@ def ingest_gitleaks(
         # byte-indistinguishable from a clean run and exit 0.
         logger.warning(
             '%d Gitleaks record(s) skipped as invalid (non-object entry, or '
-            'empty/missing Secret or File) — check the report and scanner '
-            'version; an all-invalid report is otherwise indistinguishable '
+            'empty/missing Secret or File). Check the report and scanner '
+            'version: an all-invalid report is otherwise indistinguishable '
             'from a clean scan.',
             invalid,
         )
@@ -914,8 +914,8 @@ def _betterleaks_summaries(
         # be byte-indistinguishable from a clean scan and exit 0.
         logger.warning(
             '%d Betterleaks record(s) skipped as invalid (non-object entry, '
-            'empty/missing Secret, or a non-string file path) — check the report '
-            'and scanner version; an all-invalid report is otherwise '
+            'empty/missing Secret, or a non-string file path). Check the report '
+            'and scanner version: an all-invalid report is otherwise '
             'indistinguishable from a clean scan.',
             invalid_here,
         )
@@ -926,8 +926,8 @@ def _betterleaks_summaries(
         if own_unsupported['unsupported_types_truncated']:
             types.append('(further types omitted)')
         logger.warning(
-            '%d Betterleaks finding(s) skipped: no file path, source type(s) %s — '
-            'only filesystem and git sources can be ingested.',
+            '%d Betterleaks finding(s) skipped: no file path, source type(s) %s. '
+            'Only filesystem and git sources can be ingested.',
             unsupported_here,
             types if types else '(unknown)',
         )
@@ -935,7 +935,7 @@ def _betterleaks_summaries(
     if component_sets:
         logger.warning(
             '%d Betterleaks finding(s) carry multi-part component secrets that were '
-            'NOT ingested and will not be redacted — only the primary secret of each '
+            'NOT ingested and will not be redacted: only the primary secret of each '
             'is handled. Check those findings with the scanner directly.',
             component_sets,
         )
@@ -1131,7 +1131,7 @@ def ingest_betterleaks(
         ) from exc
     except json.JSONDecodeError as exc:
         hint = (
-            ' (the file looks like NDJSON — TruffleHog reports go to --from-trufflehog)'
+            ' (the file looks like NDJSON; TruffleHog reports go to --from-trufflehog)'
             if exc.msg.startswith('Extra data')
             else ''
         )
@@ -1389,7 +1389,7 @@ def _parse_trufflehog_record(
         raw_secret = _raw_decoded
 
     if not raw_ctx:
-        raw_ctx = raw_secret  # fallback per plan section 3.2.1
+        raw_ctx = raw_secret  # no source line to show
 
     # --- Type ---
     detector_name = _report_label(obj.get('DetectorName', 'unknown'), stats)
@@ -1532,7 +1532,7 @@ def ingest_trufflehog(
         # K-4 twin: a leading '[' is the signature of a Gitleaks JSON array fed
         # to the NDJSON flag.
         hint = (
-            ' (a JSON array looks like a Gitleaks report — use --from-gitleaks)'
+            ' (a JSON array looks like a Gitleaks report, use --from-gitleaks)'
             if first_line_is_array
             else ''
         )
@@ -1551,8 +1551,8 @@ def ingest_trufflehog(
         if own_unsupported['unsupported_types_truncated']:
             types.append('(further types omitted)')
         logger.warning(
-            '%d TruffleHog finding(s) skipped: unsupported source type(s) %s — '
-            'only filesystem and git sources can be ingested.',
+            '%d TruffleHog finding(s) skipped: unsupported source type(s) %s. '
+            'Only filesystem and git sources can be ingested.',
             unsupported_here,
             types if types else '(unknown)',
         )
@@ -1566,7 +1566,7 @@ def ingest_trufflehog(
         # findings invisibly.
         logger.warning(
             '%d TruffleHog record(s) skipped as invalid (empty or binary '
-            'non-UTF-8 Raw secret, or missing file path) — these findings, '
+            'non-UTF-8 Raw secret, or missing file path). These findings, '
             'Verified ones included, are not ingested and cannot be redacted; '
             'handle them with the scanner directly.',
             invalid_here,
@@ -1591,7 +1591,7 @@ def deduplicate_findings(
 
     Dedup key: (normalised_file_path, line_number, sha256_prefix_of_full_value).
 
-    Commit-aware rules (section 7.3 of the plan):
+    Commit-aware rules:
     - Findings with different ``commit`` values are NOT deduplicated.
     - A no-commit (working-tree) finding beats a committed finding at the same
       file:line:value — the working-tree one is kept and the committed one is

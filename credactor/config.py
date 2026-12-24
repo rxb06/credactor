@@ -357,7 +357,7 @@ def _apply_ingest_config(config: Config, file_data: TomlData) -> None:
     # Same typo guard as the top-level keys: a misspelled from_gitleaks means
     # ingestion silently never runs.
     for key in sorted(ingest.keys() - _KNOWN_INGEST_KEYS):
-        logger.warning("Unknown config key 'ingest.%s' ignored — check for typos.", key)
+        logger.warning("Unknown config key 'ingest.%s' ignored, check for typos.", key)
     if 'from_gitleaks' in ingest:
         val = ingest['from_gitleaks']
         if not isinstance(val, str):
@@ -367,7 +367,7 @@ def _apply_ingest_config(config: Config, file_data: TomlData) -> None:
             # the same reason — an empty value must not silently disable a
             # configured ingest gate into a false-clean exit 0. The config
             # spelling of the identical mistake must not be quieter.
-            raise ConfigError('ingest.from_gitleaks is empty — set a report path or remove the key')
+            raise ConfigError('ingest.from_gitleaks is empty: set a report path or remove the key')
         else:
             config.from_gitleaks = val
     if 'from_trufflehog' in ingest:
@@ -376,7 +376,7 @@ def _apply_ingest_config(config: Config, file_data: TomlData) -> None:
             logger.warning('ingest.from_trufflehog must be a string path, ignoring')
         elif not val:
             raise ConfigError(
-                'ingest.from_trufflehog is empty — set a report path or remove the key'
+                'ingest.from_trufflehog is empty: set a report path or remove the key'
             )
         else:
             config.from_trufflehog = val
@@ -386,7 +386,7 @@ def _apply_ingest_config(config: Config, file_data: TomlData) -> None:
             logger.warning('ingest.from_betterleaks must be a string path, ignoring')
         elif not val:
             raise ConfigError(
-                'ingest.from_betterleaks is empty — set a report path or remove the key'
+                'ingest.from_betterleaks is empty: set a report path or remove the key'
             )
         else:
             config.from_betterleaks = val
@@ -413,7 +413,7 @@ _KNOWN_KEYS = frozenset(
 def apply_config_file(config: Config, file_data: TomlData) -> None:
     """Merge values from a parsed config file into the Config object."""
     for key in sorted(file_data.keys() - _KNOWN_KEYS):
-        logger.warning('Unknown config key %r ignored — check for typos.', key)
+        logger.warning('Unknown config key %r ignored, check for typos.', key)
     for key, coerce, bounds, default in _SCALAR_VALIDATORS:
         if key in file_data:
             setattr(config, key, _coerce_scalar(key, file_data[key], coerce, bounds, default))

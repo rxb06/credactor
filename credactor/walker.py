@@ -416,7 +416,7 @@ def scan_staged_files(
             continue
         name_lower = Path(line).name.lower()
         # Lockfiles and user skip_files are excluded on every path, exactly as
-        # the directory walk does (SKIP_FILES | config.skip_files at :80) —
+        # the directory walk does (SKIP_FILES | config.skip_files) —
         # checked BEFORE extension classification so a scanned-extension
         # lockfile (pnpm-lock.yaml has suffix .yaml) or a config.skip_files
         # entry can't slip through the .json branch or should_scan_file below.
@@ -431,7 +431,7 @@ def scan_staged_files(
         if Path(line).suffix.lower() == '.json':
             if not config.scan_json:
                 logger.warning(
-                    'Staged .json file skipped — pass --scan-json to include it: %s',
+                    'Staged .json file skipped, pass --scan-json to include it: %s',
                     line,
                 )
                 continue
@@ -514,8 +514,8 @@ def scan_staged_files(
             # tree scan does — the pre-commit gate must signal the ambiguous
             # miss instead of a quiet pass.
             logger.warning(
-                'could not confirm encoding of staged %s; secrets may be missed — '
-                'if it is UTF-16 or another multibyte encoding the staged scan '
+                'could not confirm encoding of staged %s; secrets may be missed. '
+                'If it is UTF-16 or another multibyte encoding the staged scan '
                 'cannot read it reliably. For detection install the encoding '
                 'extra: pip install "credactor[encoding]"',
                 line,
@@ -529,8 +529,8 @@ def scan_staged_files(
         # without a signal, a staged secret elsewhere in the repo gates green
         # when run from a subdirectory (the monorepo silent-miss class).
         logger.warning(
-            '%d staged file(s) outside the target directory were not scanned — '
-            'run --staged from the repository root to gate every staged change.',
+            '%d staged file(s) outside the target directory were not scanned. '
+            'Run --staged from the repository root to gate every staged change.',
             outside_target,
         )
 
@@ -885,7 +885,7 @@ def scan_git_history(
         # Same silent-FN class as scan_lines' per-file notice: scan_line
         # truncates before matching, so content past the cap was not scanned.
         logger.warning(
-            'history scan: %d added line(s) exceeded %d chars — content past '
+            'history scan: %d added line(s) exceeded %d chars; content past '
             'that limit was not scanned by per-line matching',
             long_added,
             _MAX_LINE_LENGTH,

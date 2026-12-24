@@ -13,7 +13,7 @@ Only the latest minor release receives security patches. We recommend always run
 
 **Please do NOT open a public GitHub issue for security vulnerabilities.**
 
-Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/rxb06/credactor/security/advisories/new): use the "Report a vulnerability" button on the Security tab of this repository. This is the preferred channel. If you cannot use it, email the maintainer (see the commit history or profile for contact information).
+Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/rxb06/credactor/security/advisories/new): use the "Report a vulnerability" button on the Security tab of this repository. This is the preferred channel. If you cannot use it, email security@credactor.dev.
 
 ### What to include
 
@@ -119,13 +119,15 @@ If an ID has multiple sites, the first is the primary defence; the rest are prop
 | SEC-36 | Sanitise file paths, finding types, raw source lines in text report output | `report.py` (`print_report`) |
 | SEC-37 | Reject `$` followed by a non-identifier character (`$/path`, `$+foo`, `$123abc`) so those aren't mistaken for env refs; a `$` + valid identifier (`$VARNAME`) is still treated as an env reference by design (cannot be distinguished from a real env var) | `scanner.py` (`_is_safe_value`) |
 | SEC-38 | Guard `float()`/`int()` conversions in `apply_config_file` against type confusion | `config.py` (`_coerce_scalar`) |
-| SEC-39 | Fall back to scan root when no `.git` ancestor; warn (do not silently load) | `config.py` (`load_config_file`) |
+| SEC-39 | Fall back to the scan root when there is no `.git` ancestor; a discovered config outside it is refused | `config.py` (`load_config_file`) |
 | SEC-40 | Top-level `--scan-history` vs ingest mutual exclusion; ingest is stdlib-json only | `cli.py` (`_validate_invocation`), `ingest.py` (module imports) |
 | SEC-40a | Top-level JSON must be a list (Gitleaks) / per-line dict (TruffleHog) | `ingest.py` (`ingest_gitleaks`, `ingest_betterleaks`, `ingest_trufflehog`) |
 | SEC-40b | Cap 10 000 findings + 20 MB file-size guard pre-`json.load()` | `ingest.py` (`_MAX_FINDINGS`, `_MAX_REPORT_BYTES`, `_load_report_preamble`) |
 | SEC-40c | Resolved external paths must be within target (covers symlink-escape) | `ingest.py` (`_resolve_external_finding_path`) |
 
 ### CVE / HIGH / MED series
+
+These are labels from an early review of the code. They are not CVE numbers.
 
 | ID | Summary | Primary site(s) |
 |----|---------|-----------------|

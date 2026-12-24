@@ -78,7 +78,7 @@
   ],
   [
    "WARNING",
-   "<root>/unclosed_long.py:502: unclosed PEM block (>500 lines) \u2014 resuming scan",
+   "<root>/unclosed_long.py:502: unclosed PEM block (>500 lines), resuming scan",
    1
   ]
  ],

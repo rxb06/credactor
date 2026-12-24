@@ -126,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         '--ci',
         action='store_true',
-        help='CI/CD mode — report findings and exit 1, no interactive prompts; '
+        help='CI/CD mode: report findings and exit 1, no interactive prompts; '
         'suitable for pipeline gates',
     )
     mode.add_argument(
@@ -139,7 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
         '--fix-all',
         action='store_true',
         help='replace all findings in a single batch (no per-finding prompts); '
-        'asks for one confirmation before proceeding — pass --yes to skip it '
+        'asks for one confirmation before proceeding; pass --yes to skip it '
         'in non-interactive/CI runs',
     )
     mode.add_argument(
@@ -155,14 +155,14 @@ def build_parser() -> argparse.ArgumentParser:
         '--staged',
         action='store_true',
         help='scan only git-staged files (git diff --cached); '
-        'read-only — no files are modified, ideal for pre-commit hooks',
+        'read-only: no files are modified, for pre-commit hooks',
     )
     mode.add_argument(
         '--scan-history',
         action='store_true',
         help='scan git commit history (up to 100 commits) for leaked credentials; '
         'reports the commit hash where each secret was introduced; '
-        'read-only — committed secrets cannot be redacted in place',
+        'read-only: committed secrets cannot be redacted in place',
     )
 
     # Output flags
@@ -229,8 +229,8 @@ def build_parser() -> argparse.ArgumentParser:
         '--no-backup',
         action='store_true',
         help='skip creating .bak backup files before modifying; '
-        'WARNING: original file content is lost — only use if git history '
-        'is your safety net',
+        'WARNING: original file content is lost; use it only '
+        'if git has a copy',
     )
     replace.add_argument(
         '--secure-backup-dir',
@@ -452,7 +452,7 @@ def _validate_invocation(config: Config) -> None:
         # preferred dry-run silently. dry-run winning is the safe outcome —
         # this is consistency of signal, not a behaviour change.
         logger.warning(
-            '--dry-run takes precedence; ignoring --fix-all — no files will be modified.',
+            '--dry-run takes precedence; ignoring --fix-all. No files will be modified.',
         )
 
     if config.staged_only:
@@ -493,14 +493,14 @@ def _validate_invocation(config: Config) -> None:
 
     if hasattr(os, 'getuid') and os.getuid() == 0:
         logger.warning(
-            'Running as root — backup files may have restrictive ownership. '
+            'Running as root: backup files may have restrictive ownership. '
             'Consider running as a regular user.',
         )
 
     if config.replace_mode == 'env' and (config.fix_all or not config.ci_mode):
         logger.warning(
-            '--replace-with env changes string literals to function calls. '
-            'Ensure environment variables are set before running the modified code.',
+            '--replace-with env changes string literals to environment lookups. '
+            'Set the variables before you run the modified code.',
         )
 
 
@@ -735,8 +735,8 @@ def _handle_fix_all(
     else:
         print('  ┌─────────────────────────────────────────────────────────┐', file=out)
         print('  │  DANGER: --no-backup is set. Original values will be    │', file=out)
-        print('  │  PERMANENTLY LOST. Ensure you have git history or       │', file=out)
-        print('  │  another recovery mechanism before proceeding.          │', file=out)
+        print('  │  PERMANENTLY LOST. Make sure you can restore them,       │', file=out)
+        print('  │  for example from git.                                  │', file=out)
         print('  └─────────────────────────────────────────────────────────┘', file=out)
     print('  Tip: run with --dry-run first to preview changes.', file=out)
     # L3: --yes skips the interactive gate for non-interactive/CI use. Without it
@@ -748,7 +748,7 @@ def _handle_fix_all(
         # A pipe whose first line starts with 'y' would otherwise answer the
         # confirmation below — scripts must opt in explicitly with --yes.
         print(
-            '  Aborted: confirmation requires a TTY — pass --yes for non-interactive use.', file=out
+            '  Aborted: confirmation requires a TTY. Pass --yes for non-interactive use.', file=out
         )
         sys.exit(1)
     else:
@@ -811,7 +811,7 @@ def _collect_findings(
         # to apply — inline "# credactor:ignore" still works on a file target.
         if (Path(target).resolve().parent / '.credactorignore').is_file():
             logger.warning(
-                '.credactorignore is not applied to a single-file target — its '
+                '.credactorignore is not applied to a single-file target: its '
                 'entries load only for a directory scan. Use inline '
                 '"# credactor:ignore", or scan the directory.'
             )
@@ -917,7 +917,7 @@ def _ingest_external(
                 if resolved_against_cwd is not None:
                     _fatal(
                         '%s file not found: %s (resolved against the current working '
-                        'directory: %s — report paths are CWD-relative, not '
+                        'directory: %s; report paths are CWD-relative, not '
                         'target-relative)',
                         name,
                         report_path,
@@ -951,7 +951,7 @@ def _ingest_external(
         # summary so a stale report (renamed/deleted files) is never silent.
         logger.warning(
             '%d ingested finding(s) reference files that no longer exist and were '
-            'skipped (moved or deleted since the scan?) — regenerate the scanner '
+            'skipped (moved or deleted since the scan?). Regenerate the scanner '
             'report if the tree has changed.',
             stats['missing_file'],
         )

@@ -470,7 +470,7 @@ class TestConfigTrustBoundaryNonGit:
 
 
 # ---------------------------------------------------------------------------
-# Phase 2 — P2 audit items: verify existing defenses + A11 normcase fix
+# Defences against hostile report fields and paths
 # ---------------------------------------------------------------------------
 
 

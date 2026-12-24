@@ -32,7 +32,7 @@
  "log": [
   [
    "WARNING",
-   "<root>/big_block.py: 1 line(s) longer than 4096 chars \u2014 content past that limit was not scanned by per-line matching",
+   "<root>/big_block.py: 1 line(s) longer than 4096 chars; content past that limit was not scanned by per-line matching",
    1
   ],
   [
@@ -42,7 +42,7 @@
   ],
   [
    "WARNING",
-   "<root>/long_line.py: 2 line(s) longer than 4096 chars \u2014 content past that limit was not scanned by per-line matching",
+   "<root>/long_line.py: 2 line(s) longer than 4096 chars; content past that limit was not scanned by per-line matching",
    1
   ]
  ],

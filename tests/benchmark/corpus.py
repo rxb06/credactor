@@ -9,10 +9,9 @@ Secret values are CONSTRUCTED at import time (never literals) so this module doe
 not itself trip credactor's own self-scan. Values are deterministic (seeded RNG)
 so precision/recall are stable across runs.
 
-Cases tagged ``gap=True`` are known recall/precision gaps documented by the
-e2e report (H7/M1/M2/M3/M4/L1 and the git-SHA/base64 false positives); they are
-included on purpose so the benchmark *measures* them. Fixing the corresponding
-finding should flip the case and raise the ratchet floor.
+Cases tagged ``gap=True`` are known recall/precision gaps, among them the
+git-SHA/base64 false positives; they are included on purpose so the benchmark
+*measures* them. Fixing the corresponding finding should flip the case and raise the ratchet floor.
 """
 
 from __future__ import annotations

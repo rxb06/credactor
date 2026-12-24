@@ -412,7 +412,7 @@ covers the threat model, each hardening measure and the known limits.
 
 | Document | What is in it |
 |---|---|
-| [Manual](https://github.com/rxb06/credactor/blob/main/docs/manual.md) | Every flag, mode and combination, with verified behaviour |
+| [Manual](https://github.com/rxb06/credactor/blob/main/docs/manual.md) | Every flag, mode and combination |
 | [Setup](https://github.com/rxb06/credactor/blob/main/docs/setup.md) | Installation and `.credactor.toml` |
 | [CI integration](https://github.com/rxb06/credactor/blob/main/docs/ci_integration.md) | Pre-commit, the GitHub Action, other CI systems, ingestion |
 | [Examples](https://github.com/rxb06/credactor/blob/main/docs/examples.md) | Common workflows with output |

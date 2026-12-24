@@ -773,7 +773,7 @@ class TestEnvRefForLanguage:
 
 
 class TestSweepRespectsAdjudication:
-    """The value-global sweep clears UNREPORTED copies only. A finding the
+    """The sweep clears UNREPORTED copies only. A finding the
     user explicitly skipped — or one whose own replacement failed — owns its
     line, and the sweep must not override that adjudication; the summary
     then matches the file state."""
@@ -802,16 +802,24 @@ class TestSweepRespectsAdjudication:
         )
         with open(path) as fh:
             assert _AWS_KEY not in fh.read()
-        notes = [r for r in credactor_caplog.records if 'value-global sweep' in r.getMessage()]
+        notes = [
+            r
+            for r in credactor_caplog.records
+            if 'of the same secret(s) in this file' in r.getMessage()
+        ]
         assert len(notes) == 1
-        assert '2 additional' in notes[0].getMessage()
+        assert '2 more copies' in notes[0].getMessage()
 
     def test_no_sweep_note_when_nothing_unreported(self, make_file, credactor_caplog):
         path = make_file('e.py', f'a = "{_AWS_KEY}"\n')
         fix_all(
             [_mk_finding(path, _AWS_KEY, line=1)], os.path.dirname(path), Config(no_backup=True)
         )
-        assert not [r for r in credactor_caplog.records if 'value-global sweep' in r.getMessage()]
+        assert not [
+            r
+            for r in credactor_caplog.records
+            if 'of the same secret(s) in this file' in r.getMessage()
+        ]
 
     def test_all_approved_cross_value_copy_swept(self, make_file, monkeypatch):
         # Value A approved on line 1; line 2 holds finding B (different
@@ -1128,7 +1136,7 @@ class TestInteractiveReview:
 
 
 class TestWritePathSafety:
-    """Phase-1 hardening (deep-review S1/S2/S14/S15): symlinked targets refused,
+    """Symlinked targets are refused,
     atomic-write and backup failures fail closed, and --secure-backup-dir never
     writes a plaintext .bak inside the repo."""
 
@@ -4607,7 +4615,7 @@ class TestHiddenUrlPartRedactorRegression:
         findings = scan_file(str(app), config=cfg)
         assert fix_all(findings, str(tmp_path), cfg) == 0
         err1 = capsys.readouterr().err
-        assert 'value-global sweep' in err1
+        assert 'of the same secret(s) in this file' in err1
         assert '[REDACTED]/app.py' in err1 or f'[REDACTED]{os.sep}app.py' in err1
         for run in self._runs3(pw):
             assert run not in err1
