@@ -391,7 +391,7 @@ extra_safe_values = ["test_token_abc_123", "mock_api_key_xyz"]
 replacement = "TODO_REPLACE_WITH_ENV_VAR"
 ```
 
-Picked up from the scan target or up to 5 parent directories, stopping at the project root. The nearest file wins and is the only one loaded. A config found above the project root is refused: an error is printed and the scan uses defaults. You can load one explicitly with `--config` outside CI, but under `--ci` an outside-root `--config` exits 2. An explicit `--config` that is missing or invalid also exits 2, while a discovered config that has a TOML syntax error only warns. One that is not valid UTF-8 stops the run with exit 2.
+Picked up from the scan target or up to 5 parent directories, stopping at the project root. The nearest file wins and is the only one loaded. A config found above the project root is refused: an error is printed and the scan uses defaults. You can load one explicitly with `--config` outside CI, but under `--ci` an outside-root `--config` exits 2. An explicit `--config` that is missing or invalid also exits 2, while a discovered config that has a TOML syntax error or is not UTF-8 only warns.
 
 ## 11. XML config files
 

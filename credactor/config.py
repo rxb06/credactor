@@ -256,10 +256,14 @@ def _parse_toml(path: Path, *, fatal: bool = False) -> TomlData:
             raise ConfigError(f'cannot read config {path}: {exc}') from exc
         logger.warning('Could not read config %s: %s', path, exc)
         return {}
-    except tomllib.TOMLDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
+        # ValueError covers TOMLDecodeError, the UnicodeDecodeError of a file
+        # that is not UTF-8, and a number with more digits than int() takes;
+        # RecursionError is thousands of nested brackets.
+        reason = f'not UTF-8 text ({exc})' if isinstance(exc, UnicodeDecodeError) else str(exc)
         if fatal:
-            raise ConfigError(f'invalid TOML in {path}: {exc}') from exc
-        logger.warning('Invalid TOML in %s: %s', path, exc)
+            raise ConfigError(f'invalid TOML in {path}: {reason}') from exc
+        logger.warning('Invalid TOML in %s: %s', path, reason)
         return {}
 
 

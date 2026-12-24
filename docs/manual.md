@@ -772,8 +772,8 @@ Use a specific config file (verified: `--config cfg.toml` with
 that cannot be honored (it does not exist, is not a file, is unreadable, or
 contains invalid TOML) is a **fatal error, exit 2**; it is never silently ignored.
 (A *discovered* `.credactor.toml` with a TOML syntax error is a different case: it
-warns and the scan falls back to defaults. A discovered file that is not valid
-UTF-8 stops the run with exit 2.)
+warns and the scan falls back to defaults. A file that is not UTF-8, such as one
+saved as Latin-1 or UTF-16, counts as invalid TOML in both cases.)
 
 Valid TOML with a bad value is not fatal. An `entropy_threshold` or
 `min_value_length` that is not a number or is outside its range prints a `[WARN]`

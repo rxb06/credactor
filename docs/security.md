@@ -135,7 +135,7 @@ In CI on a pull request, `.credactor.toml`, `.credactorignore` and inline marker
 
 **Config trust:**
 
-- An explicit `--config` that is missing, not a file, unreadable, or invalid TOML is a fatal error (exit 2) instead of a silent fall-back to default sensitivity; a *discovered* `.credactor.toml` that has a TOML syntax error still warns and falls back to defaults. One that is not valid UTF-8 stops the run with exit 2.
+- An explicit `--config` that is missing, not a file, unreadable, or invalid TOML is a fatal error (exit 2) instead of a silent fall-back to default sensitivity; a *discovered* `.credactor.toml` that has a TOML syntax error still warns and falls back to defaults. Since 2.8.0 a file that is not UTF-8 is treated the same way in both cases; before, it ended the run with a traceback.
 - Unknown top-level keys (and `[ingest]` keys) in `.credactor.toml` warn rather than being dropped silently, so a typo such as `entropy_treshold` cannot scan at the wrong sensitivity unnoticed.
 
 **Detection:**

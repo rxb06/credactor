@@ -248,6 +248,11 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   finding at the same file, line and value without raising its severity. The
   finding now becomes critical, as it already did for a record without a commit
   id, and `--verbose` says so.
+- **Config files that are not UTF-8.** A `.credactor.toml` with a Latin-1 comment
+  or saved as UTF-16 ended the run with a traceback. It now counts as invalid
+  TOML: a discovered one gives a `[WARN]` and the scan uses the defaults, and one
+  named with `--config` gives an `[ERROR]` and exit 2. The same holds for a number
+  of more than 4,300 digits and for thousands of nested brackets.
 
 ## [2.7.5] - 2026-10-22
 

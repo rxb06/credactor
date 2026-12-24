@@ -227,7 +227,7 @@ credactor --ci --fail-on-error .  # strict mode
 
 - `--ci` is read-only by design: it blocks `--fix-all` and forces `--dry-run`.
 - A `.credactor.toml` that the upward search finds outside the project root is not loaded. Credactor logs an error and uses default settings. Outside CI you can load that file by naming it with `--config`. Under `--ci`, naming it with `--config` exits 2, so the gate never falls back to default settings without telling you.
-- An explicit `--config` that is missing, unreadable or invalid TOML always exits 2, in CI or not. A discovered config that has a TOML syntax error only logs a warning, and the run continues with default settings. One that is not valid UTF-8 stops the run with exit 2.
+- An explicit `--config` that is missing, unreadable or invalid TOML always exits 2, in CI or not. A discovered config that has a TOML syntax error or is not UTF-8 only logs a warning, and the run continues with default settings.
 - `--fail-on-error` makes files skipped due to permissions fail the run instead of being passed over quietly.
 - Files matched by `.gitignore` are skipped when walking a directory. The text report lists them, but `-f json` and `-f sarif` do not, so name such a file directly if the gate must cover it.
 - A passing gate means nothing matched Credactor's rules, not that the code holds no secrets. Pair it with a dedicated scanner (see [Ingesting External Scanner Findings](#ingesting-external-scanner-findings) below).
