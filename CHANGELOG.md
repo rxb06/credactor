@@ -219,12 +219,17 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 - **Text around a value stays.** `--fix-all` removed a closing backtick, tag, `)` or
   `;` after a URL with a path, the next field of a row, a second command after
   `&&`, `|` or `;` behind a URL in a shell file, and the closing `)`, backtick or tag
-  after an unquoted value. A command joined to an unquoted value without a space
-  (`PASSWORD=<value>&&cmd`, `PASSWORD=<value>|cmd`) is still removed with it. So are
-  the fields behind a URL in a row split by `;` (`a;<url>;b`), except in a shell file.
+  after an unquoted value. The fields behind a URL in a row split by `;`
+  (`a;<url>;b`) are still removed with it, except in a shell file.
   Code in a JavaScript template, in `name = name[:-1]` or between two strings was
   taken for a password. The text after a URL without a path or with a query can
   still go with it.
+- **Commands joined to a value in shell files.** In a `.sh` or `.bash` file
+  `--fix-all` removed the command in `PASSWORD=<value>&&cmd`, `||cmd`, `|cmd` and
+  `&cmd`, the file name in `--password=<value>>out.sql`, and the command behind a
+  single `&` after a URL. They now stay, and a secret in that command is found too.
+  Quoted text keeps a single sign as part of the value, and other file types keep
+  them all.
 - **Two secrets next to each other.** A second password or token right behind a
   tag, a bracket, a backtick or a URL stayed in the file.
 - **Passwords next to a token.** In `CLIENT_SECRET=<password>:<token>` the password

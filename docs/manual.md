@@ -1626,6 +1626,14 @@ detail; these are the behaviours most likely to surprise.)
 - **Text right after a URL without a path, or with a query.** In a row such as
   `https://user:<password>@host,name,2` the text up to the next space goes with the
   URL. An f-string field in the query of a URL goes with it as well.
+- **An unquoted `&`, `|`, `<` or `>` in a shell password.** In `.sh` and `.bash` files
+  these signs end an unquoted value, and the command behind them stays. A password
+  can hold one by mistake (`PASSWORD=ab&Cd3xYz9k`), so text that does not read like a
+  command is replaced with the value. When it does read like one
+  (`PASSWORD=<part>&river`), it stays in the file. `&&` and `||` always end the value.
+  A short or plain password that stands twice on the line
+  (`USER=admin PASSWORD=admin&&deploy_all`) is reported but not rewritten, and the run
+  exits 1. Put quotes around the password.
 - **Webhook URLs in other forms.** Slack and Discord webhook URLs are found with
   or without `https://`, but not with escaped slashes (`https:\/\/`, as some
   JSON writers do), percent-encoding, an upper-case host or a port.

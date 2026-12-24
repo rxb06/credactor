@@ -9,6 +9,7 @@ Addresses: #3 (inline suppression in scan), #10 (multi-line awareness),
 from __future__ import annotations
 
 import bisect
+import itertools
 import re
 import stat
 import string
@@ -43,6 +44,7 @@ from .patterns import (
     xml_attr_finditer,
 )
 from .quoted import iter_quoted_texts, iter_text_values
+from .shell import _read_shell, _shell_line_states
 from .suppressions import AllowList, has_inline_suppression
 from .types import SEVERITY_RANK, Finding
 from .utils import entropy, preview, read_lines
@@ -1134,7 +1136,13 @@ class _Assignment(NamedTuple):
 
 
 def _iter_assignments(
-    scan_text: str, full_line: str, filepath: str, lineno: int, pos: int, stop: int
+    scan_text: str,
+    full_line: str,
+    filepath: str,
+    lineno: int,
+    pos: int,
+    stop: int,
+    shell_state: list[str] | None = None,
 ) -> Iterator[_Assignment]:
     """Yield the assignments to credential names between *pos* and *stop*. A backtick
     string under a plain name, and a shell command in backticks, is not a value
@@ -1166,16 +1174,22 @@ def _iter_assignments(
                 start, val_end = match.span('val_q')
                 yield _Assignment(var, quote, start, val_end, val_end)
         elif secret_name:
-            found = _unquoted_value(match, scan_text, full_line, filepath)
+            found = _unquoted_value(match, scan_text, full_line, filepath, shell_state)
             yield found
             pos = max(found.end, match.start('val_u') + 1)
         else:
             # url: https://host/x</li><li>password: ...
-            more = _MARKUP_RE.search(scan_text, match.start('val_u') + 1, match.end())
+            login = _is_shell_file(filepath) and _LOGIN_RE.match(match.group('val_u'))
+            more = (_AFTER_LOGIN_RE if login else _MARKUP_RE).search(
+                scan_text, match.start('val_u') + 1, match.end()
+            )
             pos = more.start() if more else match.end()
 
 
 _MARKUP_RE = re.compile(r'[<>`)|]|&&')
+# curl https://bob:<password>@host/p&TOKEN=...
+_LOGIN_RE = re.compile(r'(?:[A-Za-z][\w+.-]{0,31}:)?//[^/?#]*@')
+_AFTER_LOGIN_RE = re.compile(_MARKUP_RE.pattern + r'|&(?=[A-Za-z_][\w.-]{0,127}=)')
 _LEADING_TAGS_RE = re.compile(r'(?:</?[A-Za-z][^<>]{0,256}>)+')
 _AFTER_TAGS_RE = re.compile(r"""[^\s#;,\]}"'`<][^\s#;,\]}"'<]*""")
 _NEXT_NAME_RE = re.compile(r"""["']?(?P<name>[\w.-]{1,128})["']?\s*[:=]""")
@@ -1199,11 +1213,15 @@ _CODE_EXTS = frozenset(
 
 
 def _unquoted_value(
-    match: re.Match[str], scan_text: str, full_line: str, filepath: str
+    match: re.Match[str],
+    scan_text: str,
+    full_line: str,
+    filepath: str,
+    shell_state: list[str] | None = None,
 ) -> _Assignment:
     """The value of an unquoted assignment. The pattern takes everything up to a
     space, a quote or a closing sign, so what stands in front of the value (tags) and
-    behind it (see ``_code_after``) is told apart here."""
+    behind it (see ``_code_after`` and ``_shell_word_end``) is told apart here."""
     var = match.group('var')
     start, stop = match.span('val_u')
     if fallback := _ENV_FALLBACK_RE.match(scan_text, start):
@@ -1256,6 +1274,10 @@ def _unquoted_value(
     end = start + (_code_after(val, scan_text, start, ext, commented=commented) or len(val))
     if end == stop and scan_text[stop : stop + 1] == '`':
         stop += 1  # the search stopped in front of the closing backtick
+    if ext in _SHELL_EXTS:
+        word_end = start + _shell_word_end(val, scan_text, start, shell_state)
+        if word_end < end:
+            end, stop = word_end, min(stop, word_end + _MAX_SIGNS_LEN)
     return _Assignment(var, '', start, end, stop)
 
 
@@ -1296,6 +1318,95 @@ def _code_after(val: str, scan_text: str, start: int, ext: str, *, commented: bo
     return min(ends, default=0)
 
 
+# Text that a shell reads as one piece, or a sign that ends a word.
+_SHELL_PIECE_RE = re.compile(
+    r'\\.|\$\{[^}]*\}?|\$\([^)]*\)?|`[^`]*`?|(?P<sign>&&|\|\||>&|[&|<>])', re.DOTALL
+)
+_SHELL_NAME_RE = re.compile(r'[A-Za-z_][\w.-]*=')
+_SHELL_WORD_RE = re.compile(r'[^&|<>]*')
+_MAX_SIGNS_LEN = 512
+_DIGIT_COMMANDS = ('7z', '7za', '7zr', '2to3')
+# bash -c "...", eval "..." and ssh host "...": the text in the quotes is run.
+_COMMAND_STRING_RE = re.compile(
+    r'(?:\b(?:(?:ba|da|k|z)?sh|su)\s(?:[^"\'|;&]*\s)?-[a-z]*c|\beval|\bssh\s[^|;&]*)\s*'
+    r'(?P<q>["\'])(?P<inside>(?:(?!(?P=q)).)*)\Z'
+)
+
+
+def _in_command_string(before: str) -> bool:
+    """Whether the quote that is open at the end of *before* holds a command."""
+    opened = _COMMAND_STRING_RE.search(before[-_BEFORE_URL:])
+    return opened is not None and not _in_shell_quotes(opened.group('inside'))
+
+
+def _is_command_text(sign: str, text: str, in_query: bool) -> bool:
+    """Whether *text*, up to the next sign, reads as code behind the *sign* & | < or >
+    of a shell line. A password that was written without quotes can hold a sign too:
+    text that no command starts with (Cd3xYz9k, 9mq!z, roll2024) is taken for more of
+    it. With *in_query*, name=value is the next parameter of a URL."""
+    text = text.rstrip(')`')
+    if not text or text.startswith(('/', './', '~/')) or text in _DIGIT_COMMANDS:
+        return True
+    if _SHELL_NAME_RE.match(text):
+        return not (in_query and sign == '&')
+    if (sign != '>' and text[0].isdigit()) or (sign == '&' and text[-2:].isdigit()):
+        return False
+    if _looks_generated(text) or re.search(r'[!%^*@?]', text):
+        return False
+    # runMe is made of words, rCxOjG is not.
+    words = sum(len(w) for w in re.findall(r'[A-Za-z][a-z]{2,}', text))
+    return text in (text.lower(), text.upper()) or words * 2 > len(text)
+
+
+def _shell_word_end(val: str, scan_text: str, start: int, state: list[str] | None) -> int:
+    """Where the & | < or > that ends the unquoted value *val* at *start* of a shell
+    line stands in it, or its length. *state* is what is open where the line starts,
+    see ``_shell_line_states``, or None when that is not known. Two signs (&& and ||)
+    always end it, one when only code follows. In quoted text, which no shell reads,
+    one sign does not count, and two do in front of a command."""
+    pieces = (m for m in _SHELL_PIECE_RE.finditer(val) if m.group('sign'))
+    if (first := next(pieces, None)) is None:
+        return len(val)
+    # The bound keeps a long line with many assignments cheap.
+    near = first.start() + _MAX_SIGNS_LEN
+    signs = [first, *itertools.takewhile(lambda m: m.start() < near, pieces)]
+    open_ = list(state or [])
+    if open_ != ['raw']:
+        _read_shell(scan_text, open_, start)
+    quoted = open_[-1:] in (['"'], ["'"], ["$'"], ['text'], ['raw'])
+    quoted = quoted and not _in_command_string(scan_text[:start])
+    word = re.split(r'[\s"\']', scan_text[max(0, start - _BEFORE_URL) : start])[-1]
+    query = 0 if '?' in word else val.find('?') + 1 or len(val)
+    cut = len(val)
+    after = min(cut, near)
+    code = True  # whether all text from the next sign to the next && or || is code
+    for m in reversed(signs):
+        sign, text = m.group('sign'), val[m.end() : after]
+        double = sign in ('&&', '||')
+        code = code and _is_command_text(sign[0], text, m.start() >= query)
+        if (code and double and text) if quoted else (code or double):
+            # A password can start with one sign.
+            cut = m.start() if m.start() or double else cut
+        code = code or double
+        after = m.start()
+    return cut
+
+
+_WORD_TWICE_REASON = 'the value is short or plain, and the line holds the same text elsewhere'
+
+
+def _is_alone(value: str, line: str, start: int) -> bool:
+    """Whether replacing *value* at *start*, and its copies on *line* with it, leaves
+    other words alone. A word such as make can be a command as well."""
+    copies = re.finditer(rf'(?<!\w){re.escape(value)}(?!\w)', line)
+    first = next(copies, None)
+    if first is None or first.start() != line.find(value):
+        return False
+    if len(value) >= 6 and any(map(str.isdigit, value)) and any(map(str.isalpha, value)):
+        return True
+    return first.start() == start and next(copies, None) is None
+
+
 def _scan_assignments(
     scan_text: str,
     *,
@@ -1310,6 +1421,7 @@ def _scan_assignments(
     safe_set: set[str],
     accept_part: Callable[..., bool],
     logged_allowlist_lines: set[int] | None = None,
+    shell_state: list[str] | None = None,
 ) -> list[tuple[int, int, Finding]]:
     """Run pass 3 (variable assignments) on *scan_text* and return candidate spans."""
     candidates: list[tuple[int, int, Finding]] = []
@@ -1339,7 +1451,9 @@ def _scan_assignments(
     # A credential-named backtick string that gives no finding is searched too.
     ranges = [(0, scan_len)]
     for found in (
-        a for r in ranges for a in _iter_assignments(scan_text, full_line, filepath, lineno, *r)
+        a
+        for r in ranges
+        for a in _iter_assignments(scan_text, full_line, filepath, lineno, *r, shell_state)
     ):
         var, quote, start, end, stop = found
         if start >= _MAX_LINE_LENGTH or start == end:
@@ -1351,18 +1465,25 @@ def _scan_assignments(
             # The value alone is too short or below the entropy floor. It is taken all
             # the same when it would have passed with the text after it.
             value = full_line[start:end].strip()
-            weak = end - start < min_len or any(c.isdigit() for c in value)
+            shell = _is_shell_file(filepath) and full_line[end] in '&|<>'
+            weak = shell or end - start < min_len or any(c.isdigit() for c in value)
             if (
                 weak
-                and accept_part(value, var, weak=True)
+                and accept_part(value, var, weak=True, dotted=shell)
                 and not _rest_is_plain(value, var, config, accept_part)
             ):
                 cand = judge(var, start, stop)
-            if cand is not None and full_line.find(value) == start:
+            alone = full_line.find(value) == start
+            if cand is not None and shell:
+                alone = _is_alone(value, full_line, start)
+            if cand is not None and (alone or shell):
                 finding = cand[2]
                 finding['full_value'] = value
                 finding['value_preview'] = preview(value)
                 finding['no_sweep'] = True
+                if not alone:
+                    # PASSWORD=make&&make all: every copy on the line would go.
+                    finding['refuse_reason'] = _WORD_TWICE_REASON
                 cand = (start, end, finding)
         if cand is not None:
             emitted_spans.add(cand[:2])
@@ -1516,8 +1637,10 @@ def scan_line(
     config: Config | None = None,
     allowlist: AllowList | None = None,
     logged_allowlist_lines: set[int] | None = None,
+    shell_state: list[str] | None = None,
 ) -> list[Finding]:
-    """Analyse a single line and return a list of credential findings."""
+    """Analyse a single line and return a list of credential findings. *shell_state*
+    is what is open where a line of a shell script starts (see ``_shell_line_states``)."""
     findings: list[Finding] = []
     stripped = line.strip()
 
@@ -1624,6 +1747,7 @@ def scan_line(
                 safe_set=safe_set,
                 accept_part=accept_part,
                 logged_allowlist_lines=logged_allowlist_lines,
+                shell_state=shell_state,
             )
         )
 
@@ -1878,6 +2002,7 @@ def _trim_conn_tail(url: str, before: str = '', filepath: str = '') -> str:
     command = opener != '"' and _is_shell_file(filepath)
     quoted = command and opener not in ('(', '`') and _in_shell_quotes(before)
     command = command and not quoted
+    runs = command or (quoted and _in_command_string(before))
     i, end = m.end(), len(url)
     query = url.find('?', i)
     # jdbc:...?password=p@ss and ;password=p@ss: the rest of the password follows.
@@ -1910,6 +2035,13 @@ def _trim_conn_tail(url: str, before: str = '', filepath: str = '') -> str:
             if command and (pipe or ch == ';'):
                 # In a heredoc no quote shows it: jdbc:sqlserver://host:1433;user=a@b;password=...
                 stop = not (in_password and _URL_PROPERTY_RE.match(url, i))
+            elif (
+                runs
+                and ch == '&'
+                and (word := _SHELL_WORD_RE.match(url, i + 1)) is not None
+                and _is_command_text(ch, word.group(), in_query=0 <= query < i)
+            ):
+                stop = True
             elif in_value:
                 stop = ch == closer or (i > last_sign and _NEXT_URL_RE.match(url, i) is not None)
             else:
@@ -1996,12 +2128,15 @@ def _make_accept_part(
 ) -> Callable[..., bool]:
     """Build the part-acceptance predicate shared by URL checks and dedup."""
 
-    def accept_part(value: str, key: str, weak: bool = False, in_url: bool = False) -> bool:
+    def accept_part(
+        value: str, key: str, weak: bool = False, in_url: bool = False, dotted: bool = False
+    ) -> bool:
         """Whether a value cut out of a connection string passes the same
         checks an assignment of it to *key* would (length, entropy floor,
         safe values and placeholders, allowlist). With *weak*, the length and
         entropy checks are left out. With *in_url*, the value is the URL's
-        password, see ``_is_safe_url_password``."""
+        password, see ``_is_safe_url_password``. With *dotted*, names joined by
+        dots are not taken for code."""
         floor = (
             min(ent_threshold, PASSWORD_ENTROPY_FLOOR)
             if _is_password_family(key)
@@ -2025,6 +2160,7 @@ def _make_accept_part(
                 lineno=lineno,
                 allowlist=allowlist,
                 logged_allowlist_lines=logged_allowlist_lines,
+                skip_dotted_access=dotted,
                 allow_short=weak,
                 safe_values=safe_set,
             )
@@ -2517,6 +2653,8 @@ def scan_lines(
     pem_block_lines = 0
     pem_skipped: set[int] = set()
     logged_allowlist_lines: set[int] = set()
+    # In a heredoc or a string over several lines, & and | can be part of a value.
+    shell_states = _shell_line_states(lines) if _is_shell_file(filepath) else []
     for lineno, line in enumerate(lines, start=1):
         header = _PEM_KEY_RE.search(line)
         if header:
@@ -2594,6 +2732,7 @@ def scan_lines(
                     config=config,
                     allowlist=allowlist,
                     logged_allowlist_lines=logged_allowlist_lines,
+                    shell_state=shell_states[lineno - 1] if shell_states else None,
                 )
             )
 

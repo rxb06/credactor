@@ -6806,6 +6806,132 @@ class TestCodeAfterAnUnquotedValue:
         assert 'Tn9LwXs2' not in _fixed(make_file, 'a.txt', line + '\n')
 
 
+class TestCommandBehindAnUnquotedValue:
+    """In a shell file & | < and > end a word: the command behind them stays."""
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            'PASSWORD={}&&cmd',
+            'PASSWORD={}||cmd',
+            'PASSWORD={}|cmd',
+            'PASSWORD={}&cmd',
+            'PASSWORD={}&',
+            'PASSWORD={}&& cmd',
+            'PASSWORD={}|gzip -c',
+            'PASSWORD={}|7z a x',
+            'PASSWORD={}&$CMD',
+            'PASSWORD={}&&"$cmd"',
+            'mysqldump --password={}>out.sql',
+            'mysqldump --password={}>&2',
+            'mysqldump --password={}&>out.sql',
+            'curl -d password={}&x=1 https://h.example.com',
+            'echo "$(cmd --password={}|jq .x)"',
+            'bash -c "PASSWORD={}&&cmd"',
+            "su - pg -c 'PASSWORD={}|cmd'",
+            'eval "PASSWORD={}&cmd"',
+            '# PASSWORD={}&&cmd',
+            'cat <<EOF\nPASSWORD={}&&cmd\nEOF',
+            "cat <<'EOF'\na&b\nEOF\nPASSWORD={}|cmd",
+        ],
+    )
+    @pytest.mark.parametrize('name', ['a.sh', 'a.bash'])
+    @pytest.mark.parametrize('mode', ['sentinel', 'env', 'mask'])
+    def test_command_stays(self, make_file, name, text, mode):
+        after = _fixed(make_file, name, text.format(_PW) + '\n', replace_mode=mode)
+        head, tail = (text + '\n').split('{}')
+        assert after.startswith(head)
+        assert after.endswith(tail)
+        assert _PW not in after
+        assert len(after) < len(head) + len(tail) + 30
+        assert _fixed(make_file, name, after, replace_mode=mode) == after
+
+    @pytest.mark.parametrize(
+        ('text', 'want'),
+        [
+            ('curl https://bob:{}@h.example.com/p&run_me', 'curl {}&run_me'),
+            ('curl https://bob:{}@h.example.com/p?a=1&run_me', 'curl {}&run_me'),
+            ('curl https://bob:{}@h.example.com/p&', 'curl {}&'),
+            ('curl https://bob:{}@h.example.com/p?a=1&b=2', 'curl {}'),
+            ('curl https://bob:{}@h.example.com/p&PID=$!', 'curl {}&PID=$!'),
+            ('curl "https://bob:{}@h.example.com/p&run_me"', 'curl "{}"'),
+            ('sh -c "curl https://bob:{}@h.example.com/p&run_me"', 'sh -c "curl {}&run_me"'),
+        ],
+    )
+    def test_single_ampersand_behind_a_url(self, make_file, text, want):
+        assert _fixed(make_file, 'a.sh', text.format(_PW)) == want.format(_MARK)
+
+    @pytest.mark.parametrize(
+        ('head', 'scheme'), [('curl ', 'https'), ('URL=', 'https'), ('DB_PASSWORD=', 'pg')]
+    )
+    @pytest.mark.parametrize('sign', ['&', '&run_me&', '&&'])
+    def test_secret_behind_a_url_is_found(self, make_file, head, scheme, sign):
+        text = f'{head}{scheme}://bob:{_PW}@h.example.com/p{sign}TOKEN={_PW[::-1]}\n'
+        after = _fixed(make_file, 'a.sh', text)
+        assert after == f'{head}{_MARK}{sign}TOKEN={_MARK}\n'
+        assert _fixed(make_file, 'a.sh', after) == after
+
+    @pytest.mark.parametrize('sign', ['&&', '|', '&', '>'])
+    def test_password_with_dots_is_still_found(self, make_file, sign):
+        # Without the command it reads like settings.token and is not reported.
+        pw = 'dMy.n.ks' + 'SpRf9'
+        after = _fixed(make_file, 'a.sh', f'PASSWORD={pw}{sign}run_me\n')
+        assert after == f'PASSWORD={_MARK}{sign}run_me\n'
+
+    @pytest.mark.parametrize(
+        'pw', ['ab&Cd3xYz9kPq', 'P&ssw0rd2024', 'ab12cd34&x!9k', 'a@b|c@d3Xy9', 'x9\\&Kq7mRz4k']
+    )
+    def test_sign_in_a_password(self, make_file, pw):
+        assert _fixed(make_file, 'a.sh', f'PASSWORD={pw}\n') == f'PASSWORD={_MARK}\n'
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            "curl -d 'password={}' https://h.example.com",
+            'echo "PASSWORD={}"',
+            "cat <<'EOF'\nPASSWORD={}\nEOF",
+            'echo "a\nPASSWORD={}\n"',
+        ],
+    )
+    @pytest.mark.parametrize('sign', ['&', '|'])
+    def test_quoted_text_is_no_command(self, make_file, text, sign):
+        after = _fixed(make_file, 'a.sh', text.format(f'{_PW}{sign}river'))
+        assert after == text.format(_MARK)
+
+    @pytest.mark.parametrize('name', ['.env', 'a.yaml', 'a.txt', 'a.properties'])
+    @pytest.mark.parametrize('sign', ['&', '|', '&&'])
+    def test_other_files_keep_the_sign_in_the_value(self, make_file, name, sign):
+        text = 'PASSWORD: {}\n' if name == 'a.yaml' else 'PASSWORD={}\n'
+        after = _fixed(make_file, name, text.format(f'{_PW}{sign}river'))
+        assert after == text.format(_MARK)
+
+    @pytest.mark.parametrize('pw', ['sunshine', 'password', 'hunter2'])
+    def test_weak_password_is_still_found(self, make_file, pw):
+        after = _fixed(make_file, 'a.sh', f'PASSWORD={pw}&&run_me\n')
+        assert after == f'PASSWORD={_MARK}&&run_me\n'
+
+    def test_plain_word_that_stands_twice_is_reported_only(self, make_file):
+        text = 'USER=admin PASSWORD=admin&&deploy_all\n'
+        (finding,) = scan_line(1, text, 'a.sh', config=Config())
+        assert finding['full_value'] == 'admin'
+        assert finding['refuse_reason']
+        assert _fixed(make_file, 'a.sh', text) == text
+
+    def test_secret_in_the_command_is_found(self, make_file):
+        after = _fixed(make_file, 'a.sh', f'PASSWORD=$OTHER&&TOKEN={_PW}\n')
+        assert after == f'PASSWORD=$OTHER&&TOKEN={_MARK}\n'
+
+    @pytest.mark.parametrize('part', ['password=ab1&', 'PASSWORD=make&&', 'PASSWORD=${a|'])
+    def test_long_line_stays_quick(self, part):
+        def seconds(size):
+            line = part * (size // len(part)) + '\n'
+            started = time.perf_counter()
+            scan_line(1, line, 'a.sh', config=Config())
+            return time.perf_counter() - started
+
+        assert seconds(160_000) < max(0.5, 25 * seconds(20_000))
+
+
 class TestQuerySecretWithTheSamePasswordEarlier:
     @pytest.mark.parametrize('mode', ['sentinel', 'env'])
     @pytest.mark.parametrize('pw', ['Fa' + '229', _WEAK, _PW])

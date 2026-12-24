@@ -209,6 +209,7 @@ credactor/
     redactor.py          # file modification, backups
     report.py            # text/JSON/SARIF output
     scanner.py           # detection logic
+    shell.py             # open quotes and heredocs in shell scripts
     suppressions.py      # inline ignore, allowlist
     types.py             # Finding TypedDict and shared types
     utils.py             # entropy, encoding detection

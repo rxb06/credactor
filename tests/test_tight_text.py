@@ -9,8 +9,9 @@ from pathlib import Path
 import pytest
 
 from credactor.config import Config
-from credactor.redactor import _shell_line_states, batch_replace_in_file, interactive_review
+from credactor.redactor import batch_replace_in_file, interactive_review
 from credactor.scanner import scan_file
+from credactor.shell import _shell_line_states
 
 MARK = 'REDACTED_BY_CREDACTOR'
 PW = 'Vq7mRz4k' + 'Tn9LwXs2'
