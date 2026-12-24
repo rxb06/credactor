@@ -221,9 +221,15 @@ staged secret exits **1** and leaves the working file **unmodified**.
   scan list, such as `.md`, `.sql` or a `Dockerfile`, are skipped without a notice,
   and the run can exit 0. Files that `.gitignore` names and files in skipped folders
   such as `node_modules` are scanned too once they are staged.
-- **Damaged UTF-16.** A staged UTF-16 file with an odd number of bytes is read as
-  UTF-8. Its secrets are missed and the run exits 0 without a warning. A directory
-  scan warns about such a file.
+- **Damaged UTF-16.** A staged UTF-16 file with an odd number of bytes cannot be
+  read. A `[WARN]` names it and the run exits 2, with or without `--fail-on-error`.
+  Save the file again, best as UTF-8. A directory scan warns about such a file too,
+  and exits 2 only with `--fail-on-error`. If the odd byte is not at the end, or is
+  an extra NUL, it can exit 0 even then.
+- **UTF-32, and UTF-16 with little ASCII text.** `--staged` does not find secrets in
+  these, even with the `[encoding]` extra installed. A `[WARN]` says that the encoding
+  could not be confirmed, and the run can exit 0. A damaged file of this kind may get
+  only that warning too. A directory scan with the extra reads the undamaged ones.
 - **Config files.** Staging `.credactor.toml` or `.credactorignore`, with or without
   code, triggers `[WARN] Suppression/config files staged alongside code changes:
   <names>. Review these for detection-bypass attempts.`

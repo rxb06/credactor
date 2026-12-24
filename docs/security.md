@@ -142,7 +142,7 @@ In CI on a pull request, `.credactor.toml`, `.credactorignore` and inline marker
 **Detection:**
 
 - The connection-string detector matches in linear time on adversarial input (ReDoS path closed).
-- BOM-less UTF-16 files are detected and scanned instead of being silently misread as UTF-8; in a file or directory scan, a truncated/odd-length UTF-16 file follows the unreadable-file contract (warning, `--fail-on-error` exit 2). `--staged` does not: such a file is read as UTF-8, its secrets are missed, and the run exits 0 without a warning.
+- BOM-less UTF-16 files are detected and scanned instead of being silently misread as UTF-8; in a file or directory scan, a truncated/odd-length UTF-16 file follows the unreadable-file contract (warning, `--fail-on-error` exit 2). Under `--staged` such a file is an unreadable staged file: a warning and exit 2, with or without the flag.
 - A line past the 4096-character matching cap is reported with a `[WARN]` (naming the file on the working-tree, single-file, and `--staged` paths; a per-scan count on `--scan-history`), instead of scanning clean with no signal.
 
 **Supply chain (see *Supply Chain Hardening* below):** the artifact audit now covers the **sdist** as strictly as the wheel (byte-for-byte against `git HEAD`, an archive-root-escape guard, and tracked non-package files verified too), and the PyPI publish workflow blocks an upload whose package version does not match the release tag (PEP 440 normalised).

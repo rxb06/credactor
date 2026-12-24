@@ -4,6 +4,7 @@ Directory walking, git-staged scanning, and git-history scanning.
 
 from __future__ import annotations
 
+import codecs
 import functools
 import io
 import os
@@ -28,7 +29,7 @@ from .scanner import (
 )
 from .suppressions import AllowList
 from .types import Finding
-from .utils import is_within_root, resolve_path, utf16_variant
+from .utils import ENCODING_SAMPLE, charset_guess, is_within_root, resolve_path, utf16_variant
 
 # Subprocess timeouts (seconds). Staged/rev-parse use a short bound; the
 # history `git log -p` walk needs a longer one — intentionally distinct.
@@ -286,6 +287,36 @@ def _has_no_commits(root: str) -> bool:
     return not probe.stdout.strip()
 
 
+def _utf16_error(raw: bytes, variant: str | None) -> str:
+    """Why *raw* does not decode as the UTF-16 it looks like, or '' when it does
+    or is something else. *variant* is ``utf16_variant(raw)``.
+
+    An odd byte in the middle hides the signature in the whole of *raw*, but
+    not in the half without that byte. In up to 24 bytes, too few for a secret in
+    UTF-16, a stray NUL or two would pass for the signature of a half. The start
+    alone is judged as well, since ``detect_encoding`` sees no more than that.
+    charset_normalizer knows text with few ASCII characters, if it gets whole
+    units; on short text with a stray NUL its answer is often wrong."""
+    if variant is None and b'\x00' in raw:
+        half = len(raw) // 4 * 2
+        if len(raw) % 2 and (
+            raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+            or (len(raw) > 24 and (utf16_variant(raw[:half]) or utf16_variant(raw[half:])))
+        ):
+            return 'odd number of bytes'
+        start = raw[: min(ENCODING_SAMPLE, len(raw) // 2 * 2)]
+        variant = utf16_variant(start)
+        if variant is None and len(raw) > 100:
+            guess = charset_guess(start)
+            variant = guess if guess.startswith('utf_16') else None
+    if variant:
+        try:
+            raw.decode(variant, errors='surrogateescape')
+        except UnicodeDecodeError as exc:
+            return exc.reason
+    return ''
+
+
 def scan_staged_files(
     root: str,
     *,
@@ -446,8 +477,19 @@ def scan_staged_files(
         # via detect_encoding; the staged blob must match or a UTF-16 secret
         # passes the pre-commit gate that the tree scan flags.
         variant = utf16_variant(raw)
-        if variant is None and b'\x00' in raw:
-            # NUL-bearing but NOT clean UTF-16 (odd/truncated UTF-16, UTF-32,
+        damaged = _utf16_error(raw, variant)
+        if damaged:
+            # Unreadable, as for the working-tree scan. The utf-8 reading below
+            # still finds a secret on a plain line appended to such a file.
+            logger.warning(
+                'Cannot read staged %s: damaged UTF-16 (%s). Save it again, best as UTF-8.',
+                line,
+                damaged,
+            )
+            errored.append(full_path)
+            variant = None
+        elif variant is None and b'\x00' in raw:
+            # NUL-bearing but NOT UTF-16 as far as it can be told (UTF-32,
             # stray NULs): the working-tree path's detect_encoding falls back to
             # latin-1 AND warns. utf-8/surrogateescape leaves the NULs
             # interleaved so patterns can't match, so emit the same WARN the
@@ -460,13 +502,7 @@ def scan_staged_files(
                 'extra: pip install "credactor[encoding]"',
                 line,
             )
-        try:
-            content = raw.decode(variant or 'utf-8', errors='surrogateescape')
-        except UnicodeDecodeError:
-            # Truncated UTF-16 blob: never crash a pre-commit hook — keep the
-            # historical utf-8 reading (lossy for this blob, but loud is the
-            # working-tree scan's job; the hook must stay usable).
-            content = raw.decode('utf-8', errors='surrogateescape')
+        content = raw.decode(variant or 'utf-8', errors='surrogateescape')
         lines = io.StringIO(content, newline=None).readlines()
         findings.extend(scan_lines(full_path, lines, config=config, allowlist=allowlist))
 

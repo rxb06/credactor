@@ -41,6 +41,10 @@ def entropy(s: str) -> float:
     return -sum((f / n) * math.log2(f / n) for f in Counter(s).values())
 
 
+# How much of a file its encoding is judged by.
+ENCODING_SAMPLE = 8192
+
+
 def utf16_variant(raw: bytes) -> str | None:
     """Return ``'utf-16-le'``/``'utf-16-be'`` when *raw* carries the UTF-16
     byte-order signature — NULs confined to one byte parity — else ``None``.
@@ -62,6 +66,14 @@ def utf16_variant(raw: bytes) -> str | None:
     return None
 
 
+def charset_guess(raw: bytes) -> str:
+    """What the optional charset_normalizer takes *raw* for, or '' without it."""
+    if charset_normalizer is None:
+        return ''
+    result = charset_normalizer.from_bytes(raw).best()
+    return str(result.encoding) if result and result.encoding else ''
+
+
 def detect_encoding(filepath: str) -> str:
     """Detect the encoding of a file, falling back to utf-8.
 
@@ -71,7 +83,7 @@ def detect_encoding(filepath: str) -> str:
     raw = b''
     try:
         with open(filepath, 'rb') as fh:
-            raw = fh.read(8192)
+            raw = fh.read(ENCODING_SAMPLE)
     except OSError:
         return 'utf-8'
 
@@ -100,12 +112,9 @@ def detect_encoding(filepath: str) -> str:
     nul = b'\x00' in raw
 
     # Try charset_normalizer (lighter, no C deps)
-    if charset_normalizer is not None:
-        result = charset_normalizer.from_bytes(raw).best()
-        if result and result.encoding:
-            enc = str(result.encoding)
-            if not (nul and enc.replace('_', '-').lower() in ('utf-8', 'ascii')):
-                return enc
+    enc = charset_guess(raw)
+    if enc and not (nul and enc.replace('_', '-').lower() in ('utf-8', 'ascii')):
+        return enc
 
     variant = utf16_variant(raw)
     if variant:

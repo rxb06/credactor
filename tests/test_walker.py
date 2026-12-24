@@ -585,8 +585,7 @@ class TestStagedScanning:
         assert [f for f in findings if f['type'] == 'variable:secret_key']
 
     def test_staged_truncated_utf16_blob_no_crash(self, tmp_dir):
-        # A truncated UTF-16 blob must never crash the pre-commit hook —
-        # it falls back to the historical utf-8 reading.
+        # A truncated UTF-16 blob must never crash the pre-commit hook.
         repo = self._init_repo(tmp_dir)
         path = os.path.join(repo, 'trunc.py')
         with open(path, 'wb') as f:
@@ -594,6 +593,111 @@ class TestStagedScanning:
         subprocess.run(['git', 'add', '-A'], cwd=repo, check=True, capture_output=True)
         findings, errored = scan_staged_files(repo, config=Config(no_color=True))
         # No exception is the contract; finding presence is not promised.
+
+    _U16_KEY = 'AKIA' + '4HJR6WPT3XLQ8NVB'
+
+    def _scan_both(self, repo, raw):
+        """The staged scan and the directory scan of one file that holds *raw*."""
+        with open(os.path.join(repo, 'u16.py'), 'wb') as f:
+            f.write(raw)
+        subprocess.run(['git', 'add', '-A'], cwd=repo, check=True, capture_output=True)
+        staged = scan_staged_files(repo, config=Config(no_color=True))
+        walked = walk_and_scan(repo, config=Config(no_color=True))
+        return staged, (walked[0], walked[3])
+
+    @pytest.mark.parametrize('detector', [True, False])
+    @pytest.mark.parametrize('bom', [True, False])
+    @pytest.mark.parametrize('codec', ['utf-16-le', 'utf-16-be'])
+    @pytest.mark.parametrize('lines', [0, 600])
+    @pytest.mark.parametrize('damage', ['cut', 'extra', 'early', 'middle'])
+    def test_staged_odd_utf16_is_errored(
+        self, tmp_dir, monkeypatch, credactor_caplog, detector, bom, codec, lines, damage
+    ):
+        # The blob was read as UTF-8 instead, which no pattern matches, so the
+        # hook passed with exit 0 while a directory scan counted it as errored.
+        import credactor.utils as utils
+
+        if not detector:
+            monkeypatch.setattr(utils, 'charset_normalizer', None)
+        filler = '# a comment line\n' * lines
+        text = f'{filler}aws_key = "{self._U16_KEY}"\n{filler}'
+        raw = ('\ufeff' * bom + text).encode(codec)
+        half = len(raw) // 4 * 2
+        raw = {
+            'cut': raw[:-1],
+            'extra': raw + b'\n',
+            'early': raw[:400] + b'x' + raw[400:],
+            'middle': raw[:half] + b'x' + raw[half:],
+        }[damage]
+        assert len(raw) % 2
+        (findings, errored), (_, walk_errored) = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert findings == []
+        warnings = [r.getMessage() for r in credactor_caplog.records if r.levelname == 'WARNING']
+        assert [Path(e).name for e in errored] == ['u16.py']
+        assert any('Cannot read staged u16.py: damaged UTF-16' in w for w in warnings)
+        # A directory scan may only warn when the odd byte is not at the end.
+        assert walk_errored or damage in ('early', 'middle')
+
+    @pytest.mark.parametrize('codec', ['utf-16-le', 'utf-16-be'])
+    @pytest.mark.parametrize(('lines', 'damage'), [(3, 'cut'), (400, 'cut'), (400, 'middle')])
+    def test_staged_odd_utf16_with_little_ascii_is_errored(self, tmp_dir, codec, lines, damage):
+        # Too few NULs for the signature check. charset_normalizer still knows
+        # the file, so the directory scan counts the longer ones as errored.
+        pytest.importorskip('charset_normalizer')
+        comment = '# \u6f22\u5b57\u4e2d\u6587\u6587\u5b57\u8a2d\u5b9a\n' * lines
+        raw = f'{comment}aws_key = "{self._U16_KEY}"\n{comment}'.encode(codec)
+        half = len(raw) // 4 * 2
+        raw = raw[:-1] if damage == 'cut' else raw[:half] + b'x' + raw[half:]
+        (_, errored), (_, walk_errored) = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert [Path(e).name for e in errored] == ['u16.py']
+        assert walk_errored or lines == 3
+
+    @pytest.mark.parametrize('raw', [b'a\0bcd', b'x\0y\0z = 12\n'])
+    def test_staged_short_file_with_stray_nul_is_not_errored(self, tmp_dir, raw):
+        assert len(raw) % 2
+        (_, errored), (_, walk_errored) = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert errored == walk_errored == []
+
+    def test_staged_odd_utf16_exits_2(self, tmp_dir):
+        repo = self._init_repo(tmp_dir)
+        raw = f'aws_key = "{self._U16_KEY}"\n'.encode('utf-16-le')[:-1]
+        self._scan_both(repo, raw)
+        for flags in ([], ['--fail-on-error']):
+            proc = subprocess.run(
+                [sys.executable, '-m', 'credactor', '--staged', '--ci', *flags, repo],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 2, proc.stderr
+            assert '1 staged file(s) could not be read' in proc.stderr
+            assert self._U16_KEY not in proc.stdout + proc.stderr
+
+    def test_staged_odd_utf16_keeps_findings_of_its_utf8_part(self, tmp_dir):
+        # An ASCII line appended to a UTF-16 file is still searched.
+        raw = '# a comment line\n'.encode('utf-16-le') * 9 + b'k = "%s"' % self._U16_KEY.encode()
+        raw += b'\n' * (1 - len(raw) % 2)
+        (findings, errored), _ = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert [f['full_value'] for f in findings] == [self._U16_KEY]
+        assert [Path(e).name for e in errored] == ['u16.py']
+
+    @pytest.mark.parametrize(
+        ('head', 'tail', 'codec'),
+        [
+            ('\ufeff', '', 'utf-16-le'),
+            ('\ufeff', '', 'utf-16-be'),
+            ('', '# \u6f22\u5b57\n', 'utf-16-le'),
+            ('', '# \u6f22\u5b57\n', 'utf-16-be'),
+            ('', 'a\0b\n', 'utf-8'),
+            ('\ufeff', '', 'utf-8'),
+            ('# caf\xe9\n', '', 'latin-1'),
+            (''.join(map(chr, range(256))), '\n', 'latin-1'),
+        ],
+    )
+    def test_staged_readable_encodings_are_not_errored(self, tmp_dir, head, tail, codec):
+        raw = f'{head}\naws_key = "{self._U16_KEY}"\n{tail}'.encode(codec)
+        (findings, errored), _ = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert [f['full_value'] for f in findings] == [self._U16_KEY]
+        assert errored == []
 
     def test_staged_secret_with_unicode_separator_in_value_found(self, tmp_dir):
         # B1: the staged line split must match the working-tree open().readlines()

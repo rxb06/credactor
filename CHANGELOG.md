@@ -239,6 +239,10 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   match by line number in every commit; a `[WARN]` now counts the lines of older
   commits they hid. Another `[WARN]` names the files that git treats as binary,
   since they are not scanned, if their type is in the scan list.
+- **`--staged` and damaged UTF-16.** A staged UTF-16 file with an odd number of
+  bytes was read as UTF-8. Its secrets were missed and the run exited 0, mostly
+  without a warning. The file is now named in a `[WARN]` and the run exits 2, as
+  for any staged file that cannot be read.
 - **Redirected output on Windows.** The text report stopped with an error when
   stdout could not hold a character. Such characters are now escaped.
 - **Slow lines.** Some crafted lines of a few kilobytes took from seconds to
