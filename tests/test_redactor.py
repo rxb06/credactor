@@ -6920,6 +6920,35 @@ class TestCommandBehindAnUnquotedValue:
         after = _fixed(make_file, 'a.sh', text.format(f'{_PW}{sign}river'))
         assert after == text.format(_MARK)
 
+    @pytest.mark.parametrize(
+        'text',
+        [
+            # A quote inside the quotes of ssh, and a comment: no shell reads the value.
+            'ssh bob@h "echo \'PASSWORD={}\' >> .env"',
+            'ssh bob@h \'echo "PASSWORD={}" >> .env\'',
+            'ssh bob@h "docker run -e \'PASSWORD={}\' img"',
+            '# PASSWORD={}',
+            "echo 'PASSWORD={}' >> .env",
+            'cat <<EOF\nPASSWORD={}\nEOF',
+        ],
+    )
+    @pytest.mark.parametrize('end', ['&river', '&&RtkLpvWz', '||RtkLpvWz', '&&Vt4wZ8nB'])
+    def test_end_of_a_password_in_text_goes_with_it(self, make_file, text, end):
+        after = _fixed(make_file, 'a.sh', text.format(_PW + end) + '\n')
+        assert after == text.format(_MARK) + '\n'
+
+    @pytest.mark.parametrize(
+        'text', ['# PASSWORD=Test&London', 'echo "PASSWORD=Test&&RtkLpvWz" >> .env']
+    )
+    def test_first_part_that_is_a_placeholder(self, text):
+        assert scan_line(1, text, 'a.sh', config=Config())
+
+    @pytest.mark.parametrize(
+        'text', ['PASSWORD=changeme&&./run', 'PASSWORD=$VAR&&RunMe', 'PASSWORD=changeme&&make']
+    )
+    def test_placeholder_in_front_of_a_command(self, text):
+        assert scan_line(1, text, 'a.sh', config=Config()) == []
+
     @pytest.mark.parametrize('name', ['.env', 'a.yaml', 'a.txt', 'a.properties'])
     @pytest.mark.parametrize('sign', ['&', '|', '&&'])
     def test_other_files_keep_the_sign_in_the_value(self, make_file, name, sign):

@@ -44,7 +44,7 @@ from .patterns import (
     _known_format,
     xml_attr_finditer,
 )
-from .quoted import iter_quoted_texts, iter_text_values
+from .quoted import field_end, iter_quoted_texts, iter_text_values
 from .shell import _read_shell, _shell_line_states
 from .suppressions import AllowList, has_inline_suppression
 from .types import SEVERITY_RANK, Finding
@@ -1075,6 +1075,8 @@ def _evaluate_assignment_candidate(
     val_stripped = val.strip()
     if _VARIABLE_WITHOUT_SECRET_RE.fullmatch(val_stripped):
         return None
+    if _is_open_call(val_stripped, 0) and field_end(val_stripped, 0, len(val_stripped)) < 0:
+        return None  # f"password={quote(cfg['db'])}", cut at the quote inside it
     # H7: a password-family variable gets a lower entropy floor so memorable
     # weak passwords (e.g. "Summer2024!") are not silently dropped.
     floor = (
@@ -1329,7 +1331,8 @@ _MAX_SIGNS_LEN = 512
 _DIGIT_COMMANDS = ('7z', '7za', '7zr', '2to3')
 # bash -c "...", eval "..." and ssh host "...": the text in the quotes is run.
 _COMMAND_STRING_RE = re.compile(
-    r'(?:\b(?:(?:ba|da|k|z)?sh|su)\s(?:[^"\'|;&]*\s)?-[a-z]*c|\beval|\bssh\s[^|;&]*)\s*'
+    r'(?:\b(?:(?:ba|da|k|z)?sh|su)\s(?:[^"\'|;&]*\s)?-[a-z]*c|\beval'
+    r'|\bssh\s(?:[^|;&"\']|"[^"]*"|\'[^\']*\')*)\s*'
     r'(?P<q>["\'])(?P<inside>(?:(?!(?P=q)).)*)\Z'
 )
 
@@ -1359,12 +1362,28 @@ def _is_command_text(sign: str, text: str, in_query: bool) -> bool:
     return text in (text.lower(), text.upper()) or words * 2 > len(text)
 
 
+_PLAIN_COMMAND_RE = re.compile(r'[a-z][a-z0-9_.:+-]*|\$.*', re.DOTALL)
+
+
+def _is_plain_command(text: str) -> bool:
+    """Whether *text* behind a sign reads as a command and not as more of a password:
+    small letters, a path, a variable or NAME=."""
+    text = text.rstrip(')`')
+    return (
+        not text
+        or text.startswith(('/', './', '~/'))
+        or text in _DIGIT_COMMANDS
+        or _SHELL_NAME_RE.match(text) is not None
+        or _PLAIN_COMMAND_RE.fullmatch(text) is not None
+    )
+
+
 def _shell_word_end(val: str, scan_text: str, start: int, state: list[str] | None) -> int:
     """Where the & | < or > that ends the unquoted value *val* at *start* of a shell
     line stands in it, or its length. *state* is what is open where the line starts,
     see ``_shell_line_states``, or None when that is not known. Two signs (&& and ||)
-    always end it, one when only code follows. In quoted text, which no shell reads,
-    one sign does not count, and two do in front of a command."""
+    always end it, one when only code follows. In quoted text and in a comment, which
+    no shell reads, one sign does not count, and two do in front of a plain command."""
     pieces = (m for m in _SHELL_PIECE_RE.finditer(val) if m.group('sign'))
     if (first := next(pieces, None)) is None:
         return len(val)
@@ -1373,9 +1392,10 @@ def _shell_word_end(val: str, scan_text: str, start: int, state: list[str] | Non
     signs = [first, *itertools.takewhile(lambda m: m.start() < near, pieces)]
     open_ = list(state or [])
     if open_ != ['raw']:
-        _read_shell(scan_text, open_, start)
-    quoted = open_[-1:] in (['"'], ["'"], ["$'"], ['text'], ['raw'])
-    quoted = quoted and not _in_command_string(scan_text[:start])
+        _read_shell(scan_text, open_, start, mark_comment=True)
+    quoted = open_[-1:] in (['"'], ["'"], ["$'"], ['text'], ['raw'], ['#'])
+    if quoted and open_[-1] != '#':
+        quoted = not _in_command_string(scan_text[:start])
     word = re.split(r'[\s"\']', scan_text[max(0, start - _BEFORE_URL) : start])[-1]
     query = 0 if '?' in word else val.find('?') + 1 or len(val)
     cut = len(val)
@@ -1385,6 +1405,8 @@ def _shell_word_end(val: str, scan_text: str, start: int, state: list[str] | Non
         sign, text = m.group('sign'), val[m.end() : after]
         double = sign in ('&&', '||')
         code = code and _is_command_text(sign[0], text, m.start() >= query)
+        if quoted and double:
+            code = code and _is_plain_command(text)
         if (code and double and text) if quoted else (code or double):
             # A password can start with one sign.
             cut = m.start() if m.start() or double else cut
@@ -1406,6 +1428,15 @@ def _is_alone(value: str, line: str, start: int) -> bool:
     if len(value) >= 6 and any(map(str.isdigit, value)) and any(map(str.isalpha, value)):
         return True
     return first.start() == start and next(copies, None) is None
+
+
+def _behind_sign(line: str, at: int) -> str:
+    """The word behind the & | < or > at *at* of a shell line."""
+    word = _SHELL_BEHIND_RE.match(line, at)
+    return word.group('word') if word else ''
+
+
+_SHELL_BEHIND_RE = re.compile(r'[&|<>]{1,3}(?P<word>[^\s&|<>;"\']*)')
 
 
 def _scan_assignments(
@@ -1474,10 +1505,14 @@ def _scan_assignments(
                 and not _rest_is_plain(value, var, config, accept_part)
             ):
                 cand = judge(var, start, stop)
+            elif shell and value[:1] != '$' and not _is_plain_command(_behind_sign(full_line, end)):
+                # Test&London: the first part alone is a placeholder, the whole is not.
+                cand = judge(var, start, stop)
+                end = stop
             alone = full_line.find(value) == start
-            if cand is not None and shell:
+            if end < stop and cand is not None and shell:
                 alone = _is_alone(value, full_line, start)
-            if cand is not None and (alone or shell):
+            if end < stop and cand is not None and (alone or shell):
                 finding = cand[2]
                 finding['full_value'] = value
                 finding['value_preview'] = preview(value)
@@ -1531,9 +1566,9 @@ def _scan_assignments(
     return candidates
 
 
-# What a template or a command inserts in a text: {name}, ${name}, %(name)s, $(cmd), <name>.
+# What a template inserts in a text: %(name)s, <name>. See field_end for {name} and $(cmd).
 _TEXT_FIELD_RE = re.compile(
-    r'[$#]?\{[^{}]*\}|%\(\w+\)[a-z]|%[sdr]|\$\([^()]*\)|<[^<>\s]*>'
+    r'%\(\w+\)[a-z]|%[sdr]|<[^<>\s]*>'
     r'|\\(?:x1[bB]|033|e|u001[bB])\[[\d;]*m'  # a colour in a terminal
 )
 _REGEX_SIGN_RE = re.compile(r'\\[wdsSWDbB]|\(\?|\[\^|\[\w-\w|[.\])][*+]')
@@ -1553,6 +1588,52 @@ _NAMES_RE = re.compile(
 _CODE_IN_TEXT_RE = re.compile(r'(?:[&*]|\[\])?(?P<name>[A-Za-z_][\w.]*)(?:::\w+[\w.]*)?[\[({]')
 
 
+# A name that something else replaces by the secret: an SQL parameter, a variable of
+# Windows or of a CI service, a path in a store of secrets.
+_REFERENCE_RE = re.compile(
+    r'@(?P<parameter>[A-Za-z_]\w*)|%\w+%|\(\([\w.:/-]+\)\)|__\w+__|\$env:\w+'
+    r'|(?:@Microsoft\.KeyVault\(|arn:[\w-]+:|(?:op|vault|ssm|keyvault|secretref):'
+    r'|projects/[^/]+/secrets/).*',
+    re.DOTALL,
+)
+
+
+def _is_reference(val: str) -> bool:
+    m = _REFERENCE_RE.fullmatch(val)
+    if m is None:
+        return False
+    parameter = m['parameter'] or ''
+    return not (_looks_generated(parameter) or _is_random_text(parameter))
+
+
+def _without_fields(val: str) -> str:
+    """*val* without what a template or a command inserts in it. A field that does not
+    end takes the rest: the quote in it ended the text."""
+    rest = []
+    pos = 0
+    while (m := _FIELD_RE.search(val, pos)) is not None:
+        rest.append(val[pos : m.start()])
+        end = field_end(val, m.start(), len(val))
+        if end < 0 and _is_open_call(val, m.start()):
+            return ''.join(rest)
+        if end < 0:
+            end = m.end()
+            rest.append(m.group())
+        pos = end
+    rest.append(val[pos:])
+    return _TEXT_FIELD_RE.sub('', ''.join(rest))
+
+
+_FIELD_RE = re.compile(r'[$#]?\{|\$\(')
+_OPEN_CALL_RE = re.compile(r'(?:[$#]?\{|\$\()\s*(?P<name>[A-Za-z_][\w.:]*)[(\[]')
+
+
+def _is_open_call(val: str, at: int) -> bool:
+    """Whether a call or a lookup starts in a field at *at*: {os.getenv( or {cfg[."""
+    m = _OPEN_CALL_RE.match(val, at)
+    return m is not None and not any(map(_looks_generated, m['name'].split('.')))
+
+
 def _is_text_secret(val: str, loose: bool) -> bool:
     """Whether *val*, which follows a credential name inside a quoted text, can be a
     secret and is not a word of a sentence, code, a field of a template or part of a
@@ -1565,21 +1646,23 @@ def _is_text_secret(val: str, loose: bool) -> bool:
         or _BARE_NAME_RE.fullmatch(val)
         or _NAMES_RE.fullmatch(val)
         or _REGEX_GROUP_RE.search(val)
+        or _is_reference(val)
     ):
         return False
-
-    def reads_as_random(word: str) -> bool:
-        mixed = any(c.isdigit() for c in word) and any(c.isalpha() for c in word)
-        return (mixed and len(word) >= 8) or _is_random_text(word)
 
     if (code := _CODE_IN_TEXT_RE.match(val)) and not all(
         _looks_generated(word) for word in code['name'].split('.')
     ):
         return False
-    rest = _TEXT_FIELD_RE.sub('', _REGEX_CLASS_RE.sub('', val))
+    rest = _without_fields(_REGEX_CLASS_RE.sub('', val))
     if _REGEX_SIGN_RE.search(val) or rest != val or loose or ' ' in val:
-        return any(reads_as_random(word) for word in rest.split())
+        return any(_is_mixed_or_random(word) for word in rest.split())
     return True
+
+
+def _is_mixed_or_random(word: str) -> bool:
+    mixed = any(c.isdigit() for c in word) and any(c.isalpha() for c in word)
+    return (mixed and len(word) >= 8) or _is_random_text(word)
 
 
 # A line end written as \n, or a further name=value, behind a value in a text.
@@ -1612,7 +1695,11 @@ def _scan_quoted_texts(
         if len(text.quote) == 3 and text.name_end >= 0 and not every:
             # password = """x""": the assignment pass knows one quote only.
             name = _ASSIGN_LHS_RE.search(line[max(0, text.name_end - 200) : text.name_end])
-            if name and len(line[text.start : text.end].split()) == 1:
+            inside = line[text.start : text.end]
+            rest = _without_fields(inside)
+            if rest != inside and not _is_mixed_or_random(rest.strip()):
+                continue  # f"""{settings.password}"""
+            if name and len(inside.split()) == 1:
                 cand = judge(name.group('var'), text.start, text.end)
                 if cand is not None:
                     candidates.append(cand)
@@ -1622,7 +1709,10 @@ def _scan_quoted_texts(
                 continue  # it goes on past the part of a long line that is read
             if candidates and value.start < candidates[-1][1]:
                 continue
-            if not _is_text_secret(line[value.start : value.end], value.loose):
+            found = line[value.start : value.end]
+            if not _is_text_secret(found, value.loose):
+                continue
+            if line[value.start - 1] == '`' and _is_backtick_command(found, line, filepath):
                 continue
             cand = judge(value.var, value.start, value.end)
             if cand is not None:
@@ -2747,8 +2837,28 @@ def scan_lines(
         skip_lines=pem_skipped,
         logged_allowlist_lines=logged_allowlist_lines,
     )
-
+    _complete_cut_values(findings, lines)
     return findings
+
+
+def _complete_cut_values(findings: list[Finding], lines: list[str]) -> None:
+    """Give a value that was cut at a sign its end back when the file holds the whole
+    value elsewhere: a connection string next to a constant with the same password."""
+    whole = sorted({f['full_value'] for f in findings if not f.get('no_sweep')})
+    for f in findings:
+        value = f['full_value']
+        if not f['type'].startswith('variable:') or f['line'] > len(lines):
+            continue
+        line = lines[f['line'] - 1]
+        longest = ''
+        for other in itertools.islice(whole, bisect.bisect_right(whole, value), None):
+            if not other.startswith(value):
+                break
+            if len(other) > len(longest) and line.count(other) == line.count(value):
+                longest = other
+        if longest and longest[len(value)] in ';&|<>,':
+            f['full_value'] = longest
+            f['value_preview'] = preview(longest)
 
 
 def _sweep_leaves_a_copy(value: str, block: str, opening_line: str) -> bool:

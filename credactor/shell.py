@@ -17,12 +17,15 @@ class _Heredoc(NamedTuple):
     expands: bool
 
 
-def _read_shell(line: str, open_: list[str], stop: int) -> list[_Heredoc]:
+def _read_shell(
+    line: str, open_: list[str], stop: int, *, mark_comment: bool = False
+) -> list[_Heredoc]:
     """Read shell code on *line* up to *stop* and return the heredocs it starts.
     *open_* is updated: it lists the quotes and groups that are open, the innermost
     last. These are the double and the single quote, "$'", a backtick, ')' for a
     '$(' or a bracket in it, '))' for arithmetic, '(' for a bracket in that, and
-    'text' for the body of a heredoc in which variables expand."""
+    'text' for the body of a heredoc in which variables expand. With *mark_comment*,
+    '#' comes last when *stop* is in a comment."""
     heredocs = []
     i = 0
     while (
@@ -73,6 +76,8 @@ def _read_shell(line: str, open_: list[str], stop: int) -> list[_Heredoc]:
             else:
                 open_.pop()
         elif ch == '#' and (i == 0 or line[i - 1] in ' \t;&|(`'):
+            if mark_comment:
+                open_.append('#')
             break
         elif line.startswith('<<<', i):
             step = 3

@@ -93,15 +93,44 @@ _VALUE_QUOTE_RE = re.compile(r'\\?["\'`]|&(?:quot|apos|#3[49]);')
 # The part of a URL that ends at a space or a semicolon. Its query is not read here.
 _URL_RE = re.compile(r'[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s;"\']*')
 # A sign that can end a value. All other text belongs to it.
-_SIGN_RE = re.compile(r'[\s;,|&"\'`)\]}<\\]')
+_SIGN_RE = re.compile(r'[\s;,|&"\'`)\]}<\\]|[$#]?\{|\$\(')
 # After a , | or & in a value: the end, a space, a name of its own, or a command.
 _NEXT_PART_RE = re.compile(
     r"""[,|&]*(?:\s|\Z|["'({\[]|[\w.-]{1,64}\\?["']?\s*[=:]|(?:[a-z_]{3,}|\.{0,2}/[\w./-]+)(?=\s|\Z))"""
 )
-_ENTITY_RE = re.compile(r'&(?:#\w{1,7}|[A-Za-z]{2,6});')
+_ENTITY_RE = re.compile(r'&(?:#\w{1,7}|amp|lt|gt|quot|apos|nbsp);')
 _NEXT_PARAMETER_RE = re.compile(r'&amp;[\w.-]{1,64}=')
 _TAG_RE = re.compile(r'</[A-Za-z]|<(?:br|hr|li|p|td|th|tr|div|span)\b', re.IGNORECASE)
 _OPENERS = {')': '(', ']': '[', '}': '{'}
+# Signs written as JSON and Go write them: \u0026 is an &, the others end a value.
+_ESCAPED_AND_RE = re.compile(r'\\(?:u00|x)26')
+_ESCAPED_END_RE = re.compile(r'\\(?:[nrt"\']|(?:u00|x)(?:[01][0-9A-Fa-f]|2[027]|3[BCEbce]))')
+_ESCAPE_BEFORE_NAME_RE = re.compile(r'(?:u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|[nrt])(?=\w)')
+# What a template or a command inserts: {name}, ${name}, #{name} and $(cmd).
+_FIELD_START_RE = re.compile(r'[$#]?\{|\$\(')
+_MAX_FIELD_LEN = 512
+
+
+def field_end(line: str, at: int, hi: int) -> int:
+    """Where the field that a template or a command inserts at *at* ends, with the
+    brackets inside it, or -1 when none starts there or it does not end before *hi*."""
+    m = _FIELD_START_RE.match(line, at, hi)
+    if m is None:
+        return -1
+    opener = m.group()[-1]
+    closer = _CLOSED_WITH[opener]
+    depth = 0
+    for pos in range(m.end() - 1, min(hi, at + _MAX_FIELD_LEN)):
+        if line[pos] == opener:
+            depth += 1
+        elif line[pos] == closer:
+            depth -= 1
+            if not depth:
+                return pos + 1
+    return -1
+
+
+_CLOSED_WITH = {'{': '}', '(': ')'}
 
 
 def _value_end(line: str, lo: int, start: int, hi: int) -> int:
@@ -111,6 +140,9 @@ def _value_end(line: str, lo: int, start: int, hi: int) -> int:
     pos = start
     while (m := _SIGN_RE.search(line, pos, hi)) is not None:
         at, ch = m.start(), m.group()
+        if ch[-1] in '{(':
+            pos = max(field_end(line, at, hi), at + 1)
+            continue
         pos = at + 1
         if ch.isspace() or ch == ';':
             return at
@@ -122,7 +154,12 @@ def _value_end(line: str, lo: int, start: int, hi: int) -> int:
             elif line.startswith(('&&', '||'), at) or _NEXT_PART_RE.match(line, at + 1, hi):
                 return at
         elif ch == '\\':
-            if line[pos : pos + 1] in ('n', 'r', 't', '"', "'"):
+            if escaped := _ESCAPED_AND_RE.match(line, at, hi):
+                if _NEXT_PART_RE.match(line, escaped.end(), hi):
+                    return at
+                pos = escaped.end()
+                continue
+            if _ESCAPED_END_RE.match(line, at, hi):
                 return at
             pos += 1
         elif ch == '<':
@@ -153,6 +190,8 @@ def iter_text_values(line: str, text: QuotedText, limit: int) -> Iterator[TextVa
             pos = m.end('var')
             continue
         var = m.group('var').lstrip('-.')
+        if line[m.start() - 1 : m.start()] == '\\':
+            var = _ESCAPE_BEFORE_NAME_RE.sub('', var, count=1)
         if CRED_VAR_PATTERNS.search(var) is None:
             continue
         loose = m.group('sign') != m.group('sign').strip()

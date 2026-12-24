@@ -136,6 +136,72 @@ def test_password_that_reads_as_code_is_missed(sign):
     assert values(f'conn = "host=h password={password} dbname=x"') == []
 
 
+@pytest.mark.parametrize(
+    ('name', 'line'),
+    [
+        ('a.py', """dsn = f"host={h} password={os.getenv('DB_PASSWORD', '')} dbname={d}\""""),
+        ('a.py', """dsn = f'host={h} password={os.getenv("DB_PASSWORD", "")} dbname={d}'"""),
+        ('a.py', """x = f"a password={c.get('db', {}).get('pw')} b\""""),
+        ('a.py', """x = f"password={quote(cfg['db1'], safe='')}\""""),
+        ('a.rb', """x = "password=#{ENV.fetch('DB_PASSWORD', 'x1')}\""""),
+        ('a.ps1', 'x = "Password=$($cred.GetNetworkCredential().Password)"'),
+        ('a.py', 'password = f"""{cfg["password"]}"""'),
+        ('a.py', 'api_key = f"""{self.api_key}"""'),
+        ('a.cs', 'q = "UPDATE Users SET password=@NewPassword WHERE id=@Id";'),
+        ('a.yaml', 'e: "DB_SECRET=arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db"'),
+        ('a.yaml', 'e: "--password=((db_password))"'),
+        ('a.yaml', 'e: "Password=@Microsoft.KeyVault(VaultName=v;SecretName=mysecret1)"'),
+        ('a.yaml', 'e: "password=%DB_PASSWORD%"'),
+        ('a.yaml', 'e: "password=__DB_PASSWORD1__"'),
+        ('a.yaml', 'e: "token=projects/p1/secrets/s1/versions/latest"'),
+        ('a.sh', 'CMD="mysql --password=`aws ssm get-parameter --name /prod/db1/pw`"'),
+    ],
+)
+def test_reference_to_a_secret_is_not_reported(name, line):
+    assert values(line, name) == []
+
+
+@pytest.mark.parametrize(
+    'value', ['@' + PW, PW + '{ab,c}', '{user}' + PW, '{' + PW, '{' + PW + '(>DIO']
+)
+def test_password_that_looks_a_little_like_a_reference(value):
+    assert values(f'x = "password={value} z"') == [value]
+
+
+@pytest.mark.parametrize(
+    ('text', 'left'),
+    [
+        ('c = "Server=h;Password={S}&Xy;Database=app"', 'c = "Server=h;Password={S};Database=app"'),
+        (r'c = "user=b&password={S}\u0026scope=r"', None),
+        (r'c = "user=b\u0026password={S}\u0026scope=r"', None),
+        (r'c = "password={S}\x00scope"', None),
+    ],
+)
+def test_text_behind_the_password_stays(make_file, text, left):
+    after = fix(make_file, 'a.js', text.replace('{S}', PW) + '\n')
+    assert after == (left or text).replace('{S}', MARK) + '\n'
+
+
+@pytest.mark.parametrize('end', [';Wd4!pN', '&w=pN7'])
+@pytest.mark.parametrize(
+    'text',
+    [
+        'PASSWORD = "{S}"\ndsn = "host=h password={S} dbname=x"\n',
+        'dsn = "host=h password={S} dbname=x"\nPASSWORD = "{S}"\n',
+        'x = "password={S}?x=1"; password = "{S}"\n',
+    ],
+)
+def test_end_of_a_password_that_the_file_holds_whole(make_file, text, end):
+    # The text alone gives PASSWORD up to the sign, and the end stayed in the file.
+    assert fix(make_file, 'a.py', text.replace('{S}', PW + end)) == text.replace('{S}', MARK)
+
+
+def test_shorter_password_is_not_made_longer(make_file):
+    text = 'a = "password={S} x"\nPASSWORD = "{S};Wd4!pN"\n'
+    assert values(text.splitlines()[0].replace('{S}', PW)) == [PW]
+    assert PW not in fix(make_file, 'a.py', text.replace('{S}', PW))
+
+
 def test_text_between_two_strings_is_code():
     assert values('u = "password=" + quote(password=user1.name9) + "&x=1"') == []
 
