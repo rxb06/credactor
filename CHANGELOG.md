@@ -243,6 +243,11 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   stdout could not hold a character. Such characters are now escaped.
 - **Slow lines.** Some crafted lines of a few kilobytes took from seconds to
   minutes. All tested ones of 64 KB now take under half a second.
+- **Severity of verified report records with a commit id.** A TruffleHog
+  `Verified` or Betterleaks `valid` record from a `git` scan was merged into the
+  finding at the same file, line and value without raising its severity. The
+  finding now becomes critical, as it already did for a record without a commit
+  id, and `--verbose` says so.
 
 ## [2.7.5] - 2026-10-22
 

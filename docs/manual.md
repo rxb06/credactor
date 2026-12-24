@@ -1027,10 +1027,10 @@ Verified behaviour and **requirements**:
   `xml-attr:*`, or `multiline:*` type) > `external:gitleaks:*` >
   `external:trufflehog:*` > `external:betterleaks:*`** (processing order, not
   flag order), and the **higher severity of the two is kept** (a TruffleHog
-  `Verified: true` duplicate escalates a native medium to critical). This
-  does not hold for a report record that carries a commit id, as `git` scans
+  `Verified: true` duplicate escalates a native medium to critical). The
+  same holds for a report record that carries a commit id, as `git` scans
   write: when a finding without a commit id has the same file, line and value,
-  the record is dropped and its severity is not used. The
+  that finding is kept and gets the higher severity. The
   priority therefore decides only which `type` string survives an exact
   collision, never which finding is kept or at what severity.
 - An ingested finding under **`.git`** (a token in a remote URL in
