@@ -247,6 +247,10 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   scanned when the repository held more than 100 commits in all, although the
   scan passes over empty commits, merges and pure deletions. The `[WARN]` now
   appears only when a file-changing commit was left out.
+- **A directory named `.gitignore`.** It was passed over without a word. It now
+  gets a `[WARN]` and counts as a file that could not be scanned, so
+  `--fail-on-error` exits 2, as for a directory named `.credactorignore`. The
+  files inside it are still scanned.
 - **Redirected output on Windows.** The text report stopped with an error when
   stdout could not hold a character. Such characters are now escaped.
 - **Slow lines.** Some crafted lines of a few kilobytes took from seconds to

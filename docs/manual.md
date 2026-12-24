@@ -840,8 +840,9 @@ file such as an in-tree FIFO, if its name is of a scanned type), including a
 directory that could not be traversed (warned and counted), and a `.gitignore` or
 `.credactorignore` that is refused: a FIFO or other special file, unreadable, or a
 symlink that leaves the scan root. A directory named `.credactorignore` in the
-scan root counts too; a directory named `.gitignore` is passed over without a
-warning. The scan goes on without that file's patterns. An ignore file over 1 MiB
+scan root counts too, and so does one named `.gitignore` in any folder that is
+walked; the files inside such a directory are still scanned. The scan goes on
+without that file's patterns. An ignore file over 1 MiB
 is read up to 1 MiB, with a warning, and is not an error. Verified: a directory
 whose only file is unreadable exits **0** without the flag (a warning only) and
 **2** with it. Two scope notes: size- and type-based skips (the 50 MB per-file

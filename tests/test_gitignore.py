@@ -1,6 +1,8 @@
 """Tests for .gitignore pattern loading and matching."""
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -72,6 +74,56 @@ class TestParseGitignoreFile:
         findings, skipped, _json, _err = walk_and_scan(tmp_dir, config=Config(no_color=True))
         assert findings == []
         assert any(s.endswith('prod.env') for s in skipped)
+
+    @pytest.mark.parametrize('where', ['', 'sub', 'a/b'])
+    def test_directory_named_gitignore_is_errored(self, tmp_dir, credactor_caplog, where):
+        # It was passed over without a sign, while a directory named
+        # .credactorignore is warned about and counted.
+        from credactor.config import Config
+        from credactor.walker import walk_and_scan
+
+        gi_dir = Path(tmp_dir).resolve() / where / '.gitignore'
+        gi_dir.mkdir(parents=True)
+        key = 'AKIA' + '4HJR6WPT3XLQ8NVB'
+        (gi_dir / 'a.py').write_text(f'k = "{key}"\n')
+        findings, skipped, _json, errored = walk_and_scan(tmp_dir, config=Config(no_color=True))
+        assert errored == [str(gi_dir)]
+        assert any(f'Cannot read {gi_dir}' in r.getMessage() for r in credactor_caplog.records)
+        # Its content is still walked.
+        assert [f['full_value'] for f in findings] == [key]
+        assert skipped == []
+
+    def test_directory_named_gitignore_fails_on_error(self, tmp_dir):
+        os.mkdir(os.path.join(tmp_dir, '.gitignore'))
+        for flags, code in (([], 0), (['--fail-on-error'], 2)):
+            proc = subprocess.run(
+                [sys.executable, '-m', 'credactor', '--ci', *flags, tmp_dir],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == code, proc.stderr
+            assert '1 file(s) could not be scanned' in proc.stderr
+
+    def test_directory_named_gitignore_in_a_skipped_one_is_not_errored(self, tmp_dir):
+        from credactor.config import Config
+        from credactor.walker import walk_and_scan
+
+        for skipped_dir in ('node_modules', 'mine'):
+            os.makedirs(os.path.join(tmp_dir, skipped_dir, '.gitignore'))
+        config = Config(no_color=True, skip_dirs={'mine'})
+        assert walk_and_scan(tmp_dir, config=config)[3] == []
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='needs symlinks')
+    def test_gitignore_symlink_to_a_directory_outside_is_errored(self, tmp_path):
+        from credactor.config import Config
+        from credactor.walker import walk_and_scan
+
+        root, outside = tmp_path / 'root', tmp_path / 'outside'
+        root.mkdir()
+        outside.mkdir()
+        (root / '.gitignore').symlink_to(outside)
+        errored = walk_and_scan(str(root), config=Config(no_color=True))[3]
+        assert [os.path.basename(e) for e in errored] == ['.gitignore']
 
     def test_root_gitignore_suppresses_subdir_files(self, tmp_dir):
         # The most common layout: a single ROOT .gitignore whose pattern must

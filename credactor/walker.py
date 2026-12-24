@@ -103,13 +103,16 @@ def walk_and_scan(
         walk_errors.append(str(exc.filename))
 
     for dirpath, dirnames, filenames in os.walk(root_path, onerror=_on_walk_error):
+        # A directory of that name is refused below, as one named .credactorignore
+        # is. The walk still goes into it.
+        has_gitignore = '.gitignore' in filenames or '.gitignore' in dirnames
         dirnames[:] = [
             d
             for d in dirnames
             if d not in extra_skip_dirs
             and is_within_root(str(Path(os.path.join(dirpath, d)).resolve()), root_str)
         ]
-        if '.gitignore' in filenames:
+        if has_gitignore:
             gi_path = os.path.join(dirpath, '.gitignore')
             try:
                 gi_patterns.extend(
