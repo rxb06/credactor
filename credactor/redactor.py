@@ -20,6 +20,7 @@ from typing import NamedTuple
 
 from ._log import logger, use_log_masker
 from .config import DEFAULT_REPLACEMENT, Config
+from .literals import Spans, expression_spots
 from .masking import mask_spans, partial_mask
 from .patterns import ASSIGNMENT_RE, VALUE_PATTERN_ENV_NAMES, _hash_keyed, _known_format
 from .scanner import scan_line
@@ -176,68 +177,39 @@ def _env_ref_for_language(var_name: str, ext: str) -> str:
     return f'${{{var_name}}}'
 
 
-def _replace_quoted(original: str, full_value: str, replacement: str, at: int) -> str:
+def _replace_quoted(
+    original: str, full_value: str, replacement: str, at: int, spots: list[tuple[int, int]]
+) -> str:
     """Insert a bare env expression in place of a *quoted* credential literal,
     consuming the surrounding quotes so it isn't left nested inside them
     (api_key = "os.environ[...]" would be invalid syntax).
 
-    When the value is not a standalone quoted literal — e.g. a secret embedded
-    in a larger string such as a Bearer header or a connection URL — a bare
-    expression cannot be inserted without breaking the surrounding quotes, so
-    the secret is replaced with the sentinel instead (always valid).
+    SR-25: only a literal in *spots* takes the expression (see
+    literals.expression_spots). Anywhere else, such as inside a larger string, next
+    to another literal or as the key of an object, the secret is replaced with the
+    sentinel instead (always valid).
     """
-    for q in ('"', "'"):
-        token = f'{q}{full_value}{q}'
-        pos = original.find(token)
-        if pos >= 0:
-            # SR-25: only a plain literal takes the bare expression. A letter
-            # before the opening quote is a string prefix (b, r, f, u) that
-            # would glue onto the expression (bos.environ). A quote right after
-            # the closing one, spaces allowed, is a longer quote run ("""...""")
-            # or implicit concatenation, either of which would leave a stray
-            # literal next to the expression. A token inside a literal opened
-            # earlier on the line (a JSON document held in a single-quoted
-            # string) would turn into code text inside that string.
-            before = original[pos - 1] if pos else ''
-            end = pos + len(token)
-            following = original[end:].lstrip(' \t')[:1]
-            if before.isalpha() or following in ('"', "'") or _inside_literal(original, pos):
-                break
-            other = '"' if q == "'" else "'"
-            # If the bare expression carries `other`-quotes and the matched
-            # token is itself nested inside an enclosing `other`-quoted literal
-            # (so `other` still appears once the token is removed), inlining the
-            # expression would break that outer string — e.g.
-            # auth = "Bearer 'KEY'"  ->  auth = "Bearer os.environ["X"]".
-            # Fall back to the sentinel, which is always valid.
-            if other in replacement and other in original.replace(token, '', 1):
-                break
-            return original[:pos] + replacement + original[end:]
-    return original[:at] + DEFAULT_REPLACEMENT + original[at + len(full_value) :]
+    for start, end in spots:
+        if original[start + 1 : end - 1] == full_value:
+            break
+    else:
+        start, end, replacement = at, at + len(full_value), DEFAULT_REPLACEMENT
+    _shift_spots(spots, start, end, len(replacement))
+    return original[:start] + replacement + original[end:]
+
+
+def _shift_spots(spots: list[tuple[int, int]], start: int, end: int, length: int) -> None:
+    """Keep *spots* right after *start* to *end* on their line became *length*
+    characters: the ones behind it move, the one it was in is gone."""
+    by = length - (end - start)
+    spots[:] = [
+        (s + by, e + by) if s >= end else (s, e) for s, e in spots if s >= end or e <= start
+    ]
 
 
 # The scanners that write the reports are Go programs, whose word boundary is
 # ASCII, so a token right next to CJK text is still a whole token.
 _WORD_CHARS = frozenset(string.ascii_letters + string.digits + '_')
-
-
-def _inside_literal(line: str, pos: int) -> bool:
-    """Whether *pos* on *line* falls inside a string literal opened earlier on
-    the line. A backslash escapes the next character inside a literal."""
-    open_quote = ''
-    i = 0
-    while i < pos:
-        ch = line[i]
-        if open_quote:
-            if ch == '\\':
-                i += 2
-                continue
-            if ch == open_quote:
-                open_quote = ''
-        elif ch in '"\'`':
-            open_quote = ch
-        i += 1
-    return bool(open_quote)
 
 
 def _is_shell_or_env_file(filepath: str) -> bool:
@@ -509,12 +481,14 @@ def _replace_one(
     filepath: str,
     marker_lines: dict[int, bool],
     shell_states: list[list[str] | None],
+    spots: Spans,
 ) -> str:
     """Replace *finding* in *lines*, warning when it cannot be. Returns
     'replaced', 'failed', or 'refused' for a replacement refused on purpose.
     *marker_lines* caches, per line index, whether the line holds a key marker
     (a replacement never adds one, and takes away all of them or none).
-    *shell_states* is filled once per shell script, for env mode."""
+    *shell_states* is filled once per shell script, for env mode, and *spots* holds
+    the literals that env mode may replace whole."""
     lineno = finding['line']
     value = finding['full_value']
     idx = lineno - 1
@@ -557,7 +531,7 @@ def _replace_one(
         # env var cannot stand for a piece of it, so it takes the sentinel.
         replacement, takes_quotes = DEFAULT_REPLACEMENT, False
     if takes_quotes:
-        new_line = _replace_quoted(original, value, replacement, at)
+        new_line = _replace_quoted(original, value, replacement, at, spots.get(idx, []))
     elif (
         config.replace_mode == 'env'
         and replacement.startswith('${')
@@ -570,6 +544,7 @@ def _replace_one(
     else:
         replacement = _format_url_part_replacement(finding, value, replacement)
         new_line = original[:at] + replacement + original[at + len(value) :]
+        _shift_spots(spots.get(idx, []), at, at + len(value), len(replacement))
     if idx not in marker_lines:
         marker_lines[idx] = _holds_key_marker(original)
     if marker_lines[idx] and (not _is_key_block(value) or _holds_key_marker(new_line)):
@@ -1618,6 +1593,9 @@ def _apply_findings(
     shell_states: list[list[str] | None] = []
     orig_lines: dict[int, str] = {}
     replaced_spans: dict[int, list[tuple[int, int]]] = {}
+    spots: Spans = {}
+    if config.replace_mode == 'env':
+        spots = expression_spots(lines, filepath, {f['full_value'] for f in file_findings})
 
     headers = [f for f in file_findings if _is_key_header(f)]
     file_findings = [f for f in file_findings if not _is_key_header(f)]
@@ -1635,7 +1613,7 @@ def _apply_findings(
             replaced_values.add(finding['full_value'])
             replaced_lines.add(finding['line'])
             continue
-        outcome = _replace_one(lines, finding, config, filepath, marker_lines, shell_states)
+        outcome = _replace_one(lines, finding, config, filepath, marker_lines, shell_states, spots)
         if outcome == 'replaced':
             replaced += 1
             replaced_values.add(finding['full_value'])

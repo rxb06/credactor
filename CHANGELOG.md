@@ -180,6 +180,18 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 - **Redacted URLs re-scan clean.** A URL whose password is already the
   sentinel or `${VAR}` is no longer reported for that password. The same holds for your own `--replacement` value when the
   re-scan gets the same `--replacement` or has it in `.credactor.toml`.
+- **`--replace-with env` and code that takes a literal only.** Env mode wrote the
+  lookup in places where the language allows no expression, so the file no longer
+  parsed or compiled: next to another string literal, on the same line or on
+  separate lines, a JavaScript object key or import path, a JSX attribute, a
+  TypeScript type, a Python `case`, a Ruby `"key":`, a Go `const` or struct tag, a
+  Java or Kotlin annotation (or a Java constant used in one), and a PHP `const` or property default. A quoted secret on
+  a line of a multi-line string got the lookup as plain text. All of these now get
+  `REDACTED_BY_CREDACTOR` inside the quotes, and so does a quoted secret in a comment.
+  Assignments, call arguments, list and dict values and `+` still get the lookup.
+- **Two secrets on one line under `--replace-with env`.** In Ruby and PHP with double
+  quotes and in JavaScript with single quotes the second secret became the sentinel
+  although it stood alone. Both now become a lookup.
 - **`--replace-with env` in shell and `.env` files.** The placeholder was
   written inside single quotes, where the shell does not expand it. A
   single-quoted secret now becomes `"${VAR}"`, and one inside a longer

@@ -357,30 +357,45 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   `--replacement` (e.g. from an unset shell variable) is **also rejected with
   exit 2**: the allowlist requires `+` (one or more), so an empty value cannot
   silently excise the secret with no marker.
-- A plain assignment, call argument or dict value in a `.py`/`.js`/`.rb` file still
-  parses after an env-mode run (verified). Some places do not accept an
-  expression, and the file no longer parses: a JavaScript object key or import
-  path, a JSX attribute (`<Login token="<token>" />`, the reference is written without
-  braces), a Python `case`, and a literal that comes after another one
-  (`"head-" "<token>"`). A Go `const` no longer compiles. Check the changed files
-  after the run. Note it emits an env **reference** (e.g. `os.environ["KEY"]`),
-  not the import it needs. Add the matching import (e.g. `import os`) if the file
+- Env mode keeps code in the languages below parseable. Several thousand Python,
+  JavaScript, TypeScript, Ruby and Go files with secrets put into their strings
+  were run through it, and each still parsed afterwards. The Java forms below were
+  compiled with JDK 25. The Kotlin and PHP forms are covered by the test suite only,
+  without a compiler. Types are not checked: Go refuses `os.Getenv(…)` where the
+  literal became a named string type (`var t Token = "<token>"`). Note it emits an
+  env **reference** (e.g. `os.environ["KEY"]`), not the import it needs. Add the matching import (e.g. `import os`) if the file
   doesn't already have one, or it will raise `NameError` at runtime.
-- **Env mode falls back to the sentinel** when a finding is not a standalone
-  quoted assignment: a bare token on its own line, a secret embedded in a larger
-  one-line string such as a `Bearer` header, a connection URL or a JSON document
-  held in a single-quoted string, an unquoted secret in a triple-quoted literal (a
-  secret with its own quotes on an inner line of a multi-line string gets the env
-  reference as plain text, which is not a working lookup), a literal followed by
-  another one on the same line (implicit concatenation; a secret in the second
-  literal, or literals on separate lines, still gets the env reference, and the
-  file no longer parses), or a literal with a string prefix such as `b"…"`, `r"…"`
-  or `f"…"`. When one line holds two secrets, the second one also becomes the
-  sentinel in Ruby and PHP with double quotes and in JavaScript with single
-  quotes. Inserting a code expression there would break the code, so the value
-  becomes `REDACTED_BY_CREDACTOR` instead. A connection URL falls back only when
-  the quoted string holds more than the URL (`"connect postgresql://…"`). When the
-  URL is the whole quoted value, as in `conn = "postgresql://…"`, the finding is a
+- **Env mode falls back to the sentinel** where an expression is not allowed or
+  would change the meaning. The quotes stay and the value becomes
+  `REDACTED_BY_CREDACTOR`:
+  - a secret inside a longer string: a `Bearer` header, a connection URL, a JSON
+    document in single quotes, a quoted secret on a line of a multi-line string or
+    heredoc, or code inside a template or f-string (`${f("<token>")}`);
+  - a literal joined to another one without an operator, before or after it, on the
+    same line or on the next (`"head-" "<token>"`). With `+` it gets the reference;
+  - a literal with a string prefix such as `b"…"`, `r"…"` or `f"…"`;
+  - a string in a comment or a docstring, and a bare token on its own line;
+  - Python: a `case` pattern, a type annotation and `Literal["…"]`;
+  - JavaScript and TypeScript: an object key, a path in `import`, `export … from` or
+    `require(…)`, a JSX attribute (`<Login token="<token>" />`; with braces,
+    `token={"<token>"}`, it gets the reference), a type, also as a type argument
+    (`Pick<A, "<token>">`), and an `enum` member;
+  - Ruby: a `"<token>": 1` key, a `:"<token>"` symbol and an `in` pattern;
+  - Go: a `const`, an import path, a struct tag and the length of an array type;
+  - Java and Kotlin: an annotation argument or its default, a `const val`, and a
+    Java constant that the same file uses in an annotation or a `case`, directly or
+    through another constant. A constant used in the
+    annotation of another file is not seen: it gets the reference, and that file no
+    longer compiles;
+  - PHP: a `const`, the default of a property or parameter, a `static` variable, an
+    attribute, and HTML outside the PHP tags;
+  - a `case` label in any of these languages except Ruby. Two of them in one `switch`
+    are then the same, which Go refuses to compile;
+  - any string in a file that cannot be read to its end (a string or template that is
+    never closed) or that is longer than 2,000,000 characters.
+
+  A connection URL falls back only when the quoted string holds more than the URL
+  (`"connect postgresql://…"`). When the URL is the whole quoted value, as in `conn = "postgresql://…"`, the finding is a
   standalone assignment and becomes `os.environ["CONNECTION_STRING"]`. This
   sentinel fallback applies to the **language file types**, whose env reference is
   a code expression: `os.environ[…]` in `.py`, `process.env[…]` in

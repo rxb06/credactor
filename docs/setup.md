@@ -202,6 +202,7 @@ credactor/
     config.py            # .credactor.toml loading
     gitignore.py         # .gitignore matching
     ingest.py            # external scanner ingestion (Gitleaks, TruffleHog, Betterleaks)
+    literals.py          # literals env mode may replace by a lookup
     masking.py           # partial masks
     patterns.py          # regexes, constants
     quoted.py            # name=value pairs inside quoted text
@@ -228,6 +229,7 @@ tests/
     test_edge_cases.py
     test_gitignore.py
     test_ingest.py
+    test_literals.py
     test_masking.py
     test_patterns.py
     test_quoted.py
