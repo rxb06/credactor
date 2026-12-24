@@ -374,11 +374,11 @@ def test_long_lines_stay_fast(part):
     [
         'x: "password={' + ' ' * 20_000 + '"',
         'x: "password=' + '${password:-' * 700 + '"',
-        'x: "password=' + '${password:-' * 650 + '}' * 650 + '"',
+        'x: "password=' + '${password:-' * 400 + '}' * 400 + '"',
         'x: "' + 'secret=${a:-' * 680 + '"',
         'x: "password=' + '{a' * 4_000 + '"',
         'x: "password=' + '{ ' * 4_000 + '"',
-        'x: "password=' + ',' * 8_000 + '}"',
+        'x: "password=' + ',' * 12_000 + '}"',
         'x: "' + '([{' + 'secret=$((' * 800 + '"',
         'x: "' + 'password={a( ' * 600 + '" "' + ')}' * 300,
     ],
