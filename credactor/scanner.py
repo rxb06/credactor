@@ -44,7 +44,14 @@ from .patterns import (
     _known_format,
     xml_attr_finditer,
 )
-from .quoted import field_end, iter_quoted_texts, iter_text_values
+from .quoted import (
+    FIELD_RE,
+    MAX_FIELDS,
+    ends_in_field,
+    field_end,
+    iter_quoted_texts,
+    iter_text_values,
+)
 from .shell import _read_shell, _shell_line_states
 from .suppressions import AllowList, has_inline_suppression
 from .types import SEVERITY_RANK, Finding
@@ -1075,9 +1082,6 @@ def _evaluate_assignment_candidate(
     val_stripped = val.strip()
     if _VARIABLE_WITHOUT_SECRET_RE.fullmatch(val_stripped):
         return None
-    closing = full_line[val_end : val_end + 1]
-    if closing in ('"', "'") and closing != opening and _ends_in_open_call(val_stripped):
-        return None  # f"password={quote(cfg['db'])}", cut at the quote inside it
     # H7: a password-family variable gets a lower entropy floor so memorable
     # weak passwords (e.g. "Summer2024!") are not silently dropped.
     floor = (
@@ -1619,15 +1623,15 @@ def _is_reference(val: str, before: str) -> bool:
 
 
 def _without_fields(val: str) -> str:
-    """*val* without what a template or a command inserts in it. A field that does not
-    end takes the rest: the quote in it ended the text."""
+    """*val* without what a template or a command inserts in it."""
     rest = []
     pos = 0
-    while (m := _FIELD_RE.search(val, pos)) is not None:
+    for _ in range(MAX_FIELDS):
+        m = FIELD_RE.search(val, pos)
+        if m is None:
+            break
         rest.append(val[pos : m.start()])
         end = field_end(val, m.start(), len(val))
-        if end < 0 and _ends_in_open_call(val[m.start() :]):
-            return ''.join(rest)
         if end < 0 and (simple := _SIMPLE_FIELD_RE.match(val, m.start())):
             end = simple.end()
         if end < 0:
@@ -1638,16 +1642,7 @@ def _without_fields(val: str) -> str:
     return _TEXT_FIELD_RE.sub('', ''.join(rest))
 
 
-_FIELD_RE = re.compile(r'[$#]?\{|\$\(')
 _SIMPLE_FIELD_RE = re.compile(r'[$#]?\{[^{}]*\}|\$\([^()]*\)')
-# {os.getenv( and {quote(cfg[: names and brackets only, up to the quote behind them.
-_OPEN_CALL_RE = re.compile(r'(?:[$#]?\{|\$\()\s*(?P<names>(?:[A-Za-z_][\w.:]*[(\[]\s*){1,8})')
-
-
-def _ends_in_open_call(val: str) -> bool:
-    """Whether *val* is the start of a field, cut at the quote in a call or lookup."""
-    m = _OPEN_CALL_RE.fullmatch(val)
-    return m is not None and not any(map(_looks_generated, re.split(r'[.:(\[\s]+', m['names'])))
 
 
 def _is_text_secret(val: str, loose: bool, before: str) -> bool:
@@ -1725,6 +1720,8 @@ def _scan_quoted_texts(
                 continue  # it goes on past the part of a long line that is read
             if candidates and value.start < candidates[-1][1]:
                 continue
+            if ends_in_field(line, value.start, value.end):
+                continue  # "password=$(get "db") x=1", cut at a quote or a space inside
             found = line[value.start : value.end]
             before = line[max(text.start, value.start - _BEFORE_URL) : value.start]
             if not _is_text_secret(found, value.loose, before):

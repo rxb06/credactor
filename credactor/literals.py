@@ -240,7 +240,7 @@ class _Reader:
         self.type_colon = False
         self.new_line = False
         self.heredocs: list[str] = []
-        self.lone_words: frozenset[str] | None = None
+        self.line_texts: frozenset[str] | None = None
         self.no_regex_before = 0
         self.waiting: tuple[int, int, str] | None = None  # a literal whose next token is unread
         self.allowed = False  # whether the last string stands where an expression may
@@ -515,11 +515,11 @@ class _Reader:
         if self.lang == 'rb' and (m := _RUBY_HEREDOC_RE.match(text, pos)):
             if m[4] and self._operand_before() and text[pos - 1 : pos] != ' ':
                 return None
-            if m[5] and (
-                (self._operand_before() and not text[pos - 1 : pos].isspace())
-                or m[5] not in self._lone_words()
-            ):
+            glued = self._operand_before() and not text[pos - 1 : pos].isspace()
+            if m[5] and (glued or m[5] not in self._line_texts()):
                 return None  # list <<item
+            if m[2] and m.group()[2] not in '~-' and m[2] not in self._line_texts():
+                return None  # list <<"text"
             self._string_token(pos, pos)
             self.heredocs.append(m[2] or m[3] or m[4] or m[5])
             return m.end()
@@ -527,11 +527,11 @@ class _Reader:
             return self._open_tag(m)
         return None
 
-    def _lone_words(self) -> frozenset[str]:
-        """The text of all lines that hold one word, as the end of a heredoc does."""
-        if self.lone_words is None:
-            self.lone_words = frozenset(re.findall(r'^(\w+)[ \t]*$', self.text, re.MULTILINE))
-        return self.lone_words
+    def _line_texts(self) -> frozenset[str]:
+        """The text of each line. One of them is the end of a heredoc."""
+        if self.line_texts is None:
+            self.line_texts = frozenset(map(str.strip, re.split(r'[\r\n]+', self.text)))
+        return self.line_texts
 
     def _open_tag(self, m: re.Match[str]) -> int:
         self._next_token('<')

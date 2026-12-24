@@ -1684,6 +1684,16 @@ detail; these are the behaviours most likely to surprise.)
   file, and the run exits 0. The rest was not reported. When the same file holds the whole
   password in quotes of its own, under a credential name, it is replaced whole in both
   places.
+  A password with a `${` or `$(` in it that is not closed is missed there too
+  (`conn = "host=h password=aB3$(xK7 dbname=x"`), since it reads as a command that a
+  quote cut in two. The same goes for a `{` in front of a letter when a `}` follows
+  later on the line.
+- **Commands and names in a string that are taken for a password.**
+  `PASSWORD="$(get-secret "db/main")"` in a shell file and
+  `dsn = f"host=h password={db.password} dbname=x"` in Python are reported, and
+  `--fix-all` replaces the part up to the inner quote or the `}`. The line is broken
+  then. Look at the output of `--dry-run` first, and put `credactor:ignore` in a comment
+  on such a line.
 - **A password further inside a quoted argument.** In
   `send("user=bob&password=<password>")` and in
   `json.loads("{\"password\": \"<password>\"}")` the password is not found. The same holds

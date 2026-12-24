@@ -295,9 +295,15 @@ def test_ruby_heredoc_with_another_tag(tmp_path, start, end):
     assert after == f'x = {start}\nk = "{MARK}"\n{end}\ny = ENV[\'GITLAB_TOKEN\']\n'
 
 
-def test_ruby_append_is_no_heredoc(tmp_path):
-    after = fix(tmp_path, 'a.rb', 'list <<item\nk = "<T>"\n')
-    assert after == "list <<item\nk = ENV['GITHUB_TOKEN']\n"
+@pytest.mark.parametrize('line', ['list <<item', 'list <<"first line"', 'list<<"a"'])
+def test_ruby_append_is_no_heredoc(tmp_path, line):
+    after = fix(tmp_path, 'a.rb', line + '\nk = "<T>"\n')
+    assert after == line + "\nk = ENV['GITHUB_TOKEN']\n"
+
+
+def test_ruby_heredoc_with_windows_line_ends(tmp_path):
+    after = fix(tmp_path, 'a.rb', 'x = <<eos\r\nk = "<T>"\r\neos\r\n')
+    assert after == f'x = <<eos\r\nk = "{MARK}"\r\neos\r\n'
 
 
 @pytest.mark.parametrize('end', ['\r\n', '\r'])

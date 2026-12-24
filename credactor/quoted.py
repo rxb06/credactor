@@ -102,6 +102,7 @@ _ENTITY_RE = re.compile(r'&(?:#\w{1,7}|amp|lt|gt|quot|apos|nbsp);')
 _NEXT_PARAMETER_RE = re.compile(r'&amp;[\w.-]{1,64}=')
 _TAG_RE = re.compile(r'</[A-Za-z]|<(?:br|hr|li|p|td|th|tr|div|span)\b', re.IGNORECASE)
 _OPENERS = {')': '(', ']': '[', '}': '{'}
+_CLOSERS = {opener: closer for closer, opener in _OPENERS.items()}
 # Signs written as JSON and Go write them: \u0026 is an &, the others end a value.
 _ESCAPED_AND_RE = re.compile(r'\\(?:u00|x)26')
 _ESCAPED_END_RE = re.compile(r'\\(?:[nrt"\']|(?:u00|x)(?:[01][0-9A-Fa-f]|2[027]|3[BCEbce]))')
@@ -110,10 +111,18 @@ _ESCAPE_BEFORE_NAME_RE = re.compile(r'(?:u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|[nrt])(
 # A { alone is not enough, since a password can hold one: a name comes first, and then
 # the end, a call, a format or an operator.
 _FIELD_START_RE = re.compile(
-    r'(?P<command>\$\()|[$#]?\{\s*[\w.@$-]*(?:(?P<call>[(\[])|(?=\s*\})|(?=\{)|![rsa]\b'
-    r'|:?[-?=+:|](?=[^\s"\']*\})|\s+(?:\||(?:or|and|if)\s))'
+    r'(?P<command>\$\()|[$#]?\{\s*+[\w.@$-]*(?:(?P<call>[(\[])|(?=\s*\})|(?=\{)|![rsa]\b'
+    r'|:?[-?=+:|](?=[^\s"\'}]{0,512}\})|\s+(?:\||(?:or|and|if)\s))'
 )
 _MAX_FIELD_LEN = 512
+FIELD_RE = re.compile(r'[$#]?\{|\$\(')
+# The most fields of one value that are looked at.
+MAX_FIELDS = 64
+_BRACKETS = {'{': re.compile(r'[{}]'), '(': re.compile(r'[()]'), '[': re.compile(r'[\[\]]')}
+# A { that can open a field: a name, a bracket or a space follows, or $ or # stands in
+# front of it.
+_OPEN_FIELD_RE = re.compile(r'[$#]\{|\$\(|\{(?=[A-Za-z_$(\[\s])')
+_CALL_START_RE = re.compile(r'[\w.$:>-]*[(\[]')
 
 
 def field_end(line: str, at: int, hi: int) -> int:
@@ -133,27 +142,50 @@ def field_end(line: str, at: int, hi: int) -> int:
 def _bracket_end(line: str, at: int, stop: int) -> int:
     """Where the bracket at *at* is closed, or -1 when that is not before *stop*."""
     opener = line[at]
-    closer = {'{': '}', '(': ')', '[': ']'}[opener]
+    if line.find(_CLOSERS[opener], at, stop) < 0:
+        return -1
     depth = 0
-    for pos in range(at, stop):
-        if line[pos] == opener:
-            depth += 1
-        elif line[pos] == closer:
-            depth -= 1
-            if not depth:
-                return pos + 1
+    for m in _BRACKETS[opener].finditer(line, at, stop):
+        depth += 1 if m.group() == opener else -1
+        if not depth:
+            return m.end()
     return -1
 
 
-def _value_end(line: str, lo: int, start: int, hi: int) -> int:
+def ends_in_field(line: str, start: int, end: int) -> bool:
+    """Whether a field starts in the value [start:end] of *line* and is not closed in it.
+    A quote or a space in the field ended the value, and the rest of it is code. A
+    password with such a bracket is not told from that, and is left as well, but a { alone
+    has to be closed on the line or start a call."""
+    pos = start
+    for _ in range(MAX_FIELDS):
+        m = _OPEN_FIELD_RE.search(line, pos, end)
+        if m is None:
+            return False
+        pos = _bracket_end(line, m.end() - 1, end)
+        if pos < 0:
+            return (
+                m.group() != '{'
+                or line.find('}', end) >= 0
+                or _CALL_START_RE.match(line, m.end()) is not None
+            )
+    return True
+
+
+def _value_end(line: str, lo: int, start: int, hi: int, fields: dict[int, int]) -> int:
     """Where the unquoted value at *start* ends, in the text [lo:hi] of *line*. It ends
     at a space and at a semicolon. A comma, a quote or a bracket ends it when the text
-    goes on with something else, or when it closes what was opened before the value."""
+    goes on with something else, or when it closes what was opened before the value.
+    *fields* keeps the ends of the fields, which other values of the text read again."""
     pos = start
+    outer: dict[str, bool] = {}  # whether a bracket is open in front of the value
+    inner: dict[str, tuple[int, int]] = {}  # how many are open in it, up to where
     while (m := _SIGN_RE.search(line, pos, hi)) is not None:
         at, ch = m.start(), m.group()
         if ch[-1] in '{(':
-            pos = max(field_end(line, at, hi), at + 1)
+            if at not in fields:
+                fields[at] = max(field_end(line, at, hi), at + 1)
+            pos = fields[at]
             continue
         pos = at + 1
         if ch.isspace() or ch == ';':
@@ -165,6 +197,8 @@ def _value_end(line: str, lo: int, start: int, hi: int) -> int:
                 pos = entity.end()
             elif line.startswith(('&&', '||'), at) or _NEXT_PART_RE.match(line, at + 1, hi):
                 return at
+            while ch == ',' and line.startswith(',', pos, hi):
+                pos += 1  # the text behind the last of them is the same
         elif ch == '\\':
             if escaped := _ESCAPED_AND_RE.match(line, at, hi):
                 if _NEXT_PART_RE.match(line, escaped.end(), hi):
@@ -179,19 +213,26 @@ def _value_end(line: str, lo: int, start: int, hi: int) -> int:
                 return at
         elif ch in _OPENERS:
             opener = _OPENERS[ch]
-            if line.count(opener, start, at) <= line.count(ch, start, at) and (
-                line.count(opener, lo, start) > line.count(ch, lo, start)
-            ):
+            if ch not in outer:
+                outer[ch] = line.count(opener, lo, start) > line.count(ch, lo, start)
+            seen, is_open = inner.get(ch, (start, 0))
+            is_open += line.count(opener, seen, at) - line.count(ch, seen, at)
+            inner[ch] = (at, is_open)
+            if is_open <= 0 and outer[ch]:
                 return at
         elif line.count(ch, lo, start) % 2 == 1:
             return at
     return hi
 
 
+_DEFAULT_SIGNS = (':-', ':=', ':?', ':+')
+
+
 def iter_text_values(line: str, text: QuotedText, limit: int) -> Iterator[TextValue]:
     """Yield the values of credential names in *text*, from names before *limit*."""
     lo, hi = text.start, text.end
     urls = [m.span() for m in _URL_RE.finditer(line, lo, hi)]
+    fields: dict[int, int] = {}
     pos = lo
     while (m := _NAME_RE.search(line, pos, hi)) is not None and m.start() < limit:
         start = m.end()
@@ -206,6 +247,8 @@ def iter_text_values(line: str, text: QuotedText, limit: int) -> Iterator[TextVa
             var = _ESCAPE_BEFORE_NAME_RE.sub('', var, count=1)
         if CRED_VAR_PATTERNS.search(var) is None:
             continue
+        if line.startswith('${', m.start() - 2) and line[start - 1 : start + 1] in _DEFAULT_SIGNS:
+            start += 1  # the default of a variable
         loose = m.group('sign') != m.group('sign').strip()
         quote = _VALUE_QUOTE_RE.match(line, start, hi)
         if quote is not None:
@@ -214,9 +257,9 @@ def iter_text_values(line: str, text: QuotedText, limit: int) -> Iterator[TextVa
             start = quote.end()
             end = line.find(quote.group(), start, hi)
             if end < 0:
-                end = _value_end(line, lo, start, hi)
+                end = _value_end(line, lo, start, hi, fields)
         else:
-            end = _value_end(line, lo, start, hi)
+            end = _value_end(line, lo, start, hi, fields)
         if end > start:
             yield TextValue(var, start, end, loose)
             pos = start

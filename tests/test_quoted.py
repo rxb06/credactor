@@ -142,7 +142,27 @@ def test_password_that_reads_as_code_is_missed(sign):
         ('a.py', """dsn = f"host={h} password={os.getenv('DB_PASSWORD', '')} dbname={d}\""""),
         ('a.py', """dsn = f'host={h} password={os.getenv("DB_PASSWORD", "")} dbname={d}'"""),
         ('a.py', """x = f"a password={c.get('db', {}).get('pw')} b\""""),
-        ('a.py', """x = f"password={quote(cfg['db1'], safe='')}\""""),
+        ('a.tf', 'x = "h=a password=${jsondecode(data.sm.db.secret_string)["password"]} d=b"'),
+        ('a.tf', 'x = "Server=a;Password=${lookup(var.secrets, "db_password")};Database=b"'),
+        ('a.tf', 'x = "Password=${var.password != "" ? var.password : random.db.result};D=b"'),
+        ('a.sh', 'DSN="Server=a;Password=$(urlencode "$DB_PASSWORD");Database=b"'),
+        ('a.sh', 'DSN="h=a password=$(kubectl get secret db -o jsonpath="{.data.pw}") d=b"'),
+        ('a.php', '$dsn = "Server=a;Password={$this->config->get("db.password")};x=1";'),
+        ('a.sh', 'DSN="host=h password=$(get-secret "db/main") dbname=x"'),
+        ('a.sh', 'DSN="Server=a;Password=$(./getpw.sh "$1");Database=b"'),
+        ('a.sh', 'curl -d "user=a&password=$(~/bin/getpw "$1")&x=1" https://h'),
+        ('a.sh', 'DSN="h=a password=$(jq -r ".a" "$f" | tr -d ")") d=b"'),
+        ('a.sh', 'DSN="h=a password=$(vault read "a" \\'),
+        ('a.tf', 'x = "h=a password=${module.prod-db.outputs["password"]} d=b"'),
+        ('a.tf', 'x = "h=a password=${lookup(var.db-creds, "password")} d=b"'),
+        ('a.tf', 'x = "h=a password=${!var.on ? "" : var.p} d=b"'),
+        ('a.tf', 'x = "h=a password=${var.db_passwords[*]["x"]} d=b"'),
+        ('a.php', '$x = "h=a password={$config?->get("db.password")} d=b";'),
+        ('a.php', """$x = "h=a password={$row['a']["pw"]} d=b";"""),
+        ('a.php', '$x = "h=a password={$c->get(\\App\\Cfg::X, "y")} d=b";'),
+        ('a.rb', 'x = "h=a password=#{config&.dig("db", "password")} d=b"'),
+        ('a.kt', 'val x = "h=a password=${config!!.getString("db.password")} d=b"'),
+        ('a.yml', 'x: "h=a password=$(get-secret "x") d=b"'),
         ('a.rb', """x = "password=#{ENV.fetch('DB_PASSWORD', 'x1')}\""""),
         ('a.ps1', 'x = "Password=$($cred.GetNetworkCredential().Password)"'),
         ('a.py', 'password = f"""{cfg["password"]}"""'),
@@ -161,9 +181,7 @@ def test_reference_to_a_secret_is_not_reported(name, line):
     assert values(line, name) == []
 
 
-@pytest.mark.parametrize(
-    'value', ['@' + PW, PW + '{ab,c}', '{user}' + PW, '{' + PW, '{' + PW + '(>DIO']
-)
+@pytest.mark.parametrize('value', ['@' + PW, PW + '{ab,c}', '{user}' + PW, '{' + PW])
 def test_password_that_looks_a_little_like_a_reference(value):
     assert values(f'x = "password={value} z"') == [value]
 
@@ -204,15 +222,62 @@ def test_shorter_password_is_not_made_longer(make_file):
 
 @pytest.mark.parametrize('value', ['{b8(GPJ7K#.TSJ.S', '{Sun[w7!Kd9xQ2', '{blue(w7Kd9xQ2mZLp'])
 def test_password_with_an_open_bracket(value):
+    # In a text it reads as a call that the quote cut, and is left.
+    assert values(f'conn = "host=h password={value} dbname=x"') == []
     assert values(f'password = "{value}"') == [value]
     assert values(f'PASSWORD={value}', '.env') == [value.partition('#')[0]]
 
 
-@pytest.mark.parametrize('sign', ['{', '{^', '{Lp', '{y:', '{b=', '{c?', '$(', '#{'])
+@pytest.mark.parametrize('sign', ['{^', '{9', '['])
 def test_bracket_in_a_password_inside_json(make_file, sign):
     text = 'const s = \'{"dsn": "host=h password={S} dbname=app", "retries": 3}\';\n'
-    after = fix(make_file, 'a.js', text.replace('{S}', PW + sign + 'Kd9^x'))
+    after = fix(make_file, 'a.js', text.replace('{S}', PW + sign + '7d9^x'))
     assert after == text.replace('{S}', MARK)
+
+
+@pytest.mark.parametrize(
+    ('name', 'line', 'found'),
+    [
+        ('a.py', 'connect("host=h password={$ummer2024")', '{$ummer2024'),
+        ('a.py', 'connect("host=h password=${Summer.Rain")', '${Summer.Rain'),
+        ('a.sh', 'mysql "--password={$ecret2024"', '{$ecret2024'),
+        ('a.yml', 'password: {Tiger.Lion}', '{Tiger.Lion'),
+        ('.env', 'DB_PASSWORD={kQrbXwLe.ZmTpRvNs}', '{kQrbXwLe.ZmTpRvNs'),
+        ('a.sh', 'PASSWORD={wKq.xQz}9mZpL3vTr7Kd', '{wKq.xQz'),
+        ('a.py', 'connect("password={Tiger.Lion}-Kd9mQ2xV7pL")', '{Tiger.Lion'),
+        ('a.js', 'const c = { password: `xQ{7kLm!9pRt2Wz`, user: "bob" };', 'xQ{7kLm!9pRt2Wz'),
+        ('a.sh', 'f() { mysql --password=xQ{7kLm!9pRt2Wz -e "select 1"; }', 'xQ{7kLm!9pRt2Wz'),
+        ('a.py', 'if (a) { f("h password=aB{9kQmZ2xv7 app=\'my\'"); }', 'aB{9kQmZ2xv7'),
+        ('a.py', 'c = {"password": "${kL9mQ2xv!", "p": "a}b"}', '${kL9mQ2xv!'),
+    ],
+)
+def test_password_that_starts_like_a_lookup(name, line, found):
+    assert values(line, name) == [found]
+
+
+@pytest.mark.parametrize(
+    'line',
+    [
+        '''x="h password=$(get-secret "db" | tr -d '"') d=x"''',
+        '''x="h password=$(getpw "$1" | awk -F'"' '{print $4}') d=x"''',
+        '''x="h password=$(kubectl -n"$NS" get secret db) d=x"''',
+        '''x="h password=$(get-secret db_"$ENV") d=x"''',
+        '''x="h password=pre-$(get-secret "db") d=x"''',
+        """x="h password=$(get-secret "db/main" &&""",
+        """x = "h password=${lookup(var.db-creds, "password",""",
+        '''x = "h password=#{config.password.delete('"')} d=x"''',
+        """x = "Password=$(Get-Secret -Name "db" `""",
+        """x = f'{{"user": "a", "password": "{os.environ["DB_PASSWORD"]}"}}\'""",
+        '''x = f"user=a&password={db.password + suffix}&x=1"''',
+    ],
+)
+def test_code_that_is_cut_in_a_text_is_left(line):
+    assert values(line, 'a.sh') == values(line, 'a.py') == []
+
+
+def test_default_of_a_variable(make_file):
+    text = 'e:\n  P: "${DB_PASSWORD:-{S}}"\n  D: "h=a password=${DB_PASSWORD:-{S}} d=x"\n'
+    assert fix(make_file, 'a.yml', text.replace('{S}', PW)) == text.replace('{S}', MARK)
 
 
 @pytest.mark.parametrize('password', ['@dmin1234', '@summer2024', '@London_Bridge'])
@@ -266,12 +331,37 @@ def test_random_passwords_are_found():
         assert values(f'conn = "host=h password={password} dbname=x"') == [password]
 
 
-@pytest.mark.parametrize('part', ['x="', 'x="\\"', 'x = "password=a,', 'x = "password: then" '])
+@pytest.mark.parametrize(
+    'part',
+    ['x="', 'x="\\"', 'x = "password=a,', 'x = "password: then" '],
+)
 def test_long_lines_stay_fast(part):
     line = part * (200_000 // len(part))
     start = time.perf_counter()
     scan_line(1, line, 'a.py')
     assert time.perf_counter() - start < 2
+
+
+@pytest.mark.parametrize(
+    'line',
+    [
+        'x: "password={' + ' ' * 20_000 + '"',
+        'x: "password=' + '${password:-' * 700 + '"',
+        'x: "password=' + '${password:-' * 650 + '}' * 650 + '"',
+        'x: "' + 'secret=${a:-' * 680 + '"',
+        'x: "password=' + '{a' * 4_000 + '"',
+        'x: "password=' + '{ ' * 4_000 + '"',
+        'x: "password=' + ',' * 8_000 + '}"',
+        'x: "' + '([{' + 'secret=$((' * 800 + '"',
+        'x: "' + 'password={a( ' * 600 + '" "' + ')}' * 300,
+    ],
+)
+def test_many_open_fields_stay_fast(line):
+    # Under the length limit for a line, which would hide the time.
+    start = time.perf_counter()
+    for _ in range(3):
+        scan_line(1, line, 'a.yml')
+    assert time.perf_counter() - start < 4
 
 
 def test_block_search_stays_fast_in_a_file_of_encoded_data():
