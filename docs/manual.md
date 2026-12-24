@@ -225,7 +225,12 @@ staged secret exits **1** and leaves the working file **unmodified**.
   read. A `[WARN]` names it and the run exits 2, with or without `--fail-on-error`.
   Save the file again, best as UTF-8. A directory scan warns about such a file too,
   and exits 2 only with `--fail-on-error`. If the odd byte is not at the end, or is
-  an extra NUL, it can exit 0 even then.
+  an extra NUL, it can exit 0 even then. A line of plain text that was appended to a
+  UTF-16 file (`echo >>`) is treated the same way by `--staged`. A directory scan reads
+  it as Chinese characters when the number of bytes stays even: it finds no secret in
+  it and exits 0 without a warning. Look at such a line before you save the file again.
+- **Secrets beside a file that cannot be read.** `--staged` lists what it found in the
+  other files and then exits 2. A file that `.credactorignore` names is not read.
 - **UTF-32, and UTF-16 with little ASCII text.** `--staged` does not find secrets in
   these, even with the `[encoding]` extra installed. A `[WARN]` says that the encoding
   could not be confirmed, and the run can exit 0. A damaged file of this kind may get
@@ -357,7 +362,10 @@ Apply to `--fix-all` and interactive redaction. Verified outputs for the line
   `--replacement` (e.g. from an unset shell variable) is **also rejected with
   exit 2**: the allowlist requires `+` (one or more), so an empty value cannot
   silently excise the secret with no marker.
-- Env mode keeps code in the languages below parseable. Several thousand Python,
+- For a secret in quotes, env mode keeps code in the languages below parseable. A
+  false alarm on unquoted code can still break a line: `password = self._users[
+  auth["name"] ]` became `password = REDACTED_BY_CREDACTOR auth["name"] ]`. Several
+  thousand Python,
   JavaScript, TypeScript, Ruby and Go files with secrets put into their strings
   were run through it, and each still parsed afterwards. The Java forms below were
   compiled with JDK 25. The Kotlin and PHP forms are covered by the test suite only,
@@ -815,8 +823,9 @@ Valid TOML with a bad value is not fatal. An `entropy_threshold` or
 `min_value_length` that is not a number or is outside its range prints a `[WARN]`
 and the default is used, for a discovered config and for `--config` alike,
 including under `--ci`. A number in quotes, a `min_value_length` with a
-fraction, `true` and `false` are converted and used, with a `[WARN]` that shows how
-to write them: `min_value_length = "150"` acts as 150, and so does `150.7`. A whole
+fraction, `true` and `false` are converted and used when the result is in range, with
+a `[WARN]` that shows how to write them (`min_value_length = false` is 0 and gives the
+default, and so does a fraction in quotes): `min_value_length = "150"` acts as 150, and so does `150.7`. A whole
 number with a point, such as `8.0`, gives no warning. An unsafe
 `replacement` string is the exception: it exits 2. A `replacement` that is not a
 string is ignored with a warning.
@@ -1630,10 +1639,15 @@ detail; these are the behaviours most likely to surprise.)
   these signs end an unquoted value, and the command behind them stays. A password
   can hold one by mistake (`PASSWORD=ab&Cd3xYz9k`), so text that does not read like a
   command is replaced with the value. When it does read like one
-  (`PASSWORD=<part>&river`), it stays in the file. `&&` and `||` always end the value.
+  (`PASSWORD=<part>&river`), it stays in the file, so put quotes around such a password.
+  `&&` and `||` always end an unquoted value. In quotes, in a heredoc and in a comment
+  one sign belongs to the value. `&&` and `||` end it there only in front of a word in
+  small letters, a path, a `$` or a `NAME=`.
   A short or plain password that stands twice on the line
   (`USER=admin PASSWORD=admin&&deploy_all`) is reported but not rewritten, and the run
-  exits 1. Put quotes around the password.
+  exits 1. Remove it by hand: quotes do not help here, since `PASSWORD="admin"` is not
+  reported at all. A password with a digit, such as `postgres14`, is replaced on the
+  whole line, also in `&&docker pull postgres14`.
 - **Webhook URLs in other forms.** Slack and Discord webhook URLs are found with
   or without `https://`, but not with escaped slashes (`https:\/\/`, as some
   JSON writers do), percent-encoding, an upper-case host or a port.
@@ -1654,14 +1668,16 @@ detail; these are the behaviours most likely to surprise.)
   a dict or YAML value, a keyword argument, the default of `os.environ.get`). It is
   found, with stricter rules than a value of its own. Behind `password: ` with a space,
   as in a sentence, and in a quoted value with spaces in it
-  (`"password='two words'"`), only text that mixes letters and digits or reads as
-  random counts. Names joined by `_` or `-`, paths made of words
+  (`"password='two words'"`), only text counts that has a word of 8 or more characters
+  with letters and digits, or one that reads as random. Names joined by `_` or `-`, paths made of words
   (`/run/secrets/db_password`) and text that reads as code or as a regular expression are
-  left. Random passwords of 16 letters and digits were all found, and of those with
-  `!@#$%^&*` about 97 in 100. With all kinds of punctuation about 5 in 6 were found whole.
+  left. So are references: `{name}`, `${NAME}`, `$(command)`, `@NewPassword`, `%NAME%`,
+  `((name))`, `__NAME__`, `arn:aws:...` and `@Microsoft.KeyVault(...)`. Random passwords of 16 letters and digits were all found, and of those with
+  `!@#$%^&*` about 97 in 100. With all kinds of punctuation about 7 in 10 were found whole.
   One that reads as code, such as `word.word` or `word(word`, is missed, as it is in
-  `password = "..."`. About 1 in 20 was cut, mostly at a `;`, and left its end in the
-  file. The rest was not reported.
+  `password = "..."`. About 1 in 9 was cut, mostly at a `;`, and left its end in the
+  file, and the run exits 0. The rest was not reported. When the same file holds the whole
+  password as a value of its own, it is replaced whole in both places.
 - **A password further inside a quoted argument.** In
   `send("user=bob&password=<password>")` and in
   `json.loads("{\"password\": \"<password>\"}")` the password is not found. The same holds

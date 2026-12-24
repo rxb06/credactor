@@ -18,8 +18,14 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 
 `--ci` can start to fail on files that passed with 2.7.5, because more is found:
 
-- More secrets are found inside multi-line strings, in backtick strings and in
-  URLs, and there are rules for many more vendors.
+- More secrets are found inside multi-line strings, in backtick strings, in quoted
+  text such as `conn = "host=h password=<password>"` and in URLs, and there are rules
+  for many more vendors.
+- More runs exit with an error. `--fix-all` exits 1 while a `.env.bak` with secrets is
+  there, and for a plain password that stands twice on a shell line in front of `&&`.
+  `--staged` exits 2 for a damaged UTF-16 file. `--fail-on-error` exits 2 for a directory
+  named `.gitignore`.
+- A `.credactor.toml` beside a single-file target is now loaded outside git.
 - A secret inside a multi-line string is reported at its own line, not at the
   line that opens the string. `file:line` entries in `.credactorignore` may
   need the new line number.
@@ -259,7 +265,9 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 - **`--staged` and damaged UTF-16.** A staged UTF-16 file with an odd number of
   bytes was read as UTF-8. Its secrets were missed and the run exited 0, mostly
   without a warning. The file is now named in a `[WARN]` and the run exits 2, as
-  for any staged file that cannot be read.
+  for any staged file that cannot be read. The same holds for a line of plain text
+  appended to a UTF-16 file. The findings in the other files are listed first; they
+  were dropped when a staged file could not be read.
 - **False 100-commit warning.** `--scan-history` said that older commits were not
   scanned when the repository held more than 100 commits in all, although the
   scan passes over empty commits, merges and pure deletions. The `[WARN]` now
@@ -271,7 +279,9 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 - **Redirected output on Windows.** The text report stopped with an error when
   stdout could not hold a character. Such characters are now escaped.
 - **Slow lines.** Some crafted lines of a few kilobytes took from seconds to
-  minutes. All tested ones of 64 KB now take under half a second.
+  minutes. All tested ones of 64 KB now take under half a second. One line of many
+  backticks or triple quotes took time that grew with the square of its length: 0.4 MB
+  of backticks took 15 seconds and now takes half a second.
 - **Severity of verified report records with a commit id.** A TruffleHog
   `Verified` or Betterleaks `valid` record from a `git` scan was merged into the
   finding at the same file, line and value without raising its severity. The
@@ -291,10 +301,9 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   `credactor app.py` refused the `.credactor.toml` in the same directory, because
   the file itself was taken as the project root. It is now loaded, also with
   `--config` under `--ci`. A config in a parent directory is still refused.
-- **Deleted working directory.** `python -m credactor` started in a directory
-  that was removed ended with a traceback and exit 1, the code for findings, and
-  `credactor .` with a traceback and exit 2. Both now print one `[ERROR]` line and
-  exit 2. With absolute paths both scan as usual.
+- **Deleted working directory.** A run with a relative target in a directory that was
+  removed ended with a traceback. It now prints one `[ERROR]` line. The exit code is
+  still 2.
 - **Backups are not rewritten.** `.env.bak` and `.env.production.bak` are scanned
   like any `.env.*` file, so the next `--fix-all` redacted the backup itself and
   moved the original to `.env.bak.bak`. The secrets in a file whose name ends in
@@ -313,9 +322,6 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   key is gone. Interactive review asks once for both. If another secret stands on the
   same line, the finding stays unresolved and a message says to run again, since the
   scan reports only the key there.
-  minutes. All tested ones of 64 KB now take under half a second. One line of
-  many backticks or triple quotes took time that grew with the square of its
-  length: 0.4 MB of backticks took 15 seconds and now takes half a second.
 
 ## [2.7.5] - 2026-10-22
 
