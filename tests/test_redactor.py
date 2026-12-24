@@ -6938,16 +6938,42 @@ class TestCommandBehindAnUnquotedValue:
         assert after == text.format(_MARK) + '\n'
 
     @pytest.mark.parametrize(
-        'text', ['# PASSWORD=Test&London', 'echo "PASSWORD=Test&&RtkLpvWz" >> .env']
+        'text', ['# PASSWORD=Example&&Rt2kLp9vWz', 'echo "PASSWORD=Test&&Rt2kLp9vWz" >> .env']
     )
     def test_first_part_that_is_a_placeholder(self, text):
         assert scan_line(1, text, 'a.sh', config=Config())
 
     @pytest.mark.parametrize(
-        'text', ['PASSWORD=changeme&&./run', 'PASSWORD=$VAR&&RunMe', 'PASSWORD=changeme&&make']
+        'text',
+        [
+            'PASSWORD=changeme&&./run',
+            'PASSWORD=$VAR&&RunMe',
+            'PASSWORD=changeme&&make',
+            'PASSWORD=changeme&&Something',
+            'PASSWORD=changeme&&[[ -f x ]]',
+            'rows=$(mysql --password=changeme<db/dump.sql)',
+            'echo DB_PASSWORD=changeme>>.env',
+            'PASSWORD=changeme|Out-File',
+            'PASSWORD=changeme&&bin/deploy2prod',
+        ],
     )
     def test_placeholder_in_front_of_a_command(self, text):
         assert scan_line(1, text, 'a.sh', config=Config()) == []
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            'echo "+ mysql --password={}<dump.sql"\nmysql --password={}<dump.sql\n',
+            '# echo PASSWORD={}|tee -a .env\necho PASSWORD={}|tee -a .env\n',
+            'name=${{line%% #*}}; mysql --password={}<dump.sql\n',
+        ],
+    )
+    def test_command_stays_when_text_shows_it_too(self, make_file, text):
+        after = _fixed(
+            make_file, 'a.sh', text.replace('{}', _PW).replace('{{', '{').replace('}}', '}')
+        )
+        last = text.splitlines()[-1].format(_MARK)
+        assert after.splitlines()[-1] == last
 
     @pytest.mark.parametrize('name', ['.env', 'a.yaml', 'a.txt', 'a.properties'])
     @pytest.mark.parametrize('sign', ['&', '|', '&&'])

@@ -280,12 +280,24 @@ def test_expression_in_javascript(tmp_path, text):
 
 @pytest.mark.parametrize(
     ('start', 'end'),
-    [("<<-'END-SQL'", 'END-SQL'), ('<<"MY DOC"', 'MY DOC'), ('<<sql', 'sql'), ('<<EOT1', 'EOT1')],
+    [
+        ("<<-'END-SQL'", 'END-SQL'),
+        ('<<"MY DOC"', 'MY DOC'),
+        ('<<sql', 'sql'),
+        ('<<EOT1', 'EOT1'),
+        ('f(<<eos, 1)', 'eos'),
+        ('puts <<Eos', 'Eos'),
+    ],
 )
 def test_ruby_heredoc_with_another_tag(tmp_path, start, end):
     text = f'x = {start}\nk = "<T>"\n{end}\ny = "<L>"\n'
     after = fix(tmp_path, 'a.rb', text)
     assert after == f'x = {start}\nk = "{MARK}"\n{end}\ny = ENV[\'GITLAB_TOKEN\']\n'
+
+
+def test_ruby_append_is_no_heredoc(tmp_path):
+    after = fix(tmp_path, 'a.rb', 'list <<item\nk = "<T>"\n')
+    assert after == "list <<item\nk = ENV['GITHUB_TOKEN']\n"
 
 
 @pytest.mark.parametrize('end', ['\r\n', '\r'])

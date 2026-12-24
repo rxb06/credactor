@@ -168,7 +168,7 @@ _INSERT = {
 _CLOSER = {'(': ')', '[': ']', '{': '}'}
 _PERCENT_RE = re.compile(r'%[qQwWiIrsx]?([^\w\s])')
 _RUBY_HEREDOC_RE = re.compile(
-    r'<<(?:[~-]?(["\'`])([^\r\n]+?)\1|[~-](\w+)|([A-Z_][A-Z0-9_]*)\b|(?<==\s<<)([a-z]\w*))'
+    r'<<(?:[~-]?(["\'`])([^\r\n]+?)\1|[~-](\w+)|([A-Z_][A-Z0-9_]*)\b|([A-Za-z_]\w*))'
 )
 _PHP_HEREDOC_RE = re.compile(r'<<<[ \t]*(["\']?)(\w+)\1[ \t]*(?=[\r\n])')
 _REGEX_RE = re.compile(r'/(?![/*])(?:[^\\/\[\r\n]|\\.|\[(?:[^\]\\\r\n]|\\.)*\])+/\w*')
@@ -240,6 +240,7 @@ class _Reader:
         self.type_colon = False
         self.new_line = False
         self.heredocs: list[str] = []
+        self.lone_words: frozenset[str] | None = None
         self.no_regex_before = 0
         self.waiting: tuple[int, int, str] | None = None  # a literal whose next token is unread
         self.allowed = False  # whether the last string stands where an expression may
@@ -514,12 +515,23 @@ class _Reader:
         if self.lang == 'rb' and (m := _RUBY_HEREDOC_RE.match(text, pos)):
             if m[4] and self._operand_before() and text[pos - 1 : pos] != ' ':
                 return None
+            if m[5] and (
+                (self._operand_before() and not text[pos - 1 : pos].isspace())
+                or m[5] not in self._lone_words()
+            ):
+                return None  # list <<item
             self._string_token(pos, pos)
             self.heredocs.append(m[2] or m[3] or m[4] or m[5])
             return m.end()
         if self.jsx and not self._operand_before() and (m := _JSX_TAG_RE.match(text, pos)):
             return self._open_tag(m)
         return None
+
+    def _lone_words(self) -> frozenset[str]:
+        """The text of all lines that hold one word, as the end of a heredoc does."""
+        if self.lone_words is None:
+            self.lone_words = frozenset(re.findall(r'^(\w+)[ \t]*$', self.text, re.MULTILINE))
+        return self.lone_words
 
     def _open_tag(self, m: re.Match[str]) -> int:
         self._next_token('<')

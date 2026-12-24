@@ -107,7 +107,12 @@ _ESCAPED_AND_RE = re.compile(r'\\(?:u00|x)26')
 _ESCAPED_END_RE = re.compile(r'\\(?:[nrt"\']|(?:u00|x)(?:[01][0-9A-Fa-f]|2[027]|3[BCEbce]))')
 _ESCAPE_BEFORE_NAME_RE = re.compile(r'(?:u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|[nrt])(?=\w)')
 # What a template or a command inserts: {name}, ${name}, #{name} and $(cmd).
-_FIELD_START_RE = re.compile(r'[$#]?\{|\$\(')
+# A { alone is not enough, since a password can hold one: a name comes first, and then
+# the end, a call, a format or an operator.
+_FIELD_START_RE = re.compile(
+    r'(?P<command>\$\()|[$#]?\{\s*[\w.@$-]*(?:(?P<call>[(\[])|(?=\s*\})|(?=\{)|![rsa]\b'
+    r'|:?[-?=+:|](?=[^\s"\']*\})|\s+(?:\||(?:or|and|if)\s))'
+)
 _MAX_FIELD_LEN = 512
 
 
@@ -117,10 +122,20 @@ def field_end(line: str, at: int, hi: int) -> int:
     m = _FIELD_START_RE.match(line, at, hi)
     if m is None:
         return -1
-    opener = m.group()[-1]
-    closer = _CLOSED_WITH[opener]
+    stop = min(hi, at + _MAX_FIELD_LEN)
+    if m['command']:
+        return _bracket_end(line, m.end() - 1, stop)
+    if m['call'] and _bracket_end(line, m.end() - 1, stop) < 0:
+        return -1
+    return _bracket_end(line, line.index('{', at), stop)
+
+
+def _bracket_end(line: str, at: int, stop: int) -> int:
+    """Where the bracket at *at* is closed, or -1 when that is not before *stop*."""
+    opener = line[at]
+    closer = {'{': '}', '(': ')', '[': ']'}[opener]
     depth = 0
-    for pos in range(m.end() - 1, min(hi, at + _MAX_FIELD_LEN)):
+    for pos in range(at, stop):
         if line[pos] == opener:
             depth += 1
         elif line[pos] == closer:
@@ -128,9 +143,6 @@ def field_end(line: str, at: int, hi: int) -> int:
             if not depth:
                 return pos + 1
     return -1
-
-
-_CLOSED_WITH = {'{': '}', '(': ')'}
 
 
 def _value_end(line: str, lo: int, start: int, hi: int) -> int:

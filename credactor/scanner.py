@@ -1075,7 +1075,8 @@ def _evaluate_assignment_candidate(
     val_stripped = val.strip()
     if _VARIABLE_WITHOUT_SECRET_RE.fullmatch(val_stripped):
         return None
-    if _is_open_call(val_stripped, 0) and field_end(val_stripped, 0, len(val_stripped)) < 0:
+    closing = full_line[val_end : val_end + 1]
+    if closing in ('"', "'") and closing != opening and _ends_in_open_call(val_stripped):
         return None  # f"password={quote(cfg['db'])}", cut at the quote inside it
     # H7: a password-family variable gets a lower entropy floor so memorable
     # weak passwords (e.g. "Summer2024!") are not silently dropped.
@@ -1430,13 +1431,16 @@ def _is_alone(value: str, line: str, start: int) -> bool:
     return first.start() == start and next(copies, None) is None
 
 
-def _behind_sign(line: str, at: int) -> str:
-    """The word behind the & | < or > at *at* of a shell line."""
-    word = _SHELL_BEHIND_RE.match(line, at)
-    return word.group('word') if word else ''
+def _random_end(line: str, at: int) -> int:
+    """The length of the & or | at *at* of a shell line with the word behind it, when
+    that word reads as random and not as a command, or 0."""
+    m = _SHELL_BEHIND_RE.match(line, at)
+    if m is None or _is_plain_command(m['word']) or not _is_mixed_or_random(m['word']):
+        return 0
+    return m.end() - at
 
 
-_SHELL_BEHIND_RE = re.compile(r'[&|<>]{1,3}(?P<word>[^\s&|<>;"\']*)')
+_SHELL_BEHIND_RE = re.compile(r'[&|]{1,2}(?P<word>[^\s&|<>;"\'()\x60/=]+)(?![/=])')
 
 
 def _scan_assignments(
@@ -1505,10 +1509,10 @@ def _scan_assignments(
                 and not _rest_is_plain(value, var, config, accept_part)
             ):
                 cand = judge(var, start, stop)
-            elif shell and value[:1] != '$' and not _is_plain_command(_behind_sign(full_line, end)):
-                # Test&London: the first part alone is a placeholder, the whole is not.
-                cand = judge(var, start, stop)
-                end = stop
+            elif shell and value[:1] != '$' and (rest := _random_end(full_line, end)):
+                # Example&&Rt2kLp9vWz: the first part alone is a placeholder.
+                end = stop = end + rest
+                cand = judge(var, start, end)
             alone = full_line.find(value) == start
             if end < stop and cand is not None and shell:
                 alone = _is_alone(value, full_line, start)
@@ -1591,19 +1595,27 @@ _CODE_IN_TEXT_RE = re.compile(r'(?:[&*]|\[\])?(?P<name>[A-Za-z_][\w.]*)(?:::\w+[
 # A name that something else replaces by the secret: an SQL parameter, a variable of
 # Windows or of a CI service, a path in a store of secrets.
 _REFERENCE_RE = re.compile(
-    r'@(?P<parameter>[A-Za-z_]\w*)|%\w+%|\(\([\w.:/-]+\)\)|__\w+__|\$env:\w+'
+    r'(?P<parameter>@[A-Za-z_]\w*)|%[A-Z][A-Z0-9_]*%|\(\([\w.:/-]+\)\)|__\w+__|\$env:\w+'
     r'|(?:@Microsoft\.KeyVault\(|arn:[\w-]+:|(?:op|vault|ssm|keyvault|secretref):'
     r'|projects/[^/]+/secrets/).*',
     re.DOTALL,
 )
 
 
-def _is_reference(val: str) -> bool:
+_SQL_RE = re.compile(r'\b(?:select|update|insert|set|where|values|exec|and)\b', re.IGNORECASE)
+
+
+def _is_reference(val: str, before: str) -> bool:
+    """Whether *val* only names a secret. *before* is the text in front of it: an SQL
+    parameter needs a word of SQL there and no quote, since @dmin1234 is a password."""
     m = _REFERENCE_RE.fullmatch(val)
-    if m is None:
-        return False
-    parameter = m['parameter'] or ''
-    return not (_looks_generated(parameter) or _is_random_text(parameter))
+    if m is None or not m['parameter']:
+        return m is not None
+    return (
+        before[-1:] not in ('"', "'")
+        and _SQL_RE.search(before) is not None
+        and not (_looks_generated(val) or _is_random_text(val) or val[-2:].isdigit())
+    )
 
 
 def _without_fields(val: str) -> str:
@@ -1614,8 +1626,10 @@ def _without_fields(val: str) -> str:
     while (m := _FIELD_RE.search(val, pos)) is not None:
         rest.append(val[pos : m.start()])
         end = field_end(val, m.start(), len(val))
-        if end < 0 and _is_open_call(val, m.start()):
+        if end < 0 and _ends_in_open_call(val[m.start() :]):
             return ''.join(rest)
+        if end < 0 and (simple := _SIMPLE_FIELD_RE.match(val, m.start())):
+            end = simple.end()
         if end < 0:
             end = m.end()
             rest.append(m.group())
@@ -1625,17 +1639,19 @@ def _without_fields(val: str) -> str:
 
 
 _FIELD_RE = re.compile(r'[$#]?\{|\$\(')
-_OPEN_CALL_RE = re.compile(r'(?:[$#]?\{|\$\()\s*(?P<name>[A-Za-z_][\w.:]*)[(\[]')
+_SIMPLE_FIELD_RE = re.compile(r'[$#]?\{[^{}]*\}|\$\([^()]*\)')
+# {os.getenv( and {quote(cfg[: names and brackets only, up to the quote behind them.
+_OPEN_CALL_RE = re.compile(r'(?:[$#]?\{|\$\()\s*(?P<names>(?:[A-Za-z_][\w.:]*[(\[]\s*){1,8})')
 
 
-def _is_open_call(val: str, at: int) -> bool:
-    """Whether a call or a lookup starts in a field at *at*: {os.getenv( or {cfg[."""
-    m = _OPEN_CALL_RE.match(val, at)
-    return m is not None and not any(map(_looks_generated, m['name'].split('.')))
+def _ends_in_open_call(val: str) -> bool:
+    """Whether *val* is the start of a field, cut at the quote in a call or lookup."""
+    m = _OPEN_CALL_RE.fullmatch(val)
+    return m is not None and not any(map(_looks_generated, re.split(r'[.:(\[\s]+', m['names'])))
 
 
-def _is_text_secret(val: str, loose: bool) -> bool:
-    """Whether *val*, which follows a credential name inside a quoted text, can be a
+def _is_text_secret(val: str, loose: bool, before: str) -> bool:
+    """Whether *val*, which follows *before* inside a quoted text, can be a
     secret and is not a word of a sentence, code, a field of a template or part of a
     regular expression. Behind a sign with spaces around it (*loose*), as in "enter
     your password: then press OK", and with a space in it, only text that reads as
@@ -1646,7 +1662,7 @@ def _is_text_secret(val: str, loose: bool) -> bool:
         or _BARE_NAME_RE.fullmatch(val)
         or _NAMES_RE.fullmatch(val)
         or _REGEX_GROUP_RE.search(val)
-        or _is_reference(val)
+        or _is_reference(val, before)
     ):
         return False
 
@@ -1710,7 +1726,8 @@ def _scan_quoted_texts(
             if candidates and value.start < candidates[-1][1]:
                 continue
             found = line[value.start : value.end]
-            if not _is_text_secret(found, value.loose):
+            before = line[max(text.start, value.start - _BEFORE_URL) : value.start]
+            if not _is_text_secret(found, value.loose, before):
                 continue
             if line[value.start - 1] == '`' and _is_backtick_command(found, line, filepath):
                 continue
@@ -2039,7 +2056,7 @@ _TAIL_END_RE = re.compile(
     r'[]})>`]{1,8}(?:[,;.:!?*_|\\]{0,8}\Z|[,;]|</|\.[A-Za-z_]\w{0,64}\(|\]\()'
 )
 _TAG_START_RE = re.compile(r'</[A-Za-z]|<!--|<[A-Za-z][\w:.-]{0,63}/?>|<[a-z]{0,10}\Z')
-# A further property of a URL such as jdbc:sqlserver://host:1433;user=a@b;password=...
+# A further property of a JDBC URL, which has them in the form ;name=value.
 _URL_PROPERTY_RE = re.compile(r';[A-Za-z][\w. -]{0,64}=')
 _SHELL_QUOTED_RE = re.compile(r'''\\.|'[^']*'|"(?:[^"\\]|\\.)*"''')
 # The next URL of a list.
@@ -2844,21 +2861,35 @@ def scan_lines(
 def _complete_cut_values(findings: list[Finding], lines: list[str]) -> None:
     """Give a value that was cut at a sign its end back when the file holds the whole
     value elsewhere: a connection string next to a constant with the same password."""
-    whole = sorted({f['full_value'] for f in findings if not f.get('no_sweep')})
-    for f in findings:
+    found = [
+        (f, lines[f['line'] - 1])
+        for f in findings
+        if f['type'].startswith('variable:') and f['line'] <= len(lines)
+    ]
+    whole = {
+        f['full_value']
+        for f, line in found
+        if _CUT_AT_RE.search(f['full_value'])
+        and any(f'{q}{f["full_value"]}{q}' in line for q in ('"', "'"))
+    }
+    lengths = sorted({len(value) for value in whole}, reverse=True)[:_MAX_LENGTHS]
+    for f, line in found if whole else ():
         value = f['full_value']
-        if not f['type'].startswith('variable:') or f['line'] > len(lines):
+        at = line.find(value)
+        if at < 0 or not _CUT_AT_RE.match(line, at + len(value)):
             continue
-        line = lines[f['line'] - 1]
-        longest = ''
-        for other in itertools.islice(whole, bisect.bisect_right(whole, value), None):
-            if not other.startswith(value):
+        for length in lengths:
+            if length <= len(value):
                 break
-            if len(other) > len(longest) and line.count(other) == line.count(value):
-                longest = other
-        if longest and longest[len(value)] in ';&|<>,':
-            f['full_value'] = longest
-            f['value_preview'] = preview(longest)
+            longer = line[at : at + length]
+            if longer in whole and line.count(longer) == line.count(value):
+                f['full_value'] = longer
+                f['value_preview'] = preview(longer)
+                break
+
+
+_CUT_AT_RE = re.compile(r'[;&|<>,]')
+_MAX_LENGTHS = 64  # more different lengths than one file has passwords
 
 
 def _sweep_leaves_a_copy(value: str, block: str, opening_line: str) -> bool:

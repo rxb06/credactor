@@ -75,7 +75,7 @@ def _read_shell(
                 open_.append(')')
             else:
                 open_.pop()
-        elif ch == '#' and (i == 0 or line[i - 1] in ' \t;&|(`'):
+        elif ch == '#' and (i == 0 or line[i - 1] in ' \t;&|(`') and not _in_braces(line, i):
             if mark_comment:
                 open_.append('#')
             break
@@ -86,6 +86,12 @@ def _read_shell(
             step = m.end() - i
         i += step
     return heredocs
+
+
+def _in_braces(line: str, at: int) -> bool:
+    """Whether *at* is inside a ${...}, as the # in ${line%% #*} is."""
+    before = line[max(0, at - 256) : at]
+    return before.rfind('${') > before.rfind('}')
 
 
 _MAX_SHELL_DEPTH = 100  # no script opens this much; each line keeps a copy of it

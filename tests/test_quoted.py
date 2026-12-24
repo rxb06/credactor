@@ -10,7 +10,7 @@ import pytest
 
 from credactor.config import Config
 from credactor.redactor import fix_all
-from credactor.scanner import _scan_named_blocks, scan_file, scan_line
+from credactor.scanner import _scan_named_blocks, scan_file, scan_line, scan_lines
 
 MARK = 'REDACTED_BY_CREDACTOR'
 PW = 'aB3xK7' + 'qLm2Zt9R'
@@ -202,6 +202,32 @@ def test_shorter_password_is_not_made_longer(make_file):
     assert PW not in fix(make_file, 'a.py', text.replace('{S}', PW))
 
 
+@pytest.mark.parametrize('value', ['{b8(GPJ7K#.TSJ.S', '{Sun[w7!Kd9xQ2', '{blue(w7Kd9xQ2mZLp'])
+def test_password_with_an_open_bracket(value):
+    assert values(f'password = "{value}"') == [value]
+    assert values(f'PASSWORD={value}', '.env') == [value.partition('#')[0]]
+
+
+@pytest.mark.parametrize('sign', ['{', '{^', '{Lp', '{y:', '{b=', '{c?', '$(', '#{'])
+def test_bracket_in_a_password_inside_json(make_file, sign):
+    text = 'const s = \'{"dsn": "host=h password={S} dbname=app", "retries": 3}\';\n'
+    after = fix(make_file, 'a.js', text.replace('{S}', PW + sign + 'Kd9^x'))
+    assert after == text.replace('{S}', MARK)
+
+
+@pytest.mark.parametrize('password', ['@dmin1234', '@summer2024', '@London_Bridge'])
+@pytest.mark.parametrize(
+    'text',
+    [
+        'c = "Server=h;User Id=sa;Password={S};Database=app"',
+        'c = "ALTER LOGIN sa WITH PASSWORD=\'{S}\'"',
+        'c = "mysqldump -uroot --password={S} orders"',
+    ],
+)
+def test_password_with_an_at_sign_is_no_sql_parameter(text, password):
+    assert values(text.replace('{S}', password)) == [password]
+
+
 def test_text_between_two_strings_is_code():
     assert values('u = "password=" + quote(password=user1.name9) + "&x=1"') == []
 
@@ -255,3 +281,13 @@ def test_block_search_stays_fast_in_a_file_of_encoded_data():
     _scan_named_blocks('a.py', text.splitlines(True), text, findings, None, None, 0, None)
     assert findings == []
     assert time.perf_counter() - start < 2
+
+
+def test_many_values_with_the_same_start_take_linear_time():
+    lines = []
+    for n in range(8_000):
+        lines += [f'a = "h password={PW};{n:06}Qz x=1"\n', f'password = "{PW};{n:06}Qz"\n']
+    start = time.perf_counter()
+    found = scan_lines('a.py', lines)
+    assert time.perf_counter() - start < 10
+    assert len({f['full_value'] for f in found}) == 8_000
