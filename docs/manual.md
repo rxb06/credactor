@@ -1696,7 +1696,11 @@ detail; these are the behaviours most likely to surprise.)
   `PASSWORD="$(get-secret "db/main")"` in a shell file and
   `dsn = f"host=h password={db.password} dbname=x"` in Python are reported, and
   `--fix-all` replaces the part up to the inner quote or the `}`. The line is broken
-  then. Look at the output of `--dry-run` first, and put `credactor:ignore` in a comment
+  then. The same happens to `sed -i "s/DB_PASSWORD=.*/DB_PASSWORD=$PW/" .env`. In a
+  text that is assigned to a name, `--fix-all` also replaces a URL without a password
+  (`run: "DATABASE_URL=postgres://localhost:5432/test npm test"`), the path of a key
+  file such as `--private-key=/root/.ssh/id_ed25519`, and the name of a secret with a
+  number of its own (`orders-db-password-2:latest`). Look at the output of `--dry-run` first, and put `credactor:ignore` in a comment
   on such a line.
 - **A password further inside a quoted argument.** In
   `send("user=bob&password=<password>")` and in
