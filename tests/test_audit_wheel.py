@@ -2,9 +2,11 @@
 
 import importlib.util
 import io
+import struct
 import subprocess
 import tarfile
 import zipfile
+import zlib
 from pathlib import Path
 
 import pytest
@@ -263,6 +265,57 @@ def test_passes_on_benign_egg_info_metadata(repo):
     extra['credactor.egg-info/dependency_links.txt'] = b'\n'
     _sdist(repo, extra)
     audit_wheel.audit('dist')  # no SystemExit means it passed
+
+
+def _add_entry(wheel: Path, name: str, *, extra: bytes = b'', data: bytes = b'import os\n') -> None:
+    info = zipfile.ZipInfo(name)
+    info.extra = extra
+    with zipfile.ZipFile(wheel, 'a') as z:
+        z.writestr(info, data)
+
+
+def _unicode_path(name: str, shown: str) -> bytes:
+    """The extra field (0x7075) that gives the entry *name* the name *shown*."""
+    body = struct.pack('<BL', 1, zlib.crc32(name.encode())) + shown.encode()
+    return struct.pack('<HH', 0x7075, len(body)) + body
+
+
+def test_fails_on_wheel_file_shown_as_a_folder(repo, capsys):
+    # Some Python versions read the second name and see a folder. Others
+    # install evil.pth, which Python runs at every start.
+    wheel = _wheel(repo, PKG_FILES)
+    _add_entry(wheel, 'evil.pth', extra=_unicode_path('evil.pth', 'credactor/'))
+    _sdist(repo, PKG_FILES)
+    _audit_fails_with(capsys, "AMBIGUOUS ZIP ENTRY 'evil.pth'")
+
+
+def test_fails_on_wheel_folder_entry(repo, capsys):
+    wheel = _wheel(repo, PKG_FILES)
+    _add_entry(wheel, 'credactor/', data=b'')
+    _sdist(repo, PKG_FILES)
+    _audit_fails_with(capsys, "AMBIGUOUS ZIP ENTRY 'credactor/'")
+
+
+def test_fails_on_wheel_entry_with_an_extra_field(repo, capsys):
+    files = dict(PKG_FILES)
+    core = files.pop('credactor/core.py')
+    wheel = _wheel(repo, files)
+    _add_entry(wheel, 'credactor/core.py', extra=struct.pack('<HH', 0xCAFE, 0), data=core)
+    _sdist(repo, PKG_FILES)
+    _audit_fails_with(capsys, "AMBIGUOUS ZIP ENTRY 'credactor/core.py'")
+
+
+def test_fails_on_wheel_name_with_a_nul_byte(repo, capsys):
+    files = dict(PKG_FILES)
+    core = files.pop('credactor/core.py')
+    wheel = _wheel(repo, files)
+    # zipfile cuts a name at a NUL when it writes one, so patch the bytes.
+    _add_entry(wheel, 'credactor/core.py_x', data=core)
+    raw = wheel.read_bytes()
+    assert raw.count(b'credactor/core.py_x') == 2
+    wheel.write_bytes(raw.replace(b'credactor/core.py_x', b'credactor/core.py\0x'))
+    _sdist(repo, PKG_FILES)
+    _audit_fails_with(capsys, 'AMBIGUOUS ZIP ENTRY')
 
 
 def test_fails_on_missing_sdist(repo):

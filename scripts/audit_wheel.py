@@ -374,6 +374,14 @@ def _audit_wheel(
         # the last entry, so an evil-first/clean-last pair would pass unseen.
         duplicates = sorted({n for n in names if names.count(n) > 1})
         errors.extend(f'{name}: DUPLICATE MEMBER {d}' for d in duplicates)
+        # Zip readers disagree about these: a folder entry with data, a second
+        # name in an extra field (0x7075), a name cut at a NUL byte. pip could
+        # install a file this audit does not see. setuptools writes none of them.
+        errors.extend(
+            f'{name}: AMBIGUOUS ZIP ENTRY {i.orig_filename!r}'
+            for i in z.infolist()
+            if i.is_dir() or i.extra or i.filename != i.orig_filename
+        )
 
         members = set(names)
         pkg_files = {n for n in members if n.startswith(f'{PACKAGE}/') and not n.endswith('.pyc')}
