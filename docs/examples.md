@@ -321,7 +321,7 @@ credactor --scan-history .
            AWS_SECRET = "AKIA[REDACTED]"
 ```
 
-Scans the 100 most recent file-changing commits and warns if the repository has more than 100 commits.
+Scans the 100 most recent file-changing commits and warns if there are older ones.
 The scan is read-only: it never rewrites files, even with `--fix-all`. Findings
 include the commit hash.
 

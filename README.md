@@ -268,8 +268,7 @@ a URL (`postgres://admin:changeme@localhost/app`) is flagged.
 - **Private keys are reported, never rewritten.** Rotate the key and delete the
   block by hand; `--fix-all` counts it as failed.
 - **History is read-only and capped.** `--scan-history` covers the 100 most
-  recent file-changing commits, and warns when the repository has more than
-  100 commits.
+  recent file-changing commits, and warns when there are older ones.
 - **A fixed set of file types** is scanned: 29 code, config and text
   extensions plus `.env.*` and SSH key files (`id_rsa` and friends). JSON needs
   `--scan-json`, and anything else needs `extra_extensions` in

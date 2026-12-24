@@ -243,6 +243,10 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   bytes was read as UTF-8. Its secrets were missed and the run exited 0, mostly
   without a warning. The file is now named in a `[WARN]` and the run exits 2, as
   for any staged file that cannot be read.
+- **False 100-commit warning.** `--scan-history` said that older commits were not
+  scanned when the repository held more than 100 commits in all, although the
+  scan passes over empty commits, merges and pure deletions. The `[WARN]` now
+  appears only when a file-changing commit was left out.
 - **Redirected output on Windows.** The text report stopped with an error when
   stdout could not hold a character. Such characters are now escaped.
 - **Slow lines.** Some crafted lines of a few kilobytes took from seconds to

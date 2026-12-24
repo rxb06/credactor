@@ -273,8 +273,8 @@ What is covered:
 - **Target.** The whole repository is scanned, also when the target is a
   subdirectory. This differs from `--staged`. A **file** target is rejected (exit 2).
 - **More than 100 commits.** A `[WARN]` states that only the most recent 100 were
-  scanned. It counts all commits, empty ones included, so it can appear when every
-  file-changing commit was scanned. The exit code does not change.
+  scanned. Empty commits, merges and commits that only delete files do not count
+  toward the 100 and do not cause the warning. The exit code does not change.
 - **Shallow and partial clones.** A shallow clone (`git clone --depth N`) gets no
   notice: only the commits it holds are scanned, and the run exits 0 when they are
   clean. A partial clone (`--filter=blob:none`) with missing objects exits 2, because

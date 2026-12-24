@@ -463,6 +463,71 @@ class TestStagedScanning:
         scan_git_history(repo, config=Config(no_color=True), max_commits=3)
         assert not [r for r in credactor_caplog.records if 'NOT scanned' in r.getMessage()]
 
+    def _history_warns(self, repo, caplog, max_commits):
+        caplog.clear()
+        scan_git_history(repo, config=Config(no_color=True), max_commits=max_commits)
+        return any('NOT scanned' in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize('place', ['before', 'after'])
+    def test_scan_history_empty_commits_do_not_use_the_window(
+        self, tmp_dir, credactor_caplog, place
+    ):
+        # git counts only the commits it shows against the limit, and none of
+        # these is shown: the scan covers everything, so it must not warn.
+        repo = self._init_repo(tmp_dir)
+        env = dict(check=True, capture_output=True, cwd=repo)
+        self._commit_n_times(repo, 1)
+
+        def add_unshown():
+            for _ in range(3):
+                subprocess.run(['git', 'commit', '--allow-empty', '-m', 'empty'], **env)
+
+        if place == 'before':
+            add_unshown()
+        for name in ('a.py', 'b.py'):
+            Path(repo, name).write_text('x = 1\n')
+            subprocess.run(['git', 'add', '-A'], **env)
+            subprocess.run(['git', 'commit', '-m', name], **env)
+        subprocess.run(['git', 'rm', '-q', 'a.py'], **env)
+        subprocess.run(['git', 'commit', '-m', 'only a deletion'], **env)
+        if place == 'after':
+            add_unshown()
+        assert not self._history_warns(repo, credactor_caplog, 3)
+        assert not self._history_warns(repo, credactor_caplog, 4)
+        assert self._history_warns(repo, credactor_caplog, 2)
+
+    def test_scan_history_merges_do_not_use_the_window(self, tmp_dir, credactor_caplog):
+        repo = self._init_repo(tmp_dir)
+        env = dict(check=True, capture_output=True, cwd=repo)
+        self._commit_n_times(repo, 1)
+        subprocess.run(['git', 'checkout', '-qb', 'side'], **env)
+        Path(repo, 'side.py').write_text('x = 1\n')
+        subprocess.run(['git', 'add', '-A'], **env)
+        subprocess.run(['git', 'commit', '-m', 'side'], **env)
+        subprocess.run(['git', 'checkout', '-q', '-'], **env)
+        subprocess.run(['git', 'merge', '--no-ff', '-m', 'merge', 'side'], **env)
+        subprocess.run(['git', 'mv', 'side.py', 'moved.py'], **env)
+        subprocess.run(['git', 'commit', '-m', 'only a rename'], **env)
+        assert not self._history_warns(repo, credactor_caplog, 3)
+        assert self._history_warns(repo, credactor_caplog, 2)
+
+    def test_scan_history_warns_when_older_commits_cannot_be_read(self, tmp_dir, credactor_caplog):
+        # The window is full and git fails on what comes next, so an older
+        # commit is there and was not scanned.
+        repo = self._init_repo(tmp_dir)
+        self._commit_n_times(repo, 3)
+        tree = subprocess.run(
+            ['git', 'rev-parse', 'HEAD~2^{tree}'],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        blob_dir = Path(repo, '.git', 'objects', tree[:2])
+        (blob_dir / tree[2:]).chmod(0o644)
+        (blob_dir / tree[2:]).unlink()
+        assert self._history_warns(repo, credactor_caplog, 1)
+
     def test_scan_history_warns_on_overlong_added_lines(self, tmp_dir, credactor_caplog):
         # Same silent-FN class as the working-tree line cap: an added line
         # longer than _MAX_LINE_LENGTH is truncated before matching, so the

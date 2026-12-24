@@ -662,6 +662,41 @@ def _show_prefix(root: str) -> str:
     return out.stdout.decode('utf-8', 'replace').removesuffix('\n')
 
 
+def _shown_commits(log: bytes) -> int:
+    """How many commits *log* holds. Diff lines never start with 'commit '."""
+    return log.startswith(b'commit ') + log.count(b'\ncommit ')
+
+
+def _has_older_commits(root: str, max_commits: int) -> bool:
+    """Whether ``scan_git_history`` would show more than *max_commits* commits.
+
+    git log counts only the commits it shows against its limit, so not the empty
+    ones, merges and pure deletions. The same filter with ``--raw`` compares trees
+    and reads no file; without rename detection a rename still counts, as an added
+    file. If git fails, the full window makes older commits likely, so say yes."""
+    try:
+        probe = subprocess.run(
+            _git(
+                'log',
+                f'-{max_commits + 1}',
+                '--raw',
+                '--no-renames',
+                '--no-ext-diff',
+                '--diff-filter=ACMRT',
+                '--no-color',
+                '--format=commit %H',
+            ),
+            env=_git_env(),
+            capture_output=True,
+            cwd=root,
+            timeout=_GIT_LOG_TIMEOUT_S,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        logger.debug('history depth probe failed: %s', exc)
+        return True
+    return probe.returncode != 0 or _shown_commits(probe.stdout) > max_commits
+
+
 def scan_git_history(
     root: str,
     *,
@@ -713,30 +748,17 @@ def scan_git_history(
             error += ' (this is a partial clone: scan a full clone instead)'
         raise GitUnavailableError(f'git log failed: {error}')
 
-    # A repo deeper than the window would otherwise produce an all-clear
-    # byte-identical to a fully-scanned clean repo. Probe one commit past the
-    # cap (bounded O(max_commits+1) walk) and say so. Best-effort: a probe
-    # failure only skips the notice, never affects findings.
-    try:
-        depth = subprocess.run(
-            _git('rev-list', '--count', f'--max-count={max_commits + 1}', 'HEAD'),
-            env=_git_env(),
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            cwd=str(root_path),
-            timeout=_GIT_LOG_TIMEOUT_S,
+    if _shown_commits(result.stdout) >= max_commits and _has_older_commits(
+        str(root_path), max_commits
+    ):
+        # Without this, an all-clear looks the same as for a clean repository
+        # that was scanned to its first commit.
+        logger.warning(
+            'history scan covered only the most recent %d commits — older '
+            'commits were NOT scanned. To audit full history use a '
+            'dedicated history scanner (see manual: Limitations).',
+            max_commits,
         )
-        if depth.returncode == 0 and depth.stdout.strip() == str(max_commits + 1):
-            logger.warning(
-                'history scan covered only the most recent %d commits — older '
-                'commits were NOT scanned. To audit full history use a '
-                'dedicated history scanner (see manual: Limitations).',
-                max_commits,
-            )
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-        logger.debug('history depth probe failed: %s', exc)
 
     if allowlist is not None:
         allowlist.history_prefix = _show_prefix(str(root_path))
