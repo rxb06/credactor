@@ -40,3 +40,7 @@ uv.lock
 
 # SEC-07: Temp files from atomic writes (crash residue contains plaintext secrets)
 *.credactor.tmp
+
+# Local folders
+mydocs/
+.claude/
