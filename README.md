@@ -50,8 +50,8 @@ db_password = os.environ["DB_PASSWORD"]
 - **Releases checked against their source.** Pure Python 3.11+ standard
   library with no runtime dependencies. Before a release reaches PyPI, every
   Credactor file in the wheel and sdist is compared byte for byte with the
-  tagged source, and the package metadata must match `pyproject.toml` (see
-  [Supply-chain hardening](#supply-chain-hardening)).
+  tagged source, and the package name, version and dependencies must match it
+  too (see [Supply-chain hardening](#supply-chain-hardening)).
 
 Where it is not the right tool on its own: its built-in rules cover the
 credential formats that leak most often rather than hundreds of providers, and
@@ -367,7 +367,8 @@ A tool that reads every secret in your repository should be safe to install,
 not only safe to run. Several popular packages have shipped malicious releases
 after an attacker got into their build or publishing pipeline: a tampered
 build dependency, a stolen upload token, or a file slipped into the release
-archive. Credactor's release pipeline has a specific check for each of those.
+archive. Credactor's release pipeline has a measure against each of those. The
+limits are at the end of this section.
 
 - **No runtime dependencies.** `pip install credactor` installs Credactor and
   nothing else (the optional `[encoding]` extra adds `charset-normalizer`), so
@@ -375,13 +376,16 @@ archive. Credactor's release pipeline has a specific check for each of those.
 - **Every release is checked against its source.** In CI and again before
   publishing, `scripts/audit_wheel.py` compares every file in the wheel and
   sdist that comes from the repository byte for byte (sha256) with the
-  committed source, and rejects anything else apart from the package metadata,
-  which must match `pyproject.toml`. An extra or altered module, an injected
-  dependency, a repointed command, or a file that is in the tarball but not in
-  git fails the release.
+  committed source. The package name, version, dependencies and extras must
+  match the source as well, and a file that is neither in git nor named like a
+  setuptools metadata file is rejected. An extra or altered module, an injected
+  dependency or a repointed command fails the release.
 - **Hash-pinned builds.** CI and release builds install their tools with
-  `pip install --require-hashes`, build backend included, so a tampered
-  dependency fails the build instead of reaching the package.
+  `pip install --require-hashes`, build backend included, so a file that was
+  replaced after it was pinned is not installed. A hash does not tell whether a
+  version was good when it was pinned. Installs that build from source, such as
+  Homebrew and the pre-commit framework, use the setuptools release that is
+  current at that time.
 - **No upload token in the pipeline.** Releases go to PyPI through OIDC trusted
   publishing from a dedicated `pypi` environment, with Sigstore attestations,
   and only when the package version matches the release tag. The pipeline
@@ -390,12 +394,15 @@ archive. Credactor's release pipeline has a specific check for each of those.
   tokens default to read-only, checkouts keep no credentials, and Dependabot
   proposes updates monthly.
 - **The Action installs outside your checkout.** The GitHub Action installs
-  Credactor from the runner's temp directory with pip in isolated mode
-  (`python -I`), then runs the installed command.
+  Credactor from the runner's temp directory. Its own steps run Python in
+  isolated mode (`python -I`), so neither the current directory nor
+  `PYTHONPATH` can make them import Python files from your checkout. pip still
+  follows the `PIP_*` variables and `pip.conf` of the runner.
 
-These checks show that what is published matches the source committed at the
-release tag. They cannot make that source trustworthy or protect a build
-machine that is already compromised; the
+If the build tools are honest, these checks show that what is published matches
+the source committed at the release tag. They cannot make that source
+trustworthy, and they do not protect against a compromised build tool, build
+machine or maintainer account; the
 [Security doc](https://github.com/rxb06/credactor/blob/main/docs/security.md#supply-chain-hardening)
 has the full detail and limits.
 

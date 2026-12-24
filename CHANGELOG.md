@@ -74,6 +74,15 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   dropped before credactor imports anything. Python itself can still load a few
   modules from there first, so use the `credactor` command or
   `python -P -m credactor` in a repository you do not trust.
+- **`PYTHONPATH` in the GitHub Action.** In a workflow that sets `PYTHONPATH` to a
+  folder of the checkout, the scan could import Python files from there. The Action
+  now runs credactor in Python's isolated mode (`python -I`), which ignores
+  `PYTHONPATH`, and its install step no longer passes the variable on to builds that
+  pip starts. Older versions of the Action are affected. Outside the Action, use
+  `python -I -m credactor` when `PYTHONPATH` is set.
+- **Release artifact audit.** `scripts/audit_wheel.py` now rejects a wheel entry that
+  ZIP readers can see in different ways: a folder entry, an extra field, or a name
+  with a NUL byte.
 
 ### Added
 

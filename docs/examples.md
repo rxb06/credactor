@@ -9,9 +9,9 @@ credactor --dry-run /path/to/project
 ```
 
 Shows findings without touching files. If you installed with pip into the
-active environment, `python -P -m credactor` works too. Without `-P`, Python
-looks for modules in the current directory first, so do not leave it out inside
-a repository you do not trust.
+active environment, `python -I -m credactor` works too. Without `-I`, Python
+looks for modules in the current directory and in the folders of `PYTHONPATH`
+first, so do not leave it out inside a repository you do not trust.
 
 Gitignored files, usually including a local `.env`, are skipped when walking a
 directory. The text report lists them under "not scanned -- covered by

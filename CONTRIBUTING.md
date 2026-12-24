@@ -66,7 +66,7 @@ python scripts/audit_wheel.py
 of downloading a fresh, unpinned backend. CI and the release workflow build the
 same way.
 
-The artifact audit (`scripts/audit_wheel.py`) checks the built wheel and sdist against git HEAD. Every file that comes from the repository must match its committed copy byte for byte (sha256), every `credactor/` file must be present, nothing untracked may appear apart from the build metadata, no sdist member may escape the archive root, and the package metadata (name, version, dependencies, extras, entry point) must match `pyproject.toml`. It fails if no wheel or sdist was built. See [docs/security.md](docs/security.md#supply-chain-hardening) for details.
+The artifact audit (`scripts/audit_wheel.py`) checks the built wheel and sdist against git HEAD. Every file that comes from the repository must match its committed copy byte for byte (sha256), every `credactor/` file must be present, an untracked file is rejected unless it is named like a setuptools metadata file, no sdist member may escape the archive root, and the package name, version, dependencies and extras must match the committed source. A changed entry point is rejected. It fails if no wheel or sdist was built. See [docs/security.md](docs/security.md#supply-chain-hardening) for details.
 
 ## Code Style
 
@@ -86,7 +86,7 @@ Every PR runs:
 - **build-audit**: builds the wheel and sdist and checks both, byte for byte, against the committed source
 - **action-selftest**: runs the GitHub Action from this checkout on Linux and Windows and checks its outputs and the cases it must refuse
 
-All CI dependencies are hash-pinned via `requirements-ci.txt` (`--require-hashes`). GitHub Actions are pinned to commit SHAs.
+The build and test tools are hash-pinned via `requirements-ci.txt` (`--require-hashes`). The **action-selftest** job installs a released Credactor from PyPI by version, as a user of the Action does. GitHub Actions are pinned to commit SHAs. When you change a pin, compare the new SHA with the upstream release tag.
 
 ## Pull Request Process
 
