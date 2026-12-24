@@ -1013,7 +1013,7 @@ class TestDynamicLookupAuditTrail:
         # password = config.get("db_pass", "summer2024") — only the assignment
         # pass would catch the weak default, and it is (correctly) suppressed.
         scan_line(1, 'password = config.get("db_pass", "summer2024")', 'f.py')
-        assert any('runtime/dynamic lookup' in r.message for r in credactor_caplog.records)
+        assert any('runtime or dynamic lookup' in r.message for r in credactor_caplog.records)
 
 
 class TestTerraformLookupBoundary:

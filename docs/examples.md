@@ -104,7 +104,7 @@ credactor --fix-all /path/to/project
   Reminder: rotate / revoke any credentials that were just redacted.
   SECURITY: .bak backup files contain original credentials in PLAINTEXT.
             Use --secure-backup-dir to store backups outside the repo,
-            or --secure-delete to overwrite backups after verification.
+            or --secure-delete to wipe each backup right after its file is rewritten.
             At minimum, delete .bak files before committing.
 ======================================================================
 ```

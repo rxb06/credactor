@@ -33,7 +33,7 @@
   ],
   [
    "WARNING",
-   "1 TruffleHog finding(s) skipped: unsupported source type(s) ['Github'] \u2014 only filesystem and git sources can be ingested.",
+   "1 TruffleHog finding(s) skipped: unsupported source type(s) ['Github']. Only filesystem and git sources can be ingested.",
    1
   ]
  ],

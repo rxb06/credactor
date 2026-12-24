@@ -9,32 +9,32 @@
  "log": [
   [
    "DEBUG",
-   "<root>/app.js:1 assignment scan skipped \u2014 runtime/dynamic lookup",
+   "<root>/app.js:1 assignment scan skipped: runtime or dynamic lookup",
    1
   ],
   [
    "DEBUG",
-   "<root>/main.tf:1 assignment scan skipped \u2014 runtime/dynamic lookup",
+   "<root>/main.tf:1 assignment scan skipped: runtime or dynamic lookup",
    1
   ],
   [
    "DEBUG",
-   "<root>/main.tf:2 assignment scan skipped \u2014 runtime/dynamic lookup",
+   "<root>/main.tf:2 assignment scan skipped: runtime or dynamic lookup",
    1
   ],
   [
    "DEBUG",
-   "<root>/runtime.py:1 assignment scan skipped \u2014 runtime/dynamic lookup",
+   "<root>/runtime.py:1 assignment scan skipped: runtime or dynamic lookup",
    1
   ],
   [
    "DEBUG",
-   "<root>/runtime.py:2 assignment scan skipped \u2014 runtime/dynamic lookup",
+   "<root>/runtime.py:2 assignment scan skipped: runtime or dynamic lookup",
    1
   ],
   [
    "DEBUG",
-   "<root>/runtime.py:3 assignment scan skipped \u2014 runtime/dynamic lookup",
+   "<root>/runtime.py:3 assignment scan skipped: runtime or dynamic lookup",
    1
   ],
   [
@@ -54,7 +54,7 @@
   ],
   [
    "DEBUG",
-   "<root>/runtime.py:7 assignment scan skipped \u2014 runtime/dynamic lookup",
+   "<root>/runtime.py:7 assignment scan skipped: runtime or dynamic lookup",
    1
   ]
  ],

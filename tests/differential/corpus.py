@@ -12,9 +12,8 @@ example a password in a line) would still be flagged by a scan of this module
 alone; the repository self-scan skips it through ``.credactorignore``
 (``tests/*.py``). Snapshots store hash tokens, never the values themselves.
 
-Many cases record behaviour that a later hardening task changes on purpose.
-Their ``note`` names that task, so the snapshot diff in the fixing commit is
-expected and reviewable.
+Some cases record behaviour that may change later. Their ``note`` says so, so a
+snapshot diff in the commit that changes it is expected.
 """
 
 from __future__ import annotations

@@ -96,7 +96,7 @@ class TestAllowList:
         assert not al.is_value_suppressed('real_secret')
 
     # --- H9: value-literal suppressions must be visible (globs get no such
-    # general warning, so this is the parity fix the report asks for) ---
+    # general warning, so they get one of their own) ---
     def test_value_literal_emits_load_warning(self, tmp_dir, credactor_caplog):
         ignore_path = os.path.join(tmp_dir, '.credactorignore')
         with open(ignore_path, 'w') as f:

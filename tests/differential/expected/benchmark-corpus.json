@@ -570,17 +570,17 @@
   ],
   [
    "DEBUG",
-   "<root>/env1.py:1 assignment scan skipped \u2014 runtime/dynamic lookup",
+   "<root>/env1.py:1 assignment scan skipped: runtime or dynamic lookup",
    1
   ],
   [
    "DEBUG",
-   "<root>/env2.js:1 assignment scan skipped \u2014 runtime/dynamic lookup",
+   "<root>/env2.js:1 assignment scan skipped: runtime or dynamic lookup",
    1
   ],
   [
    "DEBUG",
-   "<root>/env3.py:1 assignment scan skipped \u2014 runtime/dynamic lookup",
+   "<root>/env3.py:1 assignment scan skipped: runtime or dynamic lookup",
    1
   ],
   [

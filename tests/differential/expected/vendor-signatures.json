@@ -152,7 +152,7 @@
  "log": [
   [
    "WARNING",
-   "--replace-with env changes string literals to function calls. Ensure environment variables are set before running the modified code.",
+   "--replace-with env changes string literals to environment lookups. Set the variables before you run the modified code.",
    1
   ]
  ],

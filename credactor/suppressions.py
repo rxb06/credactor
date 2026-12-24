@@ -1,7 +1,5 @@
 """
 Suppression mechanisms: inline comments and .credactorignore file.
-
-Addresses: #3 (inline suppression), #4 (allowlist file)
 """
 
 import fnmatch

@@ -1,8 +1,5 @@
 """
 Regex patterns, constants, and safe-value lists for credential detection.
-
-Addresses: #17 (connection strings), #18 (PEM keys), #19 (provider prefixes),
-           #20 (Vault/SOPS dynamic lookups), #21 (XML attributes)
 """
 
 from __future__ import annotations
@@ -130,7 +127,6 @@ SAFE_VALUES = {
 # ---------------------------------------------------------------------------
 # Dynamic / runtime secret-retrieval patterns
 # Lines containing these patterns fetch secrets at runtime — not hardcoded.
-# Addresses #20: added Vault and SOPS patterns.
 # ---------------------------------------------------------------------------
 DYNAMIC_LOOKUP_RE = re.compile(
     r'(?:'

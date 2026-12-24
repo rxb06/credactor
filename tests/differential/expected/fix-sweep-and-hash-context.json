@@ -63,7 +63,7 @@
   ],
   [
    "WARNING",
-   "<root>/lock.py: also cleared 1 additional copy of redacted value(s) beyond the adjudicated finding(s) (value-global sweep).",
+   "<root>/lock.py: also replaced 1 more copy of the same secret(s) in this file.",
    1
   ],
   [

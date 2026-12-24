@@ -650,7 +650,7 @@ def _create_backup_in_secure_dir(filepath: str, config: Config, data: bytes) -> 
     if _backup_dir_via_unsafe_symlink(secure_dir):
         logger.error(
             '--secure-backup-dir resolves through a symlink (possible attack): %s\n'
-            '  Refusing to proceed — backup security cannot be guaranteed.',
+            '  Refusing to proceed: the backup could end up somewhere else.',
             secure_dir,
         )
         return None
@@ -673,7 +673,7 @@ def _create_backup_in_secure_dir(filepath: str, config: Config, data: bytes) -> 
         # L10: fail-closed. The user asked for backups OUTSIDE the repo; if that
         # is impossible, do NOT redact — and nothing was ever written in-repo.
         logger.error(
-            'Could not write backup to %s: %s — refusing to proceed; skipping this file.',
+            'Could not write backup to %s: %s. Skipping this file.',
             dest_dir,
             exc,
         )
@@ -1287,8 +1287,7 @@ def _report_sweep(filepath: str, counts: _SweepCounts, config: Config) -> None:
         # ("additional", not "unreported": a second occurrence on a finding's
         # own line is also cleared here.)
         logger.warning(
-            '%s: also cleared %d additional cop%s of redacted value(s) '
-            'beyond the adjudicated finding(s) (value-global sweep).',
+            '%s: also replaced %d more cop%s of the same secret(s) in this file.',
             filepath,
             counts.cleared,
             'y' if counts.cleared == 1 else 'ies',
@@ -1384,7 +1383,6 @@ def batch_replace_in_file(
     the duplicate-copy sweep leaves them untouched.
     Returns (replaced_count, failed_count).
 
-    Addresses #1 (backup), #14 (batch), #16 (encoding-aware).
     """
     if not file_findings:
         return 0, 0
@@ -1759,7 +1757,7 @@ def _interactive_review_inner(
                 # and skipped findings' lines are preserved by construction.
                 unwritten = _run_final_sweeps()
                 print(
-                    f'\n\n  Interrupted — {replaced} replacement(s) already '
+                    f'\n\n  Interrupted: {replaced} replacement(s) already '
                     f'applied. No further changes will be made.',
                     file=out,
                 )
@@ -1810,7 +1808,7 @@ def fix_all(
     config: Config,
     allowlist: AllowList | None = None,
 ) -> int:
-    """Replace all findings without prompting (#33).
+    """Replace all findings without prompting.
 
     Returns the number of unresolved findings.
     """
@@ -1851,7 +1849,7 @@ def _fix_all_inner(
         # report that applied cleanly (and send the user regenerating it).
         logger.warning(
             '%d finding(s) in file(s) with ingested findings could not be '
-            'applied — if the tree changed since the scan, the report is '
+            'applied. If the tree changed since the scan, the report is '
             'stale: regenerate it and re-run.',
             failed_in_ingested_files,
         )
@@ -1896,7 +1894,9 @@ def _print_summary(
                 '            Use --secure-backup-dir to store backups outside the repo,', file=out
             )
             print(
-                '            or --secure-delete to overwrite backups after verification.', file=out
+                '            or --secure-delete to wipe each backup right after its file is '
+                'rewritten.',
+                file=out,
             )
             print('            At minimum, delete .bak files before committing.', file=out)
     print(f'{"=" * 70}\n', file=out)

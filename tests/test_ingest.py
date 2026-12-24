@@ -954,7 +954,7 @@ class TestIngestMissingAndInvalidPaths:
 
 
 class TestDeduplication:
-    """Tests for deduplicate_findings() — section 7 of the plan."""
+    """Tests for deduplicate_findings()."""
 
     def test_dedup_identical_findings(self):
         """Two identical findings reduce to one."""

@@ -52,12 +52,12 @@
   ],
   [
    "WARNING",
-   "--replace-with env changes string literals to function calls. Ensure environment variables are set before running the modified code.",
+   "--replace-with env changes string literals to environment lookups. Set the variables before you run the modified code.",
    1
   ],
   [
    "WARNING",
-   "1 finding(s) in file(s) with ingested findings could not be applied \u2014 if the tree changed since the scan, the report is stale: regenerate it and re-run.",
+   "1 finding(s) in file(s) with ingested findings could not be applied. If the tree changed since the scan, the report is stale: regenerate it and re-run.",
    1
   ],
   [
