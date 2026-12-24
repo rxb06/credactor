@@ -174,15 +174,19 @@ def ends_in_field(line: str, start: int, end: int) -> bool:
     return True
 
 
-def _value_end(line: str, lo: int, start: int, hi: int, fields: dict[int, int]) -> int:
+def _value_end(
+    line: str, lo: int, start: int, hi: int, fields: dict[int, int], stop: int | None = None
+) -> int:
     """Where the unquoted value at *start* ends, in the text [lo:hi] of *line*. It ends
     at a space and at a semicolon. A comma, a quote or a bracket ends it when the text
     goes on with something else, or when it closes what was opened before the value.
-    *fields* keeps the ends of the fields, which other values of the text read again."""
+    *fields* keeps the ends of the fields, which other values of the text read again.
+    With *stop*, nothing behind it is read."""
+    stop = hi if stop is None else stop
     pos = start
     outer: dict[str, bool] = {}  # whether a bracket is open in front of the value
     inner: dict[str, tuple[int, int]] = {}  # how many are open in it, up to where
-    while (m := _SIGN_RE.search(line, pos, hi)) is not None:
+    while (m := _SIGN_RE.search(line, pos, stop)) is not None:
         at, ch = m.start(), m.group()
         if ch[-1] in '{(':
             if at not in fields:
@@ -224,7 +228,7 @@ def _value_end(line: str, lo: int, start: int, hi: int, fields: dict[int, int]) 
                 return at
         elif line.count(ch, lo, start) % 2 == 1:
             return at
-    return hi
+    return stop
 
 
 # What follows the name in ${NAME:-default}, and in ${NAME:+text} and ${NAME:?message},
@@ -268,7 +272,11 @@ def iter_text_values(line: str, text: QuotedText, limit: int) -> Iterator[TextVa
             if end < 0:
                 end = _value_end(line, lo, start, hi, fields)
         else:
-            end = _value_end(line, lo, start, hi, fields)
+            # Defaults can be nested, and each of them is read: one with a further ${ in it
+            # is not longer than a field.
+            near = min(hi, start + _MAX_FIELD_LEN)
+            nested = is_default and line.find('${', start, near) >= 0
+            end = _value_end(line, lo, start, hi, fields, near if nested else hi)
         if is_default and line[end : end + 1] != '}':
             continue  # a { in the default hides where it ends
         if end > start:

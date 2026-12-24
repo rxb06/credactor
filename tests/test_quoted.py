@@ -391,6 +391,20 @@ def test_many_open_fields_stay_fast(line):
     assert time.perf_counter() - start < 4
 
 
+def test_nested_defaults_stay_fast():
+    line = 'x: "password=' + '${password:-' * 650 + '}' * 650 + '"'
+    start = time.perf_counter()
+    for _ in range(10):
+        scan_line(1, line, 'a.yml')
+    assert time.perf_counter() - start < 3
+
+
+def test_long_default_is_found():
+    value = 'aB3dE5gH7k' * 90
+    found = scan_line(1, f'x: "run ${{DB_PASSWORD:-{value}}} now"', 'a.yml')
+    assert [f['full_value'] for f in found] == [value]
+
+
 def test_block_search_stays_fast_in_a_file_of_encoded_data():
     text = 'a' * 2_000_000 + '"""'
     start = time.perf_counter()
