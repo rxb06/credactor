@@ -32,7 +32,7 @@ from credactor.redactor import (
     interactive_review,
 )
 from credactor.report import print_report
-from credactor.scanner import scan_file, scan_line
+from credactor.scanner import scan_file, scan_line, scan_lines
 from credactor.suppressions import AllowList
 from credactor.utils import preview
 from credactor.walker import walk_and_scan
@@ -6597,6 +6597,28 @@ class TestUrlFixesStayQuick:
         print_report(findings, os.path.dirname(path), stream=io.StringIO(), no_color=True)
         batch_replace_in_file(path, findings, config)
         assert time.perf_counter() - started < 10
+
+
+class TestManyBlocksOnOneLine:
+    """Every block that opens on a line used to copy the line up to that place."""
+
+    @pytest.mark.parametrize('name', ['a.py', 'a.js'])
+    @pytest.mark.parametrize('part', ['`', 'a`', '"` " ', "'''", '"""'])
+    def test_time_grows_with_the_length(self, make_file, name, part):
+        path = make_file(name, part * (320_000 // len(part)) + '\n')
+        started = time.perf_counter()
+        assert scan_file(path, config=Config()) == []
+        # 0.1 to 0.5 seconds, and 2 to 15 before.
+        assert time.perf_counter() - started < 3
+
+    @pytest.mark.parametrize('key', ['commit=', 'api_key='])
+    def test_key_of_a_value_far_along_the_line(self, key):
+        value = random.Random(8).randbytes(20).hex()
+        line = '`a` ' * 2_000 + f'`{key}{value}`\n'
+        found = scan_lines('a.js', ['x\n', line], config=Config())
+        assert [(f['line'], f['full_value']) for f in found] == (
+            [] if key == 'commit=' else [(2, value)]
+        )
 
 
 def _pem(kind, size, seed=3):

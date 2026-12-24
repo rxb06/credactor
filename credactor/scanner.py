@@ -25,6 +25,7 @@ from .patterns import (
     _CONN_STRING_RE,
     _CONN_USERINFO_RE,
     _HEURISTIC_VALUE_LABELS,
+    _KEY_WINDOW,
     _KEYWORD_GATE,
     _PEM_KEY_RE,
     _PORT_AND_QUERY_RE,
@@ -2781,10 +2782,26 @@ def _subtract_spans(start: int, end: int, spans: list[tuple[int, int]]) -> list[
     return residuals
 
 
+class _Prefix(NamedTuple):
+    """The text between the start of a line and a block that opens on it. A copy of
+    it for every block takes quadratic time when many blocks open on one line."""
+
+    text: str
+    start: int
+    end: int
+
+    def near(self) -> str:
+        """Its last part, longer than ``_hash_keyed`` looks back."""
+        return self.text[max(self.start, self.end - 2 * _KEY_WINDOW) : self.end]
+
+    def whole(self) -> str:
+        return self.text[self.start : self.end]
+
+
 def _block_value_copies(
     block: str,
     block_lineno: int,
-    prefix: str,
+    prefix: _Prefix,
     val: str,
     skip_spans: list[tuple[int, int]] | None = None,
 ) -> list[tuple[int, bool, str]]:
@@ -2803,11 +2820,11 @@ def _block_value_copies(
         nl = block.rfind('\n', 0, pos)
         end = block.find('\n', pos)
         text = block[nl + 1 : len(block) if end < 0 else end]
-        if nl < 0:
-            text = prefix + text
-        col = pos - nl - 1 + (len(prefix) if nl < 0 else 0)
+        near = prefix.near() if nl < 0 else ''
         lineno = block_lineno + block.count('\n', 0, pos)
-        hashed = _hash_keyed(text, col) and not _known_format(val, text)
+        hashed = _hash_keyed(near + text, len(near) + pos - nl - 1) and not _known_format(
+            val, prefix.whole() + text if nl < 0 else text
+        )
         # The opening line is not kept: it can be long, with many values on it.
         copies.append((lineno, hashed, '' if nl < 0 else text))
         pos = block.find(val, pos + len(val))
@@ -2867,7 +2884,7 @@ def _multiline_placeholder_conn_parts(
     *,
     block: str,
     block_lineno: int,
-    prefix: str,
+    prefix: _Prefix,
     vp_label: str,
     vp_severity: str,
     filepath: str,
@@ -2922,7 +2939,7 @@ def _emit_residual_heuristic_matches(
     vendor_spans: list[tuple[int, int]],
     *,
     block_lineno: int,
-    prefix: str,
+    prefix: _Prefix,
     filepath: str,
     allowlist: AllowList | None,
     min_len: int,
@@ -2988,7 +3005,7 @@ def _scan_block_patterns(
     block: str,
     *,
     block_lineno: int,
-    prefix: str,
+    prefix: _Prefix,
     filepath: str,
     config: Config | None,
     allowlist: AllowList | None,
@@ -3553,8 +3570,10 @@ def _scan_multiline_strings(
         warned_openings: set[int] = set()
         cur_pos = 0
         cur_lineno = 1 + line_offset
+        line_start = 0
         for idx, end_idx in spans:
             cur_lineno += full_text.count('\n', cur_pos, idx)
+            line_start = max(line_start, full_text.rfind('\n', cur_pos, idx) + 1)
             cur_pos = idx
             block_lineno = cur_lineno
             block = full_text[idx + len(open_delim) : end_idx]
@@ -3572,8 +3591,7 @@ def _scan_multiline_strings(
                 cut = _BLOCK_CUT_RE.search(block, _MAX_BLOCK_SIZE, _MAX_BLOCK_SIZE + 4096)
                 block = block[: cut.start() if cut else _MAX_BLOCK_SIZE]
 
-            body_start = idx + len(open_delim)
-            prefix = full_text[full_text.rfind('\n', 0, body_start) + 1 : body_start]
+            prefix = _Prefix(full_text, line_start, idx + len(open_delim))
             _scan_block_patterns(
                 block,
                 block_lineno=block_lineno,

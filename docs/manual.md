@@ -1697,9 +1697,9 @@ detail; these are the behaviours most likely to surprise.)
   such as long runs of backticks, `postgres://` or `password: `, scan much slower
   than ordinary text. Measured on one Mac: prose 8 MB/s, Python source 2 to 3
   MB/s, repeated `postgres://` or `password: ` about 1 MB/s, lines of 3,000
-  backticks 0.4 MB/s. A single very long line of backticks or quotes is much
-  slower, and the time grows about fourfold when the line doubles: 0.4 MB of
-  backticks took 12 seconds and 0.8 MB took 49. There is no progress output.
+  backticks 0.4 MB/s. The time grows with the length of a line, not with its
+  square: one line of 0.4 MB of backticks took 0.5 seconds, 0.8 MB took 1.1 and
+  1.6 MB took 2.3. There is no progress output.
   Exclude such files with `skip_files` or `skip_dirs`, and bound CI gates with a
   job timeout.
 - **Lines are matched up to 4096 characters.** A token that starts by column

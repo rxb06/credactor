@@ -27,7 +27,7 @@ Credactor is a **developer-side tool** that finds hardcoded credentials in sourc
 
 | Component | Trust Level | Notes |
 |-----------|-------------|-------|
-| Source files being scanned | Untrusted | May contain adversarial content; regex patterns are hardened against ReDoS. One very long line of backticks or triple quotes still scans in time that grows with the square of its length (320,000 backticks took 8 seconds), so bound CI jobs with a timeout |
+| Source files being scanned | Untrusted | May contain adversarial content; regex patterns are hardened against ReDoS. One very long line of backticks or triple quotes scans in time that grows with its length (320,000 backticks took 0.4 seconds), but such text is still slower than ordinary source, so bound CI jobs with a timeout |
 | `.credactor.toml` config | Semi-trusted | Can adjust thresholds and safe-values; traversal limited to 5 parent dirs; an implicitly-discovered config outside the project root is refused (an explicit `--config` outside the root is honored, with a warning, only in non-CI) |
 | `.credactorignore` | Semi-trusted | Can suppress findings for specific files, lines, or values |
 | Inline `credactor:ignore` markers | Semi-trusted | Written in the scanned files themselves; suppress Credactor's own finding on their line. Findings from an ingested report are filtered by `.credactorignore` only |

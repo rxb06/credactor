@@ -313,6 +313,9 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   key is gone. Interactive review asks once for both. If another secret stands on the
   same line, the finding stays unresolved and a message says to run again, since the
   scan reports only the key there.
+  minutes. All tested ones of 64 KB now take under half a second. One line of
+  many backticks or triple quotes took time that grew with the square of its
+  length: 0.4 MB of backticks took 15 seconds and now takes half a second.
 
 ## [2.7.5] - 2026-10-22
 
