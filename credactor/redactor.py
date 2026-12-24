@@ -581,9 +581,88 @@ def _backup_dir_via_unsafe_symlink(path_str: str) -> bool:
     return os.path.realpath(path_str) != expected
 
 
-def _create_backup(filepath: str, config: Config, data: bytes) -> str | None:
+# A handle on a directory still reaches it after its path was moved or replaced.
+_HAS_DIR_FD = {os.open, os.stat, os.unlink, os.rename, os.chmod} <= os.supports_dir_fd
+
+
+def _open_dir(path: str) -> int | None:
+    """Open a handle on the directory *path*. None on Windows, which has no
+    such handles, and for a directory that cannot be read."""
+    if not _HAS_DIR_FD:
+        return None
+    try:
+        return os.open(path, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    except OSError:
+        return None
+
+
+class _OwnFile(NamedTuple):
+    """A temp file or backup that this run made. Only the file with this
+    device and inode is ever overwritten or removed, whatever the path names
+    by then. *dir_fd* is a handle on its directory, or None."""
+
+    path: str
+    file_id: tuple[int, int]
+    dir_fd: int | None
+
+
+def _file_id(st: os.stat_result) -> tuple[int, int]:
+    return (st.st_dev, st.st_ino)
+
+
+def _names_own(own: _OwnFile, name: str, dir_fd: int | None) -> bool:
+    """Whether *name* is *own* itself, not a link to it or another file."""
+    try:
+        return _file_id(os.stat(name, dir_fd=dir_fd, follow_symlinks=False)) == own.file_id
+    except OSError:
+        return False
+
+
+def _write_temp(dir_name: str, suffix: str, data: bytes, dir_fd: int | None) -> _OwnFile:
+    """Write *data* to a new 0600 file in *dir_name*. With *dir_fd*, the file
+    must be in that directory before anything is written to it, so the content
+    never goes to a directory put in its place. Raises OSError on failure."""
+    fd, path = tempfile.mkstemp(dir=dir_name, suffix=suffix)
+    own = _OwnFile(path, (0, 0), dir_fd)
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            own = own._replace(file_id=_file_id(os.fstat(fh.fileno())))
+            if dir_fd is not None and not _names_own(own, os.path.basename(path), dir_fd):
+                raise OSError('its directory was moved or replaced during the run')
+            fh.write(data)
+            fh.flush()
+            # Again, since FAT has no inode number for a file while it is empty.
+            own = own._replace(file_id=_file_id(os.fstat(fh.fileno())))
+    except BaseException:
+        _remove_own(own)
+        raise
+    return own
+
+
+def _write_backup(dest: str, data: bytes, dir_fd: int | None, *, wipe: bool) -> _OwnFile:
+    """Write *data* as *dest*, atomically. Raises OSError on failure."""
+    own = _write_temp(os.path.dirname(dest) or '.', '.credactor.bak', data, dir_fd)
+    try:
+        if dir_fd is None:
+            os.replace(own.path, dest)
+        else:
+            os.replace(
+                os.path.basename(own.path),
+                os.path.basename(dest),
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+            )
+    except OSError:
+        _remove_own(own, wipe=wipe)
+        raise
+    return own._replace(path=dest)
+
+
+def _create_backup(
+    filepath: str, config: Config, data: bytes, dir_fd: int | None = None
+) -> _OwnFile | None:
     """Write *data*, the bytes the rewrite read, as the file's .bak. Returns
-    the backup path or None on failure.
+    the backup or None on failure. *dir_fd* is a handle on the file's directory.
 
     SR-23: the backup goes into a fresh mkstemp file, created 0600, and nothing
     copies the source's mode over it, so a readable or setuid source never
@@ -601,19 +680,10 @@ def _create_backup(filepath: str, config: Config, data: bytes) -> str | None:
 
     # Atomic backup via mkstemp (O_CREAT|O_EXCL prevents symlink race);
     # prior approach used islink() + copy2() with a TOCTOU gap.
-    dir_name = os.path.dirname(filepath) or '.'
-    tmp_bak: str | None = None
     try:
-        fd, tmp_bak = tempfile.mkstemp(dir=dir_name, suffix='.credactor.bak')
-        with os.fdopen(fd, 'wb') as fh:
-            fh.write(data)
-        os.replace(tmp_bak, bak)
-        tmp_bak = None  # rename succeeded
+        own = _write_backup(bak, data, dir_fd, wipe=config.secure_delete)
     except OSError as exc:
         logger.warning('Could not create backup %s: %s', bak, exc)
-        if tmp_bak is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_bak)
         return None
 
     if not config.backup_warn_shown and not config.secure_delete:
@@ -623,10 +693,10 @@ def _create_backup(filepath: str, config: Config, data: bytes) -> str | None:
             'outside repo, or --no-backup to skip.',
         )
         config.backup_warn_shown = True
-    return bak
+    return own
 
 
-def _create_backup_in_secure_dir(filepath: str, config: Config, data: bytes) -> str | None:
+def _create_backup_in_secure_dir(filepath: str, config: Config, data: bytes) -> _OwnFile | None:
     """Create the .bak DIRECTLY inside ``config.secure_backup_dir``.
 
     A plaintext copy never lands beside the original at any instant — this
@@ -657,15 +727,9 @@ def _create_backup_in_secure_dir(filepath: str, config: Config, data: bytes) -> 
     # which is the intended behaviour).
     digest = hashlib.sha256(os.path.abspath(filepath).encode('utf-8')).hexdigest()[:12]
     dest = str(dest_dir / f'{Path(filepath).name}.{digest}.bak')
-    tmp: str | None = None
     try:
         _prepare_backup_dir(dest_dir, config)
-        fd, tmp = tempfile.mkstemp(dir=str(dest_dir), suffix='.credactor.bak')
-        with os.fdopen(fd, 'wb') as fh:
-            fh.write(data)
-        os.replace(tmp, dest)
-        tmp = None  # rename succeeded
-        return dest
+        return _write_backup(dest, data, None, wipe=config.secure_delete)
     except OSError as exc:
         # L10: fail-closed. The user asked for backups OUTSIDE the repo; if that
         # is impossible, do NOT redact — and nothing was ever written in-repo.
@@ -674,9 +738,6 @@ def _create_backup_in_secure_dir(filepath: str, config: Config, data: bytes) -> 
             dest_dir,
             exc,
         )
-        if tmp is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
         return None
 
 
@@ -703,17 +764,52 @@ def _prepare_backup_dir(dest_dir: Path, config: Config) -> None:
         config.backup_dir_warn_shown = True
 
 
-def _secure_delete(filepath: str) -> None:
-    """Overwrite file with random bytes before unlinking."""
+def _remove_own(own: _OwnFile, *, wipe: bool = False) -> bool:
+    """Remove *own*, overwriting it with random bytes first when *wipe* is set.
+    Returns False, after a warning, when it could not be removed. Another file
+    that has its name by now is left alone."""
+    wiped = False
     try:
-        size = os.path.getsize(filepath)
-        with open(filepath, 'wb') as fh:
-            fh.write(os.urandom(size))
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.unlink(filepath)
+        name, dir_fd = os.path.basename(own.path), own.dir_fd
+        if dir_fd is None or not _names_own(own, name, dir_fd):
+            name, dir_fd = own.path, None
+            if not _names_own(own, name, dir_fd):
+                raise OSError('it is no longer where it was written')
+        if wipe:
+            _overwrite(own, name, dir_fd)
+            wiped = True
+        os.unlink(name, dir_fd=dir_fd)
+        return True
     except OSError as exc:
-        logger.warning('Secure delete failed for %s: %s', filepath, exc)
+        if wiped:
+            logger.warning(
+                '%s was overwritten with random bytes but could not be removed: %s. '
+                'Delete it by hand.',
+                own.path,
+                exc,
+            )
+        else:
+            logger.warning(
+                '%s could not be removed: %s. It may still hold secrets in plaintext, '
+                'there or in the place its directory was moved to. Find it and delete '
+                'it by hand.',
+                own.path,
+                exc,
+            )
+        return False
+
+
+def _overwrite(own: _OwnFile, name: str, dir_fd: int | None) -> None:
+    """Overwrite *own* in place with random bytes. Raises OSError when *name*
+    turns out to be another file once it is open."""
+    flags = os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+    with os.fdopen(os.open(name, flags, dir_fd=dir_fd), 'wb') as fh:
+        st = os.fstat(fh.fileno())
+        if _file_id(st) != own.file_id:
+            raise OSError('it was replaced by another file')
+        fh.write(os.urandom(st.st_size))
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 # ---------------------------------------------------------------------------
@@ -723,30 +819,27 @@ def _write_atomic(
     filepath: str,
     data: bytes,
     guard: Callable[[], bool] | None = None,
+    dir_fd: int | None = None,
 ) -> bool:
     """Write *data* via a temp file + ``os.replace`` so a mid-write crash
     leaves the original intact. *guard*, when given, runs once the temp file
     is complete and just before the rename; if it returns False the temp
-    file is removed and nothing is published. Returns False (after logging a
-    write error) on failure."""
-    dir_name = os.path.dirname(filepath) or '.'
-    tmp_path: str | None = None
+    file is removed and nothing is published. *dir_fd* is a handle on the
+    file's directory. Returns False (after logging a write error) on failure."""
+    tmp: _OwnFile | None = None
     try:
-        fd, tmp_path = tempfile.mkstemp(dir=dir_name, suffix='.credactor.tmp')
-        with os.fdopen(fd, 'wb') as fh:
-            fh.write(data)
+        tmp = _write_temp(os.path.dirname(filepath) or '.', '.credactor.tmp', data, dir_fd)
         if guard is not None and not guard():
             return False
-        os.replace(tmp_path, filepath)
-        tmp_path = None  # rename succeeded — nothing to clean up
+        os.replace(tmp.path, filepath)
+        tmp = None  # rename succeeded, nothing to clean up
         return True
     except OSError as exc:
         logger.error('Cannot write %s: %s', filepath, exc)
         return False
     finally:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+        if tmp is not None:
+            _remove_own(tmp)
 
 
 def _rewrite_file(
@@ -777,7 +870,9 @@ def _rewrite_file(
     With *root*, the path must also still reach a file inside it through real
     directories only (SR-20), checked just before the backup and again just
     before the rename, so a directory on the path swapped for a symlink cannot
-    send the backup or the write outside the scan root.
+    send the backup or the write outside the scan root. A handle on the
+    directory, opened before the first check, is used to remove the backup and
+    the temp file, which a path no longer finds once the directory was moved.
 
     Returns 'written', 'unchanged', or 'failed' when the file was refused or
     could not be read, backed up or written (each logged).
@@ -827,6 +922,7 @@ def _rewrite_file(
     except OSError:
         pass
 
+    dir_fd: int | None = None
     try:
         try:
             with open(filepath, 'rb') as fh:
@@ -861,46 +957,48 @@ def _rewrite_file(
         def still_safe() -> bool:
             return _still_safe_to_write(filepath, root, seen)
 
+        dir_fd = _open_dir(os.path.dirname(filepath) or '.')
         if not still_safe():
             return 'failed'
 
         # #1: back up before writing, from the bytes that were read.
-        bak: str | None = None
+        bak: _OwnFile | None = None
         if backup and not config.no_backup:
-            bak = _create_backup(filepath, config, data)
+            bak = _create_backup(filepath, config, data, dir_fd)
             if bak is None:
                 logger.error('Backup failed for %s; skipping replacements.', filepath)
                 return 'failed'
 
-        if not _write_atomic(filepath, new_data, guard=still_safe):
-            if bak:
+        if not _write_atomic(filepath, new_data, guard=still_safe, dir_fd=dir_fd):
+            if bak is not None:
                 _discard_backup(bak, config)
             return 'failed'
 
         # Restore original file permissions
         if orig_mode is not None:
+            # Through the handle, so the mode never goes to a file of the same
+            # name in a directory swapped in after the rename.
+            target = filepath if dir_fd is None else os.path.basename(filepath)
             with contextlib.suppress(OSError):
-                os.chmod(filepath, orig_mode)
+                os.chmod(target, orig_mode, dir_fd=dir_fd)
 
-        if bak and config.secure_delete:
-            _secure_delete(bak)
+        if bak is not None and config.secure_delete:
+            _remove_own(bak, wipe=True)
 
         return 'written'
     finally:
         if lock_fh is not None:
             lock_fh.close()
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
-def _discard_backup(bak: str, config: Config) -> None:
+def _discard_backup(bak: _OwnFile, config: Config) -> None:
     """Remove the backup made for a file that was then not written. The file
     is unchanged, so the backup has nothing to undo, and it holds the secret
     in plaintext: wiped first under --secure-delete."""
-    if config.secure_delete:
-        _secure_delete(bak)
-    else:
-        with contextlib.suppress(OSError):
-            os.unlink(bak)
-    logger.info('%s: removed, since the file it backs up was not rewritten.', bak)
+    if _remove_own(bak, wipe=config.secure_delete):
+        logger.info('%s: removed, since the file it backs up was not rewritten.', bak.path)
 
 
 def _identity(st: os.stat_result) -> tuple[int, int, int, int]:

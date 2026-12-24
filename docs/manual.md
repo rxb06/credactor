@@ -561,9 +561,12 @@ it. Verified behaviour:
   inode, hard links and extended attributes. A backup holds exactly the bytes
   Credactor read and edited and is created with mode `0600` whatever the
   original's mode (no setuid bit is carried over). It is removed again if the
-  file changed meanwhile and is not rewritten. It can stay when the run is
-  interrupted with Ctrl-C, or when the file's directory was moved or became
-  read-only during the run. A new `--secure-backup-dir`
+  file changed meanwhile and is not rewritten, on Linux and macOS also when the
+  file's directory was moved or replaced during the run. It can stay when the run is
+  interrupted with Ctrl-C, or when the directory became read-only during the run. If
+  it could not be removed, a `[WARN]` names it (`… could not be removed`). Credactor
+  removes only the backup it made itself, never another file that has taken its
+  name. A new `--secure-backup-dir`
   is created `0700`, and an existing one that is open to other users gets a
   warning. Delete strays before committing.
 - **No other process should edit the files during a write run.** Just before a
@@ -622,10 +625,13 @@ that at `.gitignore:39,42`), or use `--secure-delete` /
 ### What `--secure-delete` does
 
 On a successful redaction the `.bak` is overwritten with `os.urandom()` bytes,
-`fsync`'d, then unlinked (`_secure_delete` in `redactor.py`). Verified: no `.bak`
+`fsync`'d, then unlinked (`_remove_own` in `redactor.py`). Verified: no `.bak`
 remains afterwards. If the rewrite fails, the backup is wiped too and the file
-keeps its content. If the file's directory was moved during the run, the plaintext
-`.bak` stays in it, with a `[WARN] Secure delete failed`. If the run is
+keeps its content. On Linux and macOS this also works when the file's directory was
+moved during the run. Where the backup cannot be found again, a `[WARN]` says that it
+`may still hold secrets in plaintext`: look for it in the moved directory. If the
+directory became read-only, the `.bak` is overwritten but stays, with a `[WARN]`. If
+another file has the backup's name by then, that file is left alone. If the run is
 interrupted with Ctrl-C between the backup and the rewrite, the plaintext `.bak`
 stays, so check for one after an interrupted run. A single-pass overwrite is
 **not** a forensic guarantee on copy-on-write / SSD / journaling filesystems.
@@ -635,7 +641,7 @@ stays, so check for one after an interrupted run. A single-pass overwrite is
 - **Atomic writes:** both the backup and the rewrite go through a temp file then
   `os.replace`, so a crash leaves the original intact (`_write_atomic` and
   `_create_backup` in `redactor.py`). The temp file is removed after a write
-  error. Ctrl-C or a kill during the backup step can leave a
+  error, or named in a `[WARN]` if that fails. Ctrl-C or a kill during the backup step can leave a
   `tmp*.credactor.bak` that holds the plaintext, in the backup directory if one
   is set. A kill during the rewrite can leave a `tmp*.credactor.tmp` with the
   redacted text. Delete them.

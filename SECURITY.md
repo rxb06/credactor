@@ -66,7 +66,7 @@ For the full security model, trust boundaries, hardening measures, and known lim
 
 ## Defensive measures by ID
 
-This table lists each hardening measure by ID, with a one-line summary and the function or constant that holds it. The SEC IDs are the ones used in [docs/security.md](docs/security.md), except SEC-40b and SEC-40c, which are listed only here. The changelog uses some of them. These IDs used to appear as comment prefixes in the source; most have been removed, and this table is now the record of why each of those defences exists. Hardening added later (SEC-41 to SEC-68 in 2.7.5) and items that never had an inline marker, such as SEC-08 and SEC-21, are documented only in [docs/security.md](docs/security.md), which is the full list.
+This table lists each hardening measure by ID, with a one-line summary and the function or constant that holds it. The SEC IDs are the ones used in [docs/security.md](docs/security.md), except SEC-40b and SEC-40c, which are listed only here. The changelog uses some of them. These IDs used to appear as comment prefixes in the source; most have been removed, and this table is now the record of why each of those defences exists. Hardening added later (SEC-41 to SEC-68 in 2.7.5, SEC-69 in 2.8.0) and items that never had an inline marker, such as SEC-08 and SEC-21, are documented only in [docs/security.md](docs/security.md), which is the full list.
 
 Where a defence guards an invariant that is not obvious from the code, the source keeps an explanatory comment next to it.
 
@@ -82,7 +82,7 @@ If an ID has multiple sites, the first is the primary defence; the rest are prop
 
 | ID | Summary | Primary site(s) |
 |----|---------|-----------------|
-| SEC-01 | Plaintext-backup residue mitigation: optional secure-delete + `--secure-backup-dir` move backups out of repo | `redactor.py` (`_create_backup_in_secure_dir`, `_prepare_backup_dir`, `_secure_delete`) |
+| SEC-01 | Plaintext-backup residue mitigation: optional secure-delete + `--secure-backup-dir` move backups out of repo | `redactor.py` (`_create_backup_in_secure_dir`, `_prepare_backup_dir`, `_remove_own`) |
 | SEC-02 | `.credactor.toml` trust boundary: load only from project root (`.git` ancestor) | `config.py` (`_find_project_root`, `load_config_file`) |
 | SEC-03 | Surface config-file read failures instead of silently ignoring | `config.py` (`_parse_toml`) |
 | SEC-04 | Resolve path before passing to subprocess (`git diff`, `git log`) | `walker.py` (`scan_staged_files`, `scan_git_history`) |

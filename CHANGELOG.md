@@ -271,6 +271,13 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   moved the original to `.env.bak.bak`. The secrets in a file whose name ends in
   `.bak` are still reported, but the file is never changed: `--fix-all` warns,
   counts them as failed and exits 1, and interactive review does not ask.
+- **Backups in a directory that was moved during the run.** When the directory of a
+  file was moved, replaced by a symlink or made read-only between the backup and the
+  rewrite, the plaintext `.bak` stayed there and `--verbose` said it was removed. With
+  a symlink, a `.bak` of the same name in the link's target was deleted, even outside
+  the scan target. Only the file that this run made is now overwritten or removed. On
+  Linux and macOS it is also found in the moved directory. A `[WARN]` names a backup or
+  temp file that could not be removed.
 
 ## [2.7.5] - 2026-10-22
 

@@ -7042,3 +7042,183 @@ class TestBackupsAreNotRewritten:
     def test_name_that_only_holds_bak_is_rewritten(self, make_file):
         path = make_file('.env.bakery', f'DB_PASSWORD={_PW}\n')
         assert batch_replace_in_file(path, [_mk_finding(path, _PW)], Config()) == (1, 0)
+
+
+class TestOnlyOwnFilesAreRemoved:
+    """A backup or temp file is found again by its device and inode, through a
+    handle on its directory where the platform has one. A directory moved or
+    swapped during the run must not leave the plaintext behind unnoticed, or
+    make credactor remove another file of the same name."""
+
+    _TEXT = f'k = "{_AWS_KEY}"\n'
+
+    def _tree(self, tmp_path):
+        sub = tmp_path / 'root' / 'sub'
+        sub.mkdir(parents=True)
+        (sub / 'a.py').write_text(self._TEXT, encoding='utf-8')
+        outside = tmp_path / 'outside'
+        outside.mkdir()
+        (outside / 'a.py').write_text('x = 1\n', encoding='utf-8')
+        (outside / 'a.py.bak').write_text('not ours\n', encoding='utf-8')
+        return sub, outside
+
+    def _run(self, sub, **options):
+        path = str(sub / 'a.py')
+        return batch_replace_in_file(
+            path, [_mk_finding(path, _AWS_KEY)], Config(**options), root=str(sub.parent)
+        )
+
+    def _after(self, monkeypatch, name, action):
+        """Run *action* once redactor.*name* has returned."""
+        import credactor.redactor as redactor
+
+        real = getattr(redactor, name)
+
+        def wrapper(*args, **kwargs):
+            result = real(*args, **kwargs)
+            action()
+            return result
+
+        monkeypatch.setattr(redactor, name, wrapper)
+
+    def _outside_is_untouched(self, outside):
+        assert {p.name: p.read_text(encoding='utf-8') for p in outside.iterdir()} == {
+            'a.py': 'x = 1\n',
+            'a.py.bak': 'not ours\n',
+        }
+
+    @pytest.mark.parametrize('handle', [True, False])
+    @pytest.mark.parametrize('secure_delete', [False, True])
+    @pytest.mark.parametrize('swap', [False, True])
+    def test_directory_moved_after_the_backup(
+        self, tmp_path, monkeypatch, credactor_caplog, handle, secure_delete, swap
+    ):
+        import credactor.redactor as redactor
+
+        if handle and not redactor._HAS_DIR_FD:
+            pytest.skip('no directory handles here')
+        monkeypatch.setattr(redactor, '_HAS_DIR_FD', handle)
+        credactor_caplog.set_level('INFO', logger='credactor')
+        sub, outside = self._tree(tmp_path)
+        away = tmp_path / 'away'
+
+        def move():
+            os.rename(sub, away)
+            if swap:
+                _link_dir_or_skip(sub, outside)
+
+        self._after(monkeypatch, '_create_backup', move)
+        assert self._run(sub, secure_delete=secure_delete) == (0, 1)
+        self._outside_is_untouched(outside)
+        assert (away / 'a.py').read_text(encoding='utf-8') == self._TEXT
+        messages = [r.getMessage() for r in credactor_caplog.records if r.levelname != 'ERROR']
+        claimed = any('a.py.bak: removed' in m for m in messages)
+        warned = any('a.py.bak could not be removed' in m for m in messages)
+        assert sorted(p.name for p in away.iterdir()) == ['a.py'] + ['a.py.bak'] * (not handle)
+        assert (claimed, warned) == (handle, not handle)
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX permission bits')
+    @pytest.mark.parametrize('secure_delete', [False, True])
+    def test_directory_made_read_only_after_the_backup(
+        self, tmp_path, monkeypatch, credactor_caplog, secure_delete
+    ):
+        if os.geteuid() == 0:
+            pytest.skip('root ignores permission bits')
+        credactor_caplog.set_level('INFO', logger='credactor')
+        sub, _ = self._tree(tmp_path)
+        self._after(monkeypatch, '_create_backup', lambda: os.chmod(sub, 0o500))
+        try:
+            assert self._run(sub, secure_delete=secure_delete) == (0, 1)
+        finally:
+            os.chmod(sub, 0o700)
+        left = (sub / 'a.py.bak').read_bytes()
+        assert (left == self._TEXT.encode()) == (not secure_delete)
+        assert len(left) == len(self._TEXT)
+        messages = [r.getMessage() for r in credactor_caplog.records]
+        assert not any('bak: removed' in m for m in messages)
+        said = 'overwritten with random bytes' if secure_delete else 'still hold secrets'
+        assert any(said in m and 'could not be removed' in m for m in messages)
+
+    @pytest.mark.parametrize('backup_dir', [None, 'backups'])
+    @pytest.mark.parametrize('link', [False, True])
+    def test_wipe_after_the_write_leaves_another_file_alone(
+        self, tmp_path, monkeypatch, credactor_caplog, link, backup_dir
+    ):
+        sub, outside = self._tree(tmp_path)
+        where = tmp_path / backup_dir if backup_dir else sub
+
+        def replace_backup():
+            (bak,) = where.glob('*.bak')
+            os.rename(bak, tmp_path / 'taken')
+            if link:
+                try:
+                    os.symlink(outside / 'a.py.bak', bak)
+                except (OSError, NotImplementedError):
+                    pytest.skip('symlinks not supported')
+            else:
+                bak.write_text('not ours\n', encoding='utf-8')
+
+        self._after(monkeypatch, '_write_atomic', replace_backup)
+        options = {'secure_backup_dir': str(where)} if backup_dir else {}
+        assert self._run(sub, secure_delete=True, **options) == (1, 0)
+        self._outside_is_untouched(outside)
+        (bak,) = where.glob('*.bak')
+        assert bak.read_text(encoding='utf-8') == 'not ours\n'
+        assert any('could not be removed' in r.getMessage() for r in credactor_caplog.records)
+
+    @pytest.mark.parametrize('suffix', ['.credactor.bak', '.credactor.tmp'])
+    @pytest.mark.parametrize('before', [True, False])
+    def test_directory_swapped_around_a_temp_file(self, tmp_path, monkeypatch, suffix, before):
+        import credactor.redactor as redactor
+
+        if not redactor._HAS_DIR_FD:
+            pytest.skip('no directory handles here')
+        sub, outside = self._tree(tmp_path)
+        away = tmp_path / 'away'
+        real_mkstemp = tempfile.mkstemp
+
+        def swap():
+            os.rename(sub, away)
+            _link_dir_or_skip(sub, outside)
+
+        def mkstemp_and_swap(*args, **kwargs):
+            if kwargs['suffix'] == suffix and before:
+                swap()
+            result = real_mkstemp(*args, **kwargs)
+            if kwargs['suffix'] == suffix and not before:
+                swap()
+            return result
+
+        monkeypatch.setattr(redactor.tempfile, 'mkstemp', mkstemp_and_swap)
+        assert self._run(sub) == (0, 1)
+        self._outside_is_untouched(outside)
+        assert [p.name for p in away.iterdir()] == ['a.py']
+        assert (away / 'a.py').read_text(encoding='utf-8') == self._TEXT
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX permission bits')
+    def test_mode_is_not_given_to_a_file_outside(self, tmp_path, monkeypatch):
+        import credactor.redactor as redactor
+
+        if not redactor._HAS_DIR_FD:
+            pytest.skip('no directory handles here')
+        sub, outside = self._tree(tmp_path)
+        away = tmp_path / 'away'
+        os.chmod(sub / 'a.py', 0o755)
+        os.chmod(outside / 'a.py', 0o600)
+
+        def swap():
+            os.rename(sub, away)
+            _link_dir_or_skip(sub, outside)
+
+        self._after(monkeypatch, '_write_atomic', swap)
+        assert self._run(sub) == (1, 0)
+        assert (outside / 'a.py').stat().st_mode & 0o777 == 0o600
+        assert (away / 'a.py').stat().st_mode & 0o777 == 0o755
+
+    def test_no_handle_is_left_open(self, tmp_path):
+        if not os.path.isdir('/dev/fd'):
+            pytest.skip('no /dev/fd')
+        sub, _ = self._tree(tmp_path)
+        before = len(os.listdir('/dev/fd'))
+        assert self._run(sub) == (1, 0)
+        assert len(os.listdir('/dev/fd')) == before
