@@ -18,7 +18,7 @@ from ._log import configure as _configure_log
 from ._log import defer_stderr, flush_stderr, logger, set_masker
 from .config import Config, ConfigError, apply_config_file, load_config_file
 from .masking import MASK_MAX_KEEP, MASK_TIERS
-from .redactor import fix_all, interactive_review
+from .redactor import fix_all, interactive_review, is_backup
 from .report import json_report, print_gitignore_skipped, print_report, sarif_report
 from .scanner import scan_file
 from .suppressions import AllowList
@@ -724,9 +724,10 @@ def _handle_fix_all(
     # With -f json/sarif or redirected stdout the report on stdout must stay
     # clean, so interactive prompts go to stderr instead.
     out = _prompt_stream(config)
-    by_file = group_by_file(findings)
+    planned = [f for f in findings if not is_backup(f['file'])]
+    by_file = group_by_file(planned)
     print(
-        f'\n  --fix-all will modify {len(by_file)} file(s) with {len(findings)} replacement(s).',
+        f'\n  --fix-all will modify {len(by_file)} file(s) with {len(planned)} replacement(s).',
         file=out,
     )
     if not config.no_backup:
@@ -789,6 +790,10 @@ def _collect_findings(
                     len(errored),
                     *errored,
                 )
+                if findings:
+                    # The secrets in the files that could be read.
+                    _activate_log_masker(findings)
+                    _emit_report(findings, target, config)
                 _fatal('Exiting: the staged content could not be checked.')
             return findings, errored, []
         if config.scan_history:

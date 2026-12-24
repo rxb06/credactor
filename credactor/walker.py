@@ -290,6 +290,13 @@ def _has_no_commits(root: str) -> bool:
     return not probe.stdout.strip()
 
 
+# A line of plain text with a sign in it, as "echo >>" adds it to a UTF-16 file. Read as
+# UTF-16 it becomes a few Chinese characters. Such characters can hold the same bytes,
+# but hardly a dozen in a row with a line end behind them.
+_PLAIN_LINE_RE = re.compile(rb'(?=[\t -~]{0,200}[=:])[\t -~]{16,}\r?\n(?!\x00)')
+_UTF16_BOMS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
+
+
 def _utf16_error(raw: bytes, variant: str | None) -> str:
     """Why *raw* does not decode as the UTF-16 it looks like, or '' when it does
     or is something else. *variant* is ``utf16_variant(raw)``.
@@ -303,7 +310,7 @@ def _utf16_error(raw: bytes, variant: str | None) -> str:
     if variant is None and b'\x00' in raw:
         half = len(raw) // 4 * 2
         if len(raw) % 2 and (
-            raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+            raw.startswith(_UTF16_BOMS)
             or (len(raw) > 24 and (utf16_variant(raw[:half]) or utf16_variant(raw[half:])))
         ):
             return 'odd number of bytes'
@@ -317,6 +324,8 @@ def _utf16_error(raw: bytes, variant: str | None) -> str:
             raw.decode(variant, errors='surrogateescape')
         except UnicodeDecodeError as exc:
             return exc.reason
+    if (variant or raw.startswith(_UTF16_BOMS)) and _PLAIN_LINE_RE.search(raw):
+        return 'a line in it is not UTF-16'
     return ''
 
 
@@ -425,6 +434,10 @@ def scan_staged_files(
                 )
                 continue
         elif not should_scan_file(line, config.extra_extensions):
+            continue
+        # As in the directory walk: an ignored file is not read, so one that is
+        # damaged on purpose (a test fixture) does not block the commit.
+        if allowlist and allowlist.is_file_suppressed(full_path):
             continue
 
         # Scan the STAGED index blob, not the working-tree file: the two can

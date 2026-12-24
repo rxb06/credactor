@@ -737,6 +737,35 @@ class TestStagedScanning:
             assert '1 staged file(s) could not be read' in proc.stderr
             assert self._U16_KEY not in proc.stdout + proc.stderr
 
+    def test_staged_plain_line_behind_utf16_is_errored(self, tmp_dir):
+        # An even number of bytes decodes, to a few Chinese characters.
+        text = '\ufeffhost = "db1"\r\n'.encode('utf-16-le')
+        raw = text + b'token = "%s"\r\n' % self._U16_KEY.encode()
+        raw += b'#' * (len(raw) % 2)
+        (_, errored), _ = self._scan_both(self._init_repo(tmp_dir), raw)
+        assert [Path(e).name for e in errored] == ['u16.py']
+
+    def test_staged_ignored_file_is_not_read(self, tmp_dir):
+        repo = self._init_repo(tmp_dir)
+        Path(repo, '.credactorignore').write_text('u16.py\n', encoding='utf-8')
+        self._scan_both(repo, 'x = "db1"\n'.encode('utf-16-le')[:-1])
+        found, errored = scan_staged_files(repo, config=Config(), allowlist=AllowList(repo))
+        assert found == errored == []
+
+    def test_staged_secrets_in_other_files_are_listed(self, tmp_dir):
+        repo = self._init_repo(tmp_dir)
+        Path(repo, 'app.py').write_text(f'k = "{self._U16_KEY}"\n', encoding='utf-8')
+        subprocess.run(['git', 'add', 'app.py'], cwd=repo, check=True, capture_output=True)
+        self._scan_both(repo, 'x = "db1"\n'.encode('utf-16-le')[:-1])
+        proc = subprocess.run(
+            [sys.executable, '-m', 'credactor', '--staged', '--ci', repo],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 2
+        assert 'app.py' in proc.stdout
+        assert self._U16_KEY not in proc.stdout + proc.stderr
+
     def test_staged_odd_utf16_keeps_findings_of_its_utf8_part(self, tmp_dir):
         # An ASCII line appended to a UTF-16 file is still searched.
         raw = '# a comment line\n'.encode('utf-16-le') * 9 + b'k = "%s"' % self._U16_KEY.encode()
