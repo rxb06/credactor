@@ -4,6 +4,7 @@ Configuration loading from ``.credactor.toml`` files.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -284,11 +285,17 @@ def _coerce_scalar(
     default: Any,
 ) -> Any:
     """Coerce *raw* via *coerce* and range-check it against *bounds*; warn and
-    return *default* on a type error or out-of-range value."""
+    return *default* on a type error or out-of-range value.
+
+    A value that only converts (a number in quotes, ``true``, a fraction for a
+    whole number) is used, as it always was, with a warning that shows how to
+    write it. A whole float such as ``8.0`` passes for an integer.
+    """
     lo, hi = bounds
     try:
         val = coerce(raw)
-    except (ValueError, TypeError):
+        str(val)  # ValueError above 4,300 digits, which a hex number can have
+    except (ValueError, TypeError, OverflowError):
         logger.warning('%s has invalid type, using default %s', key, default)
         return default
     if not lo <= val <= hi:
@@ -296,6 +303,17 @@ def _coerce_scalar(
             '%s=%s out of valid range (%s-%s), using default %s', key, val, lo, hi, default
         )
         return default
+    if isinstance(raw, bool) or val != raw:
+        # json.dumps writes these three types the way TOML does.
+        logger.warning(
+            '%s = %s is not a %s; it is read as %s. Write it as: %s = %s',
+            key,
+            json.dumps(raw),
+            'whole number' if coerce is int else 'number',
+            val,
+            key,
+            val,
+        )
     return val
 
 

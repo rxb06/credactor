@@ -253,6 +253,11 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
   TOML: a discovered one gives a `[WARN]` and the scan uses the defaults, and one
   named with `--config` gives an `[ERROR]` and exit 2. The same holds for a number
   of more than 4,300 digits and for thousands of nested brackets.
+- **Config numbers written in another form.** `min_value_length = "150"`, `150.7`
+  or `true` was converted without a word, and so was `entropy_threshold = "2.0"`.
+  The value is still used as before, and a `[WARN]` now names the key and shows
+  how to write it. `inf` or a number too large to convert gives a `[WARN]` and
+  the default instead of a traceback.
 
 ## [2.7.5] - 2026-10-22
 

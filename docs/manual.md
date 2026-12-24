@@ -778,8 +778,10 @@ saved as Latin-1 or UTF-16, counts as invalid TOML in both cases.)
 Valid TOML with a bad value is not fatal. An `entropy_threshold` or
 `min_value_length` that is not a number or is outside its range prints a `[WARN]`
 and the default is used, for a discovered config and for `--config` alike,
-including under `--ci`. A number in quotes, a decimal `min_value_length` or `true`
-is converted without a warning: `min_value_length = "150"` acts as 150. An unsafe
+including under `--ci`. A number in quotes, a `min_value_length` with a
+fraction, `true` and `false` are converted and used, with a `[WARN]` that shows how
+to write them: `min_value_length = "150"` acts as 150, and so does `150.7`. A whole
+number with a point, such as `8.0`, gives no warning. An unsafe
 `replacement` string is the exception: it exits 2. A `replacement` that is not a
 string is ignored with a warning.
 
