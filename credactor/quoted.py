@@ -157,6 +157,8 @@ def ends_in_field(line: str, start: int, end: int) -> bool:
     A quote or a space in the field ended the value, and the rest of it is code. A
     password with such a bracket is not told from that, and is left as well, but a { alone
     has to be closed on the line or start a call."""
+    if line.count('`', start, end) % 2 and line.find('`', end) >= 0:
+        return True
     pos = start
     for _ in range(MAX_FIELDS):
         m = _OPEN_FIELD_RE.search(line, pos, end)
@@ -225,7 +227,10 @@ def _value_end(line: str, lo: int, start: int, hi: int, fields: dict[int, int]) 
     return hi
 
 
-_DEFAULT_SIGNS = (':-', ':=', ':?', ':+')
+# What follows the name in ${NAME:-default}, and in ${NAME:+text} and ${NAME:?message},
+# whose text is no value of NAME.
+_DEFAULT_RE = re.compile(r':[-=]')
+_NO_DEFAULT_RE = re.compile(r':?[+?]')
 
 
 def iter_text_values(line: str, text: QuotedText, limit: int) -> Iterator[TextValue]:
@@ -247,8 +252,12 @@ def iter_text_values(line: str, text: QuotedText, limit: int) -> Iterator[TextVa
             var = _ESCAPE_BEFORE_NAME_RE.sub('', var, count=1)
         if CRED_VAR_PATTERNS.search(var) is None:
             continue
-        if line.startswith('${', m.start() - 2) and line[start - 1 : start + 1] in _DEFAULT_SIGNS:
-            start += 1  # the default of a variable
+        in_variable = line.startswith('${', m.start() - 2)
+        if in_variable and _NO_DEFAULT_RE.match(line, m.end('var')):
+            continue
+        is_default = in_variable and _DEFAULT_RE.match(line, m.end('var')) is not None
+        if is_default:
+            start = m.end('var') + 2
         loose = m.group('sign') != m.group('sign').strip()
         quote = _VALUE_QUOTE_RE.match(line, start, hi)
         if quote is not None:
@@ -260,6 +269,8 @@ def iter_text_values(line: str, text: QuotedText, limit: int) -> Iterator[TextVa
                 end = _value_end(line, lo, start, hi, fields)
         else:
             end = _value_end(line, lo, start, hi, fields)
+        if is_default and line[end : end + 1] != '}':
+            continue  # a { in the default hides where it ends
         if end > start:
             yield TextValue(var, start, end, loose)
             pos = start

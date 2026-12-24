@@ -275,6 +275,33 @@ def test_code_that_is_cut_in_a_text_is_left(line):
     assert values(line, 'a.sh') == values(line, 'a.py') == []
 
 
+@pytest.mark.parametrize(
+    'line',
+    [
+        'ARGS="-u bob ${DB_PASSWORD:+--password=$DB_PASSWORD} -h db"',
+        'OPTS="${TOKEN:+--token=$TOKEN}"',
+        'X="a ${DB_PASSWORD:?missing_env_v2} b"',
+        'X="--set-secrets=DB_PASSWORD=db-password-$ENV:latest"',
+        'X="--region x --set-secrets=API_KEY=payments-api-key-$STAGE:3"',
+        'X="--set-secrets DB_PASSWORD=app-$_ENV-db --region x"',
+        'X="--set-secrets=DB_PASSWORD=db-password-prod:latest,API_KEY=api-key-prod:3"',
+        'X = "secret=app1-{env}:latest".format(env=e)',
+        'X = "token=svc2-{region}-key".format(region=r)',
+        'X="h password=pre-`cat pw.txt` d=x"',
+        'X="--password=@/run/secrets/db -h db"',
+        'X="--password=kv/prod/db#password -h db"',
+        'X="--password=app/prod/db_password@2 -h db"',
+        'X="--token=public_key_v2 -h db"',
+        'X="--token=k8s-secret-name -h db"',
+        'X = "password=\\(password) d=x"',
+        'X="Server=a;Password=pre-%PASSWORD%;x=1"',
+        'X="${DB_PASSWORD:-Qpu<$nL49{%tmc}"',
+    ],
+)
+def test_name_with_a_variable_in_it_is_left(line):
+    assert values(line, 'a.sh') == values(line, 'a.py') == []
+
+
 def test_default_of_a_variable(make_file):
     text = 'e:\n  P: "${DB_PASSWORD:-{S}}"\n  D: "h=a password=${DB_PASSWORD:-{S}} d=x"\n'
     assert fix(make_file, 'a.yml', text.replace('{S}', PW)) == text.replace('{S}', MARK)

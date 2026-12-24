@@ -1673,7 +1673,8 @@ detail; these are the behaviours most likely to surprise.)
   found, with stricter rules than a value of its own. Behind `password: ` with a space,
   as in a sentence, and in a quoted value with spaces in it
   (`"password='two words'"`), only text counts that has a word of 8 or more characters
-  with letters and digits, or one that reads as random. Names joined by `_` or `-`, paths made of words
+  with letters and digits, or one that reads as random. Names joined by `_` or `-`, also with a
+  digit at the end (`public_key_v2`, and so `letmein-now1`), paths made of words
   (`/run/secrets/db_password`) and text that reads as code or as a regular expression are
   left. So are references: `{name}`, `${NAME}`, `$(command)`, `@NewPassword` in an SQL
   statement, `%NAME%`,
@@ -1688,6 +1689,9 @@ detail; these are the behaviours most likely to surprise.)
   (`conn = "host=h password=aB3$(xK7 dbname=x"`), since it reads as a command that a
   quote cut in two. The same goes for a `{` in front of a letter when a `}` follows
   later on the line.
+  When a variable or a command is part of the value (`password=db-$ENV-key`), only
+  another part of it counts that is 8 or more characters with letters and digits, or
+  reads as random.
 - **Commands and names in a string that are taken for a password.**
   `PASSWORD="$(get-secret "db/main")"` in a shell file and
   `dsn = f"host=h password={db.password} dbname=x"` in Python are reported, and

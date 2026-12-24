@@ -1587,11 +1587,13 @@ _REGEX_CLASS_RE = re.compile(
 _REGEX_GROUP_RE = re.compile(r'\(\?(?:[=!:]|P?<)')
 
 
-# Names joined by signs (tls_password, DB_PASSWORD:latest, /run/secrets/db_password) and
-# code that starts with a name (basic[1], parser.read(x), &oauth2.Token{).
+# Names joined by signs (tls_password, DB_PASSWORD:latest, api-key-prod:3, public_key_v2,
+# /run/secrets/db_password, kv/prod/db#password) and code that starts with a name
+# (basic[1], parser.read(x), &oauth2.Token{).
 _NAMES_RE = re.compile(
-    r'(?:(?:file://)?(?:\.{0,2}|~)/)?'
-    r'(?:[a-z]+|[A-Z]+|[A-Z][a-z]+)(?:[_:./-](?:[a-z]+|[A-Z]+|[A-Z][a-z]+))+\)?'
+    r'(?:(?:file://|@)?(?:\.{0,2}|~)/)?'
+    r'(?:[a-z]+\d?|k8s|[A-Z]+|[A-Z][a-z]+)(?:[_:./-](?:[a-z]+\d?|[A-Z]+|[A-Z][a-z]+))+'
+    r'(?::\d{1,3}|\)|(?<=[a-z])[#@](?:[a-z_]+|\d))?'
 )
 _CODE_IN_TEXT_RE = re.compile(r'(?:[&*]|\[\])?(?P<name>[A-Za-z_][\w.]*)(?:::\w+[\w.]*)?[\[({]')
 
@@ -1599,7 +1601,7 @@ _CODE_IN_TEXT_RE = re.compile(r'(?:[&*]|\[\])?(?P<name>[A-Za-z_][\w.]*)(?:::\w+[
 # A name that something else replaces by the secret: an SQL parameter, a variable of
 # Windows or of a CI service, a path in a store of secrets.
 _REFERENCE_RE = re.compile(
-    r'(?P<parameter>@[A-Za-z_]\w*)|%[A-Z][A-Z0-9_]*%|\(\([\w.:/-]+\)\)|__\w+__|\$env:\w+'
+    r'(?P<parameter>@[A-Za-z_]\w*)|\\\([\w.]+\)|%[A-Z][A-Z0-9_]*%|\(\([\w.:/-]+\)\)|__\w+__|\$env:\w+'
     r'|(?:@Microsoft\.KeyVault\(|arn:[\w-]+:|(?:op|vault|ssm|keyvault|secretref):'
     r'|projects/[^/]+/secrets/).*',
     re.DOTALL,
@@ -1642,6 +1644,9 @@ def _without_fields(val: str) -> str:
     return _TEXT_FIELD_RE.sub('', ''.join(rest))
 
 
+_VARIABLE_IN_TEXT_RE = re.compile(
+    r'\$(?:_?[A-Z][A-Z_]+|[a-z][a-z_]{2,})(?![A-Za-z0-9])|%[A-Z][A-Z_]+%'
+)
 _SIMPLE_FIELD_RE = re.compile(r'[$#]?\{[^{}]*\}|\$\([^()]*\)')
 
 
@@ -1664,6 +1669,10 @@ def _is_text_secret(val: str, loose: bool, before: str) -> bool:
     if (code := _CODE_IN_TEXT_RE.match(val)) and not all(
         _looks_generated(word) for word in code['name'].split('.')
     ):
+        return False
+    # db-password-$ENV:latest and app1-{env}: the parts around a name say what it is of.
+    rest = _VARIABLE_IN_TEXT_RE.sub(' ', _without_fields(val))
+    if rest != val and not any(map(_is_mixed_or_random, re.split(r'[\s:/._-]+', rest))):
         return False
     rest = _without_fields(_REGEX_CLASS_RE.sub('', val))
     if _REGEX_SIGN_RE.search(val) or rest != val or loose or ' ' in val:
