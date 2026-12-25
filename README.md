@@ -8,7 +8,7 @@ Credactor finds hardcoded secrets in source code and replaces them in place. It
 runs on your machine, as a pre-commit hook, or as a CI gate. It can also fix
 findings from Gitleaks, TruffleHog and Betterleaks 1.x reports.
 
-<img alt="Credactor banner" src="https://raw.githubusercontent.com/rxb06/credactor/main/docs/assets/credactor-banner.png" width="100%" />
+<img alt="Credactor finds hardcoded secrets and replaces them in place. In config.py, a password and an AWS key become os.environ lookups." src="https://raw.githubusercontent.com/rxb06/credactor/main/docs/assets/credactor-banner.png" width="100%" />
 
 ```python
 # Before
