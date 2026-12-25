@@ -83,6 +83,7 @@ SARIF upload to Code Scanning, reporting rather than gating:
 permissions:
   contents: read
   security-events: write
+  actions: read   # needed in private repositories
 
 steps:
   - uses: actions/checkout@v7
