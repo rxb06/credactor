@@ -136,16 +136,19 @@ runs:
         CREDACTOR_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
+        # pip starts more Python processes when it builds a package from source,
+        # and -I does not reach those.
+        unset PYTHONPATH PYTHONUSERBASE
         PYBIN="$(command -v python || command -v python3)"
         if [ "$CREDACTOR_VERSION" = "latest" ]; then
           "$PYBIN" -I -m pip install --disable-pip-version-check --quiet credactor
         else
           "$PYBIN" -I -m pip install --disable-pip-version-check --quiet "credactor==${CREDACTOR_VERSION}"
         fi
-        # A console script puts its own bin/ directory first on sys.path, not
-        # the current directory, so calling "credactor" directly is safe. Do
-        # not replace it with "python -m credactor", which is not.
-        credactor --version
+        # Called through isolated mode here and in the scan step. The
+        # "credactor" command does not look in the current directory, but it
+        # follows PYTHONPATH, which can point into the checkout.
+        "$PYBIN" -I -m credactor --version
 
     - name: Run Credactor
       id: scan
@@ -262,6 +265,10 @@ runs:
         esac
 
         PYBIN="$(command -v python || command -v python3 || true)"
+        if [ -z "$PYBIN" ]; then
+          echo "::error::No python found to run Credactor."
+          exit 2
+        fi
 
         # The scan writes to a fresh file in $RUNNER_TEMP. The report is copied
         # to DEST afterwards, and only if DEST is not a symlink, is a regular
@@ -286,10 +293,6 @@ runs:
 
         OUT=""
         if [ -n "$DEST" ]; then
-          if [ -z "$PYBIN" ]; then
-            echo "::error::No python found to validate output-file '$DEST'."
-            exit 2
-          fi
           dest_is_safe || exit 2
           # A redirect into a directory that does not exist fails before
           # Credactor ever runs, and leaves $? at 1, which is indistinguishable
@@ -308,6 +311,13 @@ runs:
           fi
         fi
 
+        # Python exits 1 for a package that is missing or does not start, and 1
+        # means findings below.
+        if ! "$PYBIN" -I -m credactor --version > /dev/null; then
+          echo "::error::Credactor does not start with $PYBIN."
+          exit 2
+        fi
+
         echo "Running: credactor ${args[*]}"
 
         # The runner starts this shell with "bash -eo pipefail", so a bare
@@ -316,9 +326,9 @@ runs:
         # "|| code=$?" keeps the exit code without tripping -e.
         code=0
         if [ -n "$OUT" ]; then
-          credactor "${args[@]}" > "$OUT" || code=$?
+          "$PYBIN" -I -m credactor "${args[@]}" > "$OUT" || code=$?
         else
-          credactor "${args[@]}" || code=$?
+          "$PYBIN" -I -m credactor "${args[@]}" || code=$?
         fi
 
         if [ -n "$DEST" ]; then
@@ -399,8 +409,7 @@ runs:
         # Only 1 means findings. Anything else is an error and always fails:
         # a gate that silently passes on a broken config is worse than no gate,
         # and one that calls a crash "credentials found" sends the reader
-        # hunting for a secret that was never there. 127 is the common case,
-        # when the install step left no credactor on PATH.
+        # hunting for a secret that was never there.
         if [ "$CODE" != "1" ]; then
           echo "::error::Credactor exited $CODE. That is an error rather than a findings result, so the gate did not run to completion."
           exit 2

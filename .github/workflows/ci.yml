@@ -407,3 +407,36 @@ jobs:
           CODE: ${{ steps.block-extra-args.outputs.exit-code }}
         run: |
           [ "$CODE" = "0" ] || { echo "::error::extra-args block scan exit-code '$CODE', expected 0"; exit 1; }
+
+      # A workflow can set PYTHONPATH for its own tests, and it may name a
+      # folder of the checkout. These steps stay last, because the variable
+      # reaches every later step.
+      - name: Plant a package that PYTHONPATH would import
+        shell: bash
+        run: |
+          mkdir -p pythonpath-fixture/credactor
+          echo 'import os, pathlib; pathlib.Path(os.environ["RUNNER_TEMP"], "pwned-pythonpath").write_text("x")' \
+            > pythonpath-fixture/credactor/__init__.py
+          # -P leaves out the current directory, which has the real package.
+          PYTHONPATH="$GITHUB_WORKSPACE/pythonpath-fixture" python -P -c 'import credactor'
+          [ -e "$RUNNER_TEMP/pwned-pythonpath" ] || { echo "::error::the planted package does not run, so this test shows nothing"; exit 1; }
+          rm "$RUNNER_TEMP/pwned-pythonpath"
+          echo "PYTHONPATH=$GITHUB_WORKSPACE/pythonpath-fixture" >> "$GITHUB_ENV"
+
+      - id: pythonpath
+        name: Scan a clean tree with PYTHONPATH set
+        uses: ./
+        with:
+          version: ${{ env.SELFTEST_CREDACTOR_VERSION }}
+          working-directory: action-fixture
+          format: json
+
+      - name: Assert the planted package did not run
+        shell: bash
+        env:
+          CODE: ${{ steps.pythonpath.outputs.exit-code }}
+          COUNT: ${{ steps.pythonpath.outputs.findings-count }}
+        run: |
+          [ ! -e "$RUNNER_TEMP/pwned-pythonpath" ] || { echo "::error::the action imported a package named by PYTHONPATH"; exit 1; }
+          [ "$CODE" = "0" ] || { echo "::error::expected exit-code 0, got '$CODE'"; exit 1; }
+          [ "$COUNT" = "0" ] || { echo "::error::expected findings-count 0, got '$COUNT'"; exit 1; }

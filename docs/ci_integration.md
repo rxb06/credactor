@@ -148,6 +148,18 @@ credactor --ci .
 
 With uv, `uvx credactor@2.8.0 --ci .` installs and runs it in one step.
 
+To fix the exact file as well, take the SHA256 of the wheel from
+[PyPI](https://pypi.org/project/credactor/#files), put this line in a file such
+as `credactor.txt`, and install with `--require-hashes`:
+
+```text
+credactor==2.8.0 --hash=sha256:<hash from PyPI>
+```
+
+```bash
+pip install --require-hashes -r credactor.txt
+```
+
 ### GitHub Actions
 
 Basic, fail on findings:
@@ -226,6 +238,8 @@ credactor --ci --fail-on-error .  # strict mode
 ### CI Security Notes
 
 - `--ci` is read-only by design: it blocks `--fix-all` and forces `--dry-run`.
+- On a pull request, `.credactor.toml`, `.credactorignore`, `.gitignore` and inline markers come from that pull request. Review changes to them like code.
+- If the job sets `PYTHONPATH`, run `python -I -m credactor --ci .` in place of `credactor --ci .`. Isolated mode ignores that variable. The Action does this itself. Isolated mode also ignores packages from `pip install --user`: Python then prints `No module named credactor` and exits 1 without a scan, so install into a virtual environment.
 - A `.credactor.toml` that the upward search finds outside the project root is not loaded. Credactor logs an error and uses default settings. Outside CI you can load that file by naming it with `--config`. Under `--ci`, naming it with `--config` exits 2, so the gate never falls back to default settings without telling you.
 - An explicit `--config` that is missing, unreadable or invalid TOML always exits 2, in CI or not. A discovered config that has a TOML syntax error or is not UTF-8 only logs a warning, and the run continues with default settings.
 - `--fail-on-error` makes files skipped due to permissions fail the run instead of being passed over quietly.

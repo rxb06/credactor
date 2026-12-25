@@ -11,8 +11,8 @@ knowable set. This gate enforces that set, failing closed on anything else:
     against its blob at the pinned HEAD commit, so a build that injected or
     altered code is caught (a file-name check alone would miss an in-place edit);
   * treats the wheel as a closed allowlist: every member must be a tracked
-    ``credactor/`` file or one of the expected ``.dist-info`` files, and the
-    ``.dist-info`` metadata that pip consumes is content-checked -- exactly one
+    ``credactor/`` file or one of the expected ``.dist-info`` files, and these
+    parts of the ``.dist-info`` metadata are checked: exactly one
     ``Name`` and one ``Version`` (equal to ``__version__`` at HEAD, the wheel file
     name and the sdist directory), ``Requires-Dist`` and ``Provides-Extra`` equal
     to what ``pyproject.toml`` at HEAD declares, the console entry point is
@@ -24,15 +24,15 @@ knowable set. This gate enforces that set, failing closed on anything else:
     untracked members allowed are setuptools build metadata (``PKG-INFO``,
     ``setup.cfg``, ``*.egg-info/`` bookkeeping) -- the metadata checked as in the
     wheel, ``requires.txt`` against the same declared set, ``setup.cfg`` only as
-    the exact bytes setuptools generates -- so the xz-style "fixture file in the
-    tarball but not in git" class is rejected;
+    the exact bytes setuptools generates -- so a file that is in the tarball but
+    not in git is rejected unless it has one of those names;
   * rejects duplicate archive members (a set collapses them and only one copy is
     hashed, so an evil-first/clean-last pair would otherwise pass) and any sdist
     member whose path escapes the version directory (tar-slip).
 
-Scope limit: this proves ``artifact == HEAD``. It cannot prove ``HEAD`` itself is
-trustworthy (malicious authorship), nor defend a fully compromised runner that
-can patch this script or re-tamper ``dist/`` after the gate exits.
+Scope limit: this compares the artifacts with the local ``HEAD`` and relies on the
+tools that run in the same job being honest. It cannot show that ``HEAD`` itself is
+trustworthy, and it is no defence against a compromised build tool or runner.
 """
 
 import ast
@@ -341,8 +341,7 @@ def _audit_wheel_distinfo(
             if z.read(member).decode('utf-8', 'replace').strip() != EXPECTED_TOP_LEVEL:
                 errors.append(f'{name}: TOP LEVEL ALTERED {rel}')
         elif rel in _WHEEL_DISTINFO_FILES:
-            # WHEEL and RECORD carry no executable code; the closed member set
-            # already bounds what can ship, so they are allowed without parsing.
+            # WHEEL and RECORD are allowed by name and not parsed.
             continue
         elif rel.startswith('licenses/'):
             licence = rel[len('licenses/') :]
@@ -374,6 +373,14 @@ def _audit_wheel(
         # the last entry, so an evil-first/clean-last pair would pass unseen.
         duplicates = sorted({n for n in names if names.count(n) > 1})
         errors.extend(f'{name}: DUPLICATE MEMBER {d}' for d in duplicates)
+        # Zip readers disagree about these: a folder entry with data, a second
+        # name in an extra field (0x7075), a name cut at a NUL byte. pip could
+        # install a file this audit does not see. setuptools writes none of them.
+        errors.extend(
+            f'{name}: AMBIGUOUS ZIP ENTRY {i.orig_filename!r}'
+            for i in z.infolist()
+            if i.is_dir() or i.extra or i.filename != i.orig_filename
+        )
 
         members = set(names)
         pkg_files = {n for n in members if n.startswith(f'{PACKAGE}/') and not n.endswith('.pyc')}
@@ -440,7 +447,7 @@ def _sdist_buildmeta_errors(name: str, rel: str, data: bytes, expected: _Expecte
             return []
         if base == 'requires.txt':
             return _requires_txt_errors(f'{name}:{rel}', data, expected)
-        # SOURCES.txt, dependency_links.txt, top_level.txt: inert bookkeeping.
+        # The other names on the list are allowed without a content check.
         return []
     return [f'{name}: UNEXPECTED {rel}']
 
