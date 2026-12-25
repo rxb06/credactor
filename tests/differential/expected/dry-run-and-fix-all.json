@@ -22,7 +22,7 @@
  "log": [
   [
    "WARNING",
-   "--dry-run takes precedence; ignoring --fix-all \u2014 no files will be modified.",
+   "--dry-run takes precedence; ignoring --fix-all. No files will be modified.",
    1
   ]
  ],

@@ -8,15 +8,16 @@ Run Credactor manually before committing:
 credactor --dry-run .
 ```
 
-This gives you full control over findings before they enter git history. Review the output and suppress false positives with `# credactor:ignore` before you commit. A clean run means nothing matched Credactor's rules, not that the code holds no secrets.
+This shows you the findings before they enter git history. Review the output and suppress false positives with `# credactor:ignore` before you commit. A clean run means nothing matched Credactor's rules, not that the code holds no secrets.
 
-Pre-commit hooks and CI pipelines automate this further, but a manual scan is the most reliable first step.
+Pre-commit hooks and CI pipelines run the same scan automatically.
 
 ## Pre-commit Hook
 
-> The hook reads the staged index blob, so it gates what you are about to commit
-> and nothing else. A secret already in history is not re-flagged;
-> `credactor --scan-history .` finds those.
+> The hook reads the full staged content of each staged file of a scanned type (`.json` needs `--scan-json`, and `.md` or `.csv` need `extra_extensions`). A secret that was
+> committed earlier is reported again when you stage a change to the same file,
+> even if its line did not change. Secrets in files you did not stage, or only in
+> history, are not reported; `credactor --scan-history .` finds those in history.
 
 ### Pre-commit Framework
 
@@ -25,7 +26,7 @@ If you use [pre-commit](https://pre-commit.com), add this to `.pre-commit-config
 ```yaml
 repos:
   - repo: https://github.com/rxb06/credactor
-    rev: v2.7.5  # pin to a release tag
+    rev: v2.8.0  # pin to a release tag
     hooks:
       - id: credactor
 ```
@@ -36,7 +37,7 @@ Then install the hook:
 pre-commit install
 ```
 
-Every `git commit` then scans the staged content and is blocked if it holds a credential. The hook never rewrites files. It needs pre-commit 3.2.0 or newer.
+Each `git commit` then scans the staged files of the scanned types and is blocked if Credactor finds a credential. Other types, such as `.md`, `.sql` or a `Dockerfile`, are skipped without a notice. The hook never rewrites files. It needs pre-commit 3.2.0 or newer.
 
 ### Standalone Git Hook
 
@@ -68,12 +69,13 @@ The published action wraps the steps below, so a workflow does not have to write
 its own install and argument plumbing:
 
 ```yaml
-- uses: rxb06/credactor@v2.7.5
+- uses: rxb06/credactor@v2.8.0
 ```
 
 It is a composite action: it installs Credactor from PyPI, runs it, writes a job
-summary, and applies the gate. It always passes `--ci`, so it forces read-only
-and blocks `--fix-all`, and cannot rewrite the checkout.
+summary, and applies the gate. It always passes `--ci`, so Credactor never
+redacts files in the checkout. With `json` or `sarif` the Action writes one report
+file, and overwrites a file that already has that name.
 
 SARIF upload to Code Scanning, reporting rather than gating:
 
@@ -84,7 +86,7 @@ permissions:
 
 steps:
   - uses: actions/checkout@v7
-  - uses: rxb06/credactor@v2.7.5
+  - uses: rxb06/credactor@v2.8.0
     with:
       format: sarif
       upload-sarif: true
@@ -98,7 +100,7 @@ Gating on a combined native and Gitleaks result:
   run: gitleaks dir . -f json -r gitleaks.json
   continue-on-error: true
 
-- uses: rxb06/credactor@v2.7.5
+- uses: rxb06/credactor@v2.8.0
   with:
     from-gitleaks: gitleaks.json
 ```
@@ -107,7 +109,7 @@ Gating on a combined native and Gitleaks result:
 |---|---|---|
 | `path` | `.` | Target to scan. Must be a directory when ingesting. |
 | `working-directory` | `.` | Directory to run from; target and report paths resolve against it. |
-| `version` | current release | Credactor version to install, or `latest`. |
+| `version` | `2.8.0` | Credactor version to install, or `latest`. The default is fixed for each release of the Action. |
 | `python-version` | `3.11` | Python used to run Credactor. |
 | `format` | `text` | `text`, `json` or `sarif`. |
 | `output-file` | `credactor-results.<ext>` | Where to write a json/sarif report, after the scan. It must not be a symlink, must be a regular file or absent, and must resolve inside the workspace or the runner temp directory, or the step fails. Ignored for text. |
@@ -141,11 +143,23 @@ environment with Credactor on the PATH. Pin the version so a new release cannot
 change the gate under you:
 
 ```bash
-pip install credactor==2.7.5
+pip install credactor==2.8.0
 credactor --ci .
 ```
 
-With uv, `uvx credactor@2.7.5 --ci .` installs and runs it in one step.
+With uv, `uvx credactor@2.8.0 --ci .` installs and runs it in one step.
+
+To fix the exact file as well, take the SHA256 of the wheel from
+[PyPI](https://pypi.org/project/credactor/#files), put this line in a file such
+as `credactor.txt`, and install with `--require-hashes`:
+
+```text
+credactor==2.8.0 --hash=sha256:<hash from PyPI>
+```
+
+```bash
+pip install --require-hashes -r credactor.txt
+```
 
 ### GitHub Actions
 
@@ -196,7 +210,7 @@ Use `--verbose` in CI to log suppressed findings for audit trails.
 credential-scan:
   image: python:3.12-slim
   script:
-    - pip install credactor==2.7.5
+    - pip install credactor==2.8.0
     - credactor --ci --format json . > credential-report.json
   artifacts:
     when: always
@@ -225,8 +239,10 @@ credactor --ci --fail-on-error .  # strict mode
 ### CI Security Notes
 
 - `--ci` is read-only by design: it blocks `--fix-all` and forces `--dry-run`.
+- On a pull request, `.credactor.toml`, `.credactorignore`, `.gitignore` and inline markers come from that pull request. Review changes to them like code.
+- If the job sets `PYTHONPATH`, run `python -I -m credactor --ci .` in place of `credactor --ci .`. Isolated mode ignores that variable. The Action does this itself. Isolated mode also ignores packages from `pip install --user`: Python then prints `No module named credactor` and exits 1 without a scan, so install into a virtual environment.
 - A `.credactor.toml` that the upward search finds outside the project root is not loaded. Credactor logs an error and uses default settings. Outside CI you can load that file by naming it with `--config`. Under `--ci`, naming it with `--config` exits 2, so the gate never falls back to default settings without telling you.
-- An explicit `--config` that is missing, unreadable or invalid TOML always exits 2, in CI or not. A discovered config that fails to parse only logs a warning, and the run continues with default settings.
+- An explicit `--config` that is missing, unreadable or invalid TOML always exits 2, in CI or not. A discovered config that has a TOML syntax error or is not UTF-8 only logs a warning, and the run continues with default settings.
 - `--fail-on-error` makes files skipped due to permissions fail the run instead of being passed over quietly.
 - Files matched by `.gitignore` are skipped when walking a directory. The text report lists them, but `-f json` and `-f sarif` do not, so name such a file directly if the gate must cover it.
 - A passing gate means nothing matched Credactor's rules, not that the code holds no secrets. Pair it with a dedicated scanner (see [Ingesting External Scanner Findings](#ingesting-external-scanner-findings) below).
@@ -235,7 +251,7 @@ credactor --ci --fail-on-error .  # strict mode
 
 ## Ingesting External Scanner Findings
 
-Credactor can ingest findings from [Gitleaks](https://github.com/gitleaks/gitleaks), [TruffleHog](https://github.com/trufflesecurity/trufflehog) and [Betterleaks](https://github.com/betterleaks/betterleaks), merge them into its own pipeline, and gate (or redact) on the combined set. Ingested findings are deduplicated against native Credactor findings, and on a duplicate the higher severity is kept. Ingestion behaviour is verified on **Linux**; Windows and macOS are untested (see the manual's supported-versions statement).
+Credactor can ingest findings from [Gitleaks](https://github.com/gitleaks/gitleaks), [TruffleHog](https://github.com/trufflesecurity/trufflehog) and [Betterleaks](https://github.com/betterleaks/betterleaks), merge them into its own pipeline, and gate (or redact) on the combined set. Ingested findings are deduplicated against native Credactor findings, and on a duplicate the higher severity is kept. Real scanner reports were checked by hand on **Linux**, and Betterleaks also on macOS; the ingestion tests run in CI on Linux and Windows (see the manual's supported-versions statement).
 
 `--from-gitleaks`, `--from-trufflehog` and `--from-betterleaks` all **require a directory target** (the repository root) so report file paths resolve correctly. A file target exits with code 2. Ingestion also **cannot be combined with `--scan-history`** (exits 2): external reports reference on-disk files, history scanning references committed content.
 
@@ -263,7 +279,9 @@ TruffleHog emits newline-delimited JSON:
   run: credactor --ci --from-trufflehog trufflehog.json .
 ```
 
-[Betterleaks](https://github.com/betterleaks/betterleaks) scans with `dir` / `git` / `github` / `gitlab` / `huggingface` / `s3` / `stdin` subcommands; there is no `detect` subcommand:
+In a git repository TruffleHog also reads `.git`. Findings there are reported but never rewritten, so the run exits 1. To leave them out, put the line `(^|/)\.git/` in a file and pass it to TruffleHog with `--exclude-paths`.
+
+[Betterleaks](https://github.com/betterleaks/betterleaks) scans with `dir` / `git` / `github` / `gitlab` / `huggingface` / `s3` / `stdin` subcommands; there is no `detect` subcommand. Use a 1.x release: Betterleaks 2.x writes another report format, which Credactor refuses with exit 2.
 
 ```yaml
 - name: Betterleaks scan
@@ -311,9 +329,9 @@ credactor --dry-run .          # preview first
 credactor --fix-all --yes .    # then rewrite (writes .bak unless --no-backup)
 ```
 
-Each `.bak` holds the original secret in plaintext, and Credactor never adds it to `.gitignore`, so a job that later runs `git add .` would commit the secret again. In a job that commits the result, pass `--secure-backup-dir` with a directory outside the checkout, or `--no-backup`. A private key block is reported but never rewritten: `--fix-all` counts it as failed and the run exits 1 until you remove the block by hand. Redaction does not revoke the credential or remove it from git history, so rotate anything real.
+Each `.bak` holds the original secret in plaintext, and Credactor never adds it to `.gitignore`, so a job that later runs `git add .` would commit the secret again. In a job that commits the result, pass `--secure-backup-dir` with a directory outside the checkout, or `--no-backup`. A private key block is reported but never rewritten: `--fix-all` counts it as failed and the run exits 1 until you remove the block by hand. The same goes for a `.env.bak` left by an earlier run, unless `*.bak` is ignored. Redaction does not revoke the credential or remove it from git history, so rotate anything real.
 
-**Regenerate the report after redacting.** An external report is a snapshot: re-running with a consumed report exits 1 (`Reported value not found …`), and findings whose files were renamed or deleted since the scan are dropped with a warning. After a `--fix-all` run that ingested a report, re-run the scanner before gating again. This is the natural failure mode of a two-step scan→redact pipeline.
+**Regenerate the report after redacting.** An external report is a snapshot: re-running with a consumed report exits 1. With `--fix-all` it warns `Reported value not found …`. With `--ci` or `--dry-run` there is no such warning: the finding is listed as if the secret were still in the file. Findings whose files were renamed or deleted since the scan are dropped with a warning. After a `--fix-all` run that ingested a report, re-run the scanner before gating again. This is the natural failure mode of a two-step scan→redact pipeline.
 
 ## Configuration
 

@@ -412,6 +412,52 @@ class TestConfigTrustBoundaryNonGit:
             for r in credactor_caplog.records
         )
 
+    @pytest.mark.parametrize('ci_mode', [False, True])
+    @pytest.mark.parametrize('explicit', [False, True])
+    def test_config_beside_a_file_target_is_loaded(
+        self, tmp_path, credactor_caplog, monkeypatch, ci_mode, explicit
+    ):
+        """Without .git the root of a single-file target is the directory of the
+        file, not the file itself."""
+        config = tmp_path / '.credactor.toml'
+        config.write_text('entropy_threshold = 4.0\n')
+        (tmp_path / 'a.py').write_text('x = 1\n')
+        monkeypatch.chdir(tmp_path)
+        for target in ('a.py', str(tmp_path / 'a.py')):
+            result = load_config_file(target, str(config) if explicit else None, ci_mode)
+            assert result == {'entropy_threshold': 4.0}
+        assert credactor_caplog.records == []
+
+    def test_config_above_a_file_target_is_refused(self, tmp_path, credactor_caplog):
+        config = tmp_path / '.credactor.toml'
+        config.write_text('entropy_threshold = 4.0\n')
+        child = tmp_path / 'sub'
+        child.mkdir()
+        target = child / 'a.py'
+        target.write_text('x = 1\n')
+        assert load_config_file(str(target)) == {}
+        message = credactor_caplog.records[-1].getMessage()
+        assert 'Refusing to load config from outside project root' in message
+        assert f'(project root: {child.resolve()})' in message
+        with pytest.raises(ConfigError, match='outside project root under --ci'):
+            load_config_file(str(target), explicit_path=str(config), ci_mode=True)
+
+    def test_config_beside_a_file_target_linked_from_outside_is_refused(
+        self, tmp_path, credactor_caplog
+    ):
+        outside = tmp_path / 'outside.toml'
+        outside.write_text('entropy_threshold = 4.0\n')
+        child = tmp_path / 'sub'
+        child.mkdir()
+        target = child / 'a.py'
+        target.write_text('x = 1\n')
+        try:
+            (child / '.credactor.toml').symlink_to(outside)
+        except OSError:
+            pytest.skip('cannot create symlinks here')
+        assert load_config_file(str(target)) == {}
+        assert 'Refusing to load config' in credactor_caplog.text
+
     def test_parent_config_refused_implicitly_in_ci(self, tmp_dir):
         """The CI leg of 'refuse implicit outside-root in ALL modes'."""
         resolved = os.path.realpath(tmp_dir)
@@ -424,7 +470,7 @@ class TestConfigTrustBoundaryNonGit:
 
 
 # ---------------------------------------------------------------------------
-# Phase 2 — P2 audit items: verify existing defenses + A11 normcase fix
+# Defences against hostile report fields and paths
 # ---------------------------------------------------------------------------
 
 

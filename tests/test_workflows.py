@@ -58,7 +58,7 @@ def _permissions(lines: list[str], indent: int) -> dict[str, str] | None:
 
 @pytest.mark.parametrize('workflow', _WORKFLOWS, ids=lambda p: p.name)
 def test_every_checkout_drops_the_token(workflow):
-    # No job pushes, so the checkout must not leave the token in .git/config.
+    # No job pushes, so the checkout must not leave a copy of the token on disk.
     lines = workflow.read_text(encoding='utf-8').splitlines()
     checkouts = [i for i, line in enumerate(lines) if 'uses: actions/checkout@' in line]
     assert checkouts, f'{workflow.name}: no checkout step found'

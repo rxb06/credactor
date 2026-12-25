@@ -11,6 +11,7 @@ action.yml is read as indented text, since the test suite has no YAML parser.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,16 +27,16 @@ pytestmark = [
 ]
 
 _ACTION = Path(__file__).resolve().parent.parent / 'action.yml'
-# The stand-in for the console script runs the package these tests imported,
+# The stand-in for the installed package runs the one these tests imported,
 # installed or not.
 _PACKAGE_ROOT = str(Path(credactor.__file__).resolve().parent.parent)
 _KEY = 'AKIA' + 'IOSFODNN7EXAMPLE'
 
 
-def _scan_script() -> str:
-    """Return the run block of the step with id 'scan', dedented."""
+def _step_script(first_line: str) -> str:
+    """Return the run block that follows *first_line* in action.yml, dedented."""
     lines = _ACTION.read_text(encoding='utf-8').splitlines()
-    start = lines.index('      id: scan')
+    start = lines.index(first_line)
     run = lines.index('      run: |', start)
     body: list[str] = []
     for line in lines[run + 1 :]:
@@ -45,7 +46,8 @@ def _scan_script() -> str:
     return '\n'.join(body) + '\n'
 
 
-_SCRIPT = _scan_script()
+_SCRIPT = _step_script('      id: scan')
+_INSTALL_SCRIPT = _step_script('    - name: Install Credactor')
 
 _DEFAULT_INPUTS = {
     'TARGET': '.',
@@ -75,19 +77,35 @@ class _Runner:
         self.summary = tmp_path / 'step-summary'
         self.bin = tmp_path / 'bin'
         self.bin.mkdir()
-        # The installed console script, as the install step leaves it on PATH.
+        # Python with credactor installed, as the install step leaves it. The
+        # launcher adds only the package root to the isolated module path.
         # Each call is logged, so a refusal can be shown to come before the scan.
         self.calls = tmp_path / 'credactor-calls'
+        launcher = tmp_path / 'launcher.py'
+        launcher.write_text(
+            'import runpy, sys\n'
+            f'sys.path.insert(0, {_PACKAGE_ROOT!r})\n'
+            "runpy.run_module('credactor', run_name='__main__')\n",
+            encoding='utf-8',
+        )
         self.stub_credactor(
-            f'echo call >> "{self.calls}"\nexec "{sys.executable}" -m credactor "$@"'
+            f'echo call >> "{self.calls}"\nexec "{sys.executable}" -I "{launcher}" "$@"'
         )
         script = tmp_path / 'scan-step.sh'
         script.write_text(_SCRIPT, encoding='utf-8')
         self.script = script
 
     def stub_credactor(self, body: str) -> None:
-        stub = self.bin / 'credactor'
-        stub.write_text(f'#!/bin/sh\n{body}\n', encoding='utf-8')
+        # Answers "python -I -m credactor" only. Any other call reaches the real
+        # Python, so a scan without -I imports what PYTHONPATH offers.
+        stub = self.bin / 'python'
+        stub.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1 $2 $3" != "-I -m credactor" ]; then\n'
+            f'  exec "{sys.executable}" "$@"\n'
+            f'fi\nshift 3\n{body}\n',
+            encoding='utf-8',
+        )
         stub.chmod(0o755)
 
     def run(self, cwd: Path | None = None, **inputs: str) -> int:
@@ -101,7 +119,6 @@ class _Runner:
                 [str(self.bin), str(Path(sys.executable).parent), os.environ.get('PATH', '')]
             ),
             'HOME': os.environ.get('HOME', str(self.temp)),
-            'PYTHONPATH': _PACKAGE_ROOT,
             'GITHUB_OUTPUT': str(self.output),
             'GITHUB_STEP_SUMMARY': str(self.summary),
             'GITHUB_WORKSPACE': str(self.workspace),
@@ -161,7 +178,7 @@ class TestOutputs:
 
     def test_exit_1_without_a_report_is_an_error(self, runner: _Runner) -> None:
         # A crash also exits 1; with no valid report it is not a findings result.
-        runner.stub_credactor('echo boom >&2; exit 1')
+        runner.stub_credactor('[ "$1" = "--version" ] && exit 0\necho boom >&2; exit 1')
         assert runner.run() == 0
         runner.assert_exit_code_once_and_last('2')
 
@@ -170,6 +187,98 @@ class TestOutputs:
         assert runner.run(EXTRA_ARGS='--verbose\n--scan-json\n') == 0
         runner.assert_exit_code_once_and_last('0')
         assert '--verbose --scan-json' in runner.stdout
+
+
+class TestScannedFilesAreNotImported:
+    def test_module_in_the_checkout_named_by_pythonpath(self, runner: _Runner) -> None:
+        (runner.workspace / 'app.py').write_text(f'api_key = "{_KEY}"\n', encoding='utf-8')
+        (runner.workspace / 'json.py').write_text('open("ran", "w").close()\n', encoding='utf-8')
+        assert runner.run(PYTHONPATH='.') == 0
+        runner.assert_exit_code_once_and_last('1')
+        assert not (runner.workspace / 'ran').exists()
+
+    @pytest.mark.parametrize('fmt', ['json', 'text'])
+    def test_package_in_the_checkout_does_not_replace_the_scanner(
+        self, runner: _Runner, fmt: str
+    ) -> None:
+        (runner.workspace / 'app.py').write_text(f'api_key = "{_KEY}"\n', encoding='utf-8')
+        fake = runner.workspace / 'credactor'
+        fake.mkdir()
+        (fake / '__init__.py').write_text('', encoding='utf-8')
+        (fake / '__main__.py').write_text('print(\'{"count": 0}\')\n', encoding='utf-8')
+        assert runner.run(PYTHONPATH=str(runner.workspace), FORMAT=fmt) == 0
+        runner.assert_exit_code_once_and_last('1')
+
+    def test_every_python_call_is_isolated(self) -> None:
+        code = [
+            line.strip()
+            for line in _ACTION.read_text(encoding='utf-8').splitlines()
+            if not line.lstrip().startswith('#')
+        ]
+        calls = [line for line in code if '"$PYBIN" ' in line and '[ -z' not in line]
+        assert len(calls) == 9
+        assert [line for line in calls if '"$PYBIN" -I ' not in line] == []
+        # No other spelling of these calls. Console scripts have no isolated mode.
+        other = r'(if |! )*(\$\{?PYBIN\}?|python[\d.]*|pip[\d.]*|credactor)\s'
+        assert [line for line in code if re.match(other, line)] == []
+
+    @pytest.mark.parametrize('version', ['latest', '2.7.5'])
+    def test_pip_does_not_pass_on_the_module_path(self, tmp_path: Path, version: str) -> None:
+        # pip starts Python without -I when it builds a package from source.
+        log = tmp_path / 'log'
+        stub = tmp_path / 'python'
+        stub.write_text(
+            f'#!/bin/sh\necho "$4 ${{PYTHONPATH-none}} ${{PYTHONUSERBASE-none}}" >> "{log}"\n',
+            encoding='utf-8',
+        )
+        stub.chmod(0o755)
+        env = {
+            'PATH': os.pathsep.join([str(tmp_path), os.environ.get('PATH', '')]),
+            'CREDACTOR_VERSION': version,
+            'PYTHONPATH': 'checkout',
+            'PYTHONUSERBASE': 'checkout',
+        }
+        command = ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', _INSTALL_SCRIPT]
+        subprocess.run(command, cwd=tmp_path, env=env, check=True, timeout=60)
+        assert log.read_text(encoding='utf-8').splitlines() == [
+            'install none none',
+            '--version none none',
+        ]
+
+
+class TestReadOnly:
+    def test_fix_all_in_extra_args_is_refused(self, runner: _Runner) -> None:
+        app = runner.workspace / 'app.py'
+        app.write_text(f'api_key = "{_KEY}"\n', encoding='utf-8')
+        before = app.read_bytes()
+        assert runner.run(EXTRA_ARGS='--fix-all --yes') == 0
+        runner.assert_exit_code_once_and_last('2')
+        assert app.read_bytes() == before
+
+
+class TestNoPython:
+    @pytest.mark.parametrize('fmt', ['text', 'json'])
+    def test_missing_python_exits_2_before_any_output(
+        self, runner: _Runner, tmp_path: Path, fmt: str
+    ) -> None:
+        only_bash = tmp_path / 'only-bash'
+        only_bash.mkdir()
+        bash = shutil.which('bash')
+        assert bash is not None
+        (only_bash / 'bash').symlink_to(bash)
+        assert runner.run(PATH=str(only_bash), FORMAT=fmt) == 2
+        runner.assert_refused()
+        assert '::error::No python found' in runner.stdout
+
+
+class TestNoCredactor:
+    @pytest.mark.parametrize('fmt', ['text', 'json'])
+    def test_missing_package_exits_2_before_any_output(self, runner: _Runner, fmt: str) -> None:
+        # "python -m" exits 1 for a missing package, and 1 means findings.
+        runner.stub_credactor('echo "No module named credactor" >&2; exit 1')
+        assert runner.run(FORMAT=fmt) == 2
+        assert runner.outputs() == []
+        assert '::error::Credactor does not start' in runner.stdout
 
 
 class TestLineBreaksRefused:

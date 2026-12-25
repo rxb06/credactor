@@ -12,9 +12,8 @@ example a password in a line) would still be flagged by a scan of this module
 alone; the repository self-scan skips it through ``.credactorignore``
 (``tests/*.py``). Snapshots store hash tokens, never the values themselves.
 
-Many cases record behaviour that a later hardening task changes on purpose.
-Their ``note`` names that task, so the snapshot diff in the fixing commit is
-expected and reviewable.
+Some cases record behaviour that may change later. Their ``note`` says so, so a
+snapshot diff in the commit that changes it is expected.
 """
 
 from __future__ import annotations
@@ -50,6 +49,29 @@ PEM_HEADER = '-----BEGIN ' + 'RSA PRIVATE KEY-----'
 PEM_FOOTER = '-----END ' + 'RSA PRIVATE KEY-----'
 PEM_BODY = 'MIIEowIBAAKCAQEA' + 'q8Zx3Kp9Wm2Nv7Lt4Rs6Yb1Hc5Jd0Fg3Ue8Io2Aa'
 
+_VENDOR_OPENAI = 'sk-proj-' + 'q9Wp2Lm8Rt4Wv6Yb1Nc3Pd5Fg7Hj0Sa2Ue4Io8Kx3Mz6'
+_VENDOR_ANTHROPIC = (
+    'sk-ant-api03-'
+    + 'm4Np8Qr2St6Uv0Wx3Yz5Ab7Cd9Ef1Gh3Ij5Kl7Mn9Op1Qr3St5Uv7Wx9Yz1Ab3Cd5Ef7Gh9Ij1Kl3Mn5Op7Qr9St1Uv'
+    + 'WxAA'
+)
+_VENDOR_HF = 'hf_' + 'AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh'
+_VENDOR_GROQ = 'gsk_' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uVwXyZ1234567890AbCdEf'
+_VENDOR_DOCKERHUB = 'dckr_pat_' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9'
+_VENDOR_DO = 'dop_v1_' + '0123456789abcdef' * 4
+_VENDOR_AZURE_STORAGE = 'AbCd12+/' * 10 + 'AbCd12' + '=='
+_VENDOR_VAULT = 'hvs.' + 'aB1cD2eF3gH4iJ5kL6' * 5
+_VENDOR_SLACK_WH = 'hooks.slack.com/services/' + 'T12345678/B12345678/' + 'AbCdEfGhIjKlMnOpQrStUvWx'
+_VENDOR_DISCORD_WH = (
+    'discord.com/api/v10/webhooks/' + '987654321012345678/' + 'aB1cD2eF3gH4iJ5kL6mN' * 3
+)
+_VENDOR_SENDGRID = (
+    'SG.' + 'aB1cD2eF3gH4iJ5kL6mN7o' + '.' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uVwXyZ1234567'
+)
+_VENDOR_STRIPE_WH = 'whsec_' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV'
+_VENDOR_SENTRY = 'sntryu_' + 'fedcba9876543210' * 4
+_VENDOR_GOOGLE_OAUTH = 'GOCSPX-' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9s'
+
 # Every constructed value, so the snapshot writer can mask any that appear in
 # a raw line or a log message even when it was not that finding's own value,
 # and the guards can check that none of them ever reaches a snapshot. The full
@@ -67,6 +89,20 @@ SECRETS = [
     CONN_PASSWORD,
     HEX,
     PEM_BODY,
+    _VENDOR_OPENAI,
+    _VENDOR_ANTHROPIC,
+    _VENDOR_HF,
+    _VENDOR_GROQ,
+    _VENDOR_DOCKERHUB,
+    _VENDOR_DO,
+    _VENDOR_AZURE_STORAGE,
+    _VENDOR_VAULT,
+    _VENDOR_SLACK_WH,
+    _VENDOR_DISCORD_WH,
+    _VENDOR_SENDGRID,
+    _VENDOR_STRIPE_WH,
+    _VENDOR_SENTRY,
+    _VENDOR_GOOGLE_OAUTH,
 ]
 
 
@@ -873,5 +909,149 @@ CASES: list[Case] = [
         setup=_setup_unreadable,
         posix_only=True,
         note='skipped when running as root, which can read a mode-0 file',
+    ),
+    Case(
+        id='fix-mask-mode',
+        files={
+            'app.py': _t(
+                f'token = "{GITHUB}"\npassword = "{"x9Kq2" + "Lm8Rt"}"\n# repeat: {GITHUB}\n'
+            ),
+            'app.js': _t(f'const stripeKey = "{STRIPE}";\n'),
+            'cfg.yaml': _t(f'jwt_token: {JWT}\n'),
+            'app.env': _t(f'SECRET_TOKEN={HEX}\n'),
+            'run.sh': _t(f'AWS_KEY={AWS}\n'),
+            'settings.xml': _t(f'<setting name="SlackToken" value="{SLACK}"/>\n'),
+        },
+        argv=('--replace-with', 'mask', '--fix-all', '--yes', '--no-backup', '.'),
+        answers=('y',),
+        note='mask mode across file types, length tiers, and stray-copy sweep',
+    ),
+    Case(
+        id='fix-mask-fallbacks',
+        files={
+            'app.py': _t(
+                f'token = "{GITHUB}"\n'
+                f'password = "{PASSWORD}"\n'
+                f'dsn = "{CONN}"\n'
+                f'api_key = "{STRONG}"\n'
+                f'secret_key = "{HEX[:16]}"\n'
+            ),
+            'key.pem': _t(f'{PEM_HEADER}\n{PEM_BODY}\n{PEM_FOOTER}\n'),
+        },
+        argv=('--replace-with', 'mask', '--fix-all', '--yes', '--no-backup', '.'),
+        answers=('y',),
+        note='non-maskable values fall back to REDACTED_BY_CREDACTOR; PEM block refused',
+    ),
+    Case(
+        id='fix-mask-keep-flags',
+        files={'app.py': _t(f'token = "{GITHUB}"\naws = "{AWS}"\n')},
+        argv=(
+            '--replace-with',
+            'mask',
+            '--keep-start',
+            '0',
+            '--keep-end',
+            '2',
+            '--fix-all',
+            '--yes',
+            '--no-backup',
+            '.',
+        ),
+        answers=('y',),
+        note='custom keep-start and keep-end limits',
+    ),
+    Case(
+        id='fix-mask-interactive',
+        files={'app.py': _t(f'token = "{GITHUB}"\naws = "{AWS}"\n')},
+        argv=('--replace-with', 'mask', '--no-backup', '.'),
+        answers=('y', 'y', 'n'),
+        note='mask confirmation first, then approve first finding and skip second',
+    ),
+    Case(
+        id='fix-mask-declined',
+        files={'app.py': _t(f'token = "{GITHUB}"\n')},
+        argv=('--replace-with', 'mask', '--fix-all', '--yes', '--no-backup', '.'),
+        answers=('n',),
+        note='declining the mask prompt exits 1 with files unchanged',
+    ),
+    Case(
+        id='fix-mask-no-tty',
+        files={'app.py': _t(f'token = "{GITHUB}"\n')},
+        argv=('--replace-with', 'mask', '--fix-all', '--yes', '--no-backup', '.'),
+        note='mask mode without a terminal aborts with exit 1 and no file changes',
+    ),
+    Case(
+        id='mask-rescan-clean',
+        files={
+            '.credactor.toml': _t('entropy_threshold = 0.0\n'),
+            'app.py': _t(
+                f'token = "{"ghp_" + "...." + "e4Io"}"\n'
+                f'aws = "{"AK" + "...." + "LE"}"\n'
+                f'short = "{"x" + "...." + "8"}"\n'
+            ),
+        },
+        argv=('--ci', '--replace-with', 'mask', '.'),
+        note='masked tree re-scans clean even at entropy_threshold = 0.0',
+    ),
+    Case(
+        id='ingest-fix-mask',
+        files={
+            'app.py': _t(
+                f'# item_a: {"m7Qp3" + "Xz9Lk2Wv5Nb8Rt4Y"}\n'
+                f'# item_b: {"client_1234" + ":" + "s3cr3t99887766"}\n'
+            ),
+            'gl.json': _gitleaks(
+                [
+                    _gl('generic-api-key', 'app.py', 1, 'm7Qp3' + 'Xz9Lk2Wv5Nb8Rt4Y'),
+                    _gl('generic-api-key', 'app.py', 2, 'client_1234' + ':' + 's3cr3t99887766'),
+                ]
+            ),
+        },
+        argv=(
+            '--from-gitleaks',
+            'gl.json',
+            '--replace-with',
+            'mask',
+            '--fix-all',
+            '--yes',
+            '--no-backup',
+            '.',
+        ),
+        answers=('y',),
+        note='ingested maskable token is masked; id:secret pair gets sentinel',
+    ),
+    Case(
+        id='mask-flag-errors',
+        files={'app.py': _t('x = 1\n')},
+        argv=('--keep-end', '2', '.'),
+        note='--keep-end without --replace-with mask exits 2',
+    ),
+    Case(
+        id='vendor-signatures',
+        files={
+            'app.py': _t(
+                f'a = "{_VENDOR_OPENAI}"\n'
+                f'b = "{_VENDOR_ANTHROPIC}"\n'
+                f'c = "{_VENDOR_GOOGLE_OAUTH}"\n'
+                f'd = "{_VENDOR_DISCORD_WH}"\n'
+            ),
+            'app.js': _t(f'const g = "{_VENDOR_GROQ}";\nconst h = "{_VENDOR_HF}";\n'),
+            'app.env': _t(
+                f'AZURE_CONN=DefaultEndpointsProtocol=https;AccountKey={_VENDOR_AZURE_STORAGE}\n'
+                f'STRIPE_HOOK={_VENDOR_STRIPE_WH}\n'
+            ),
+            'cfg.yaml': _t(f'vault: "{_VENDOR_VAULT}"\ndo: "{_VENDOR_DO}"\n'),
+            'run.sh': _t(
+                f'export SG_KEY="{_VENDOR_SENDGRID}"\nexport SLACK_HOOK="https://{_VENDOR_SLACK_WH}"\n'
+            ),
+            'web.xml': _t(
+                '<configuration>\n'
+                f'  <add key="Docker" value="{_VENDOR_DOCKERHUB}" />\n'
+                f'  <setting name="Sentry" value="{_VENDOR_SENTRY}" />\n'
+                '</configuration>\n'
+            ),
+        },
+        argv=('--fix-all', '--yes', '--no-backup', '--replace-with', 'env', '.'),
+        note='vendor key rules across file types in env mode',
     ),
 ]

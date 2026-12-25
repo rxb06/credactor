@@ -15,15 +15,6 @@
     "severity": "high",
     "type": "pattern:JWT token",
     "value": "8c5a659e7f42eb95"
-   },
-   {
-    "commit": null,
-    "line": 1,
-    "preview": "d631f4d08459385d",
-    "raw": "\\nsection:\\n  token: <v:8c5a659e7f42eb95>\\n",
-    "severity": "high",
-    "type": "multiline:JWT token",
-    "value": "8c5a659e7f42eb95"
    }
   ],
   "single.py": [
@@ -45,15 +36,6 @@
     "raw": "  key: <v:b8498412b57d7cac>",
     "severity": "critical",
     "type": "pattern:GitHub token",
-    "value": "b8498412b57d7cac"
-   },
-   {
-    "commit": null,
-    "line": 1,
-    "preview": "b8498412b57d7cac",
-    "raw": "\\n  key: <v:b8498412b57d7cac>\\n",
-    "severity": "critical",
-    "type": "multiline:GitHub token",
     "value": "b8498412b57d7cac"
    }
   ]

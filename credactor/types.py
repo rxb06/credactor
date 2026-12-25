@@ -33,15 +33,25 @@ class Finding(TypedDict):
     value_preview:  ``full_value`` cut to 60 characters. Truncated, NOT
                     masked: for most keys it is the whole secret. Never
                     display or log it; use ``utils.mask_secret``.
-    raw:            the source line containing the finding (rstripped).
-                    For a ``multiline:`` finding, the whole block, with line
-                    breaks written as ``\\n`` (at most 8 KB).
+    raw:            the finding's own source line (rstripped), or the value
+                    with line breaks written as ``\\n`` when a ``multiline:``
+                    value spans lines.
     commit:         optional 12-char commit prefix when the finding came
                     from git-history scanning or an external scanner's
                     git source metadata.
     refuse_reason:  optional; set when the finding is reported but must
                     never drive a rewrite (for example a path under .git).
                     The redactor counts it unresolved and says why.
+    no_sweep:       optional; set on a value cut out of a wider match (the
+                    password of a connection string). It is replaced where it
+                    was found but never swept from the rest of the file: a
+                    short password can equal an ordinary word in the code.
+    hidden:         optional; set when a finding was merged from a ``no_sweep``
+                    part that reports must keep completely hidden even though
+                    the surviving duplicate sweeps.
+    url_password:   optional; bare password for a password part cut out of a
+                    connection string, so report masking hides copies of the
+                    bare password without parsing query-part values.
     """
 
     file: str
@@ -53,6 +63,9 @@ class Finding(TypedDict):
     raw: str
     commit: NotRequired[str]
     refuse_reason: NotRequired[str]
+    no_sweep: NotRequired[bool]
+    hidden: NotRequired[bool]
+    url_password: NotRequired[str]
 
 
 # Severity ordering, highest first. Shared by the scanner's per-line span dedup

@@ -1,0 +1,109 @@
+{
+ "argv": [
+  "--replace-with",
+  "mask",
+  "--fix-all",
+  "--yes",
+  "--no-backup",
+  "."
+ ],
+ "case": "fix-mask-mode",
+ "exit": 0,
+ "findings": {
+  "app.env": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "6721246223140285",
+    "raw": "SECRET_TOKEN=<v:6721246223140285>",
+    "severity": "high",
+    "type": "variable:SECRET_TOKEN",
+    "value": "6721246223140285"
+   }
+  ],
+  "app.js": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "3535ae411c51e493",
+    "raw": "const stripeKey = \"<v:3535ae411c51e493>\";",
+    "severity": "critical",
+    "type": "pattern:Stripe live key",
+    "value": "3535ae411c51e493"
+   }
+  ],
+  "app.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "b8498412b57d7cac",
+    "raw": "token = \"<v:b8498412b57d7cac>\"",
+    "severity": "critical",
+    "type": "pattern:GitHub token",
+    "value": "b8498412b57d7cac"
+   },
+   {
+    "commit": null,
+    "line": 2,
+    "preview": "bbc133fd72e623ed",
+    "raw": "password = \"<v:bbc133fd72e623ed>\"",
+    "severity": "high",
+    "type": "variable:password",
+    "value": "bbc133fd72e623ed"
+   },
+   {
+    "commit": null,
+    "line": 3,
+    "preview": "b8498412b57d7cac",
+    "raw": "# repeat: <v:b8498412b57d7cac>",
+    "severity": "critical",
+    "type": "pattern:GitHub token",
+    "value": "b8498412b57d7cac"
+   }
+  ],
+  "cfg.yaml": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "d631f4d08459385d",
+    "raw": "jwt_token: <v:8c5a659e7f42eb95>",
+    "severity": "high",
+    "type": "pattern:JWT token",
+    "value": "8c5a659e7f42eb95"
+   }
+  ],
+  "run.sh": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "1a5d44a2dca19669",
+    "raw": "AWS_KEY=<v:1a5d44a2dca19669>",
+    "severity": "critical",
+    "type": "pattern:AWS access key",
+    "value": "1a5d44a2dca19669"
+   }
+  ],
+  "settings.xml": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "df1b0737a6ef1482",
+    "raw": "<setting name=\"SlackToken\" value=\"<v:df1b0737a6ef1482>\"/>",
+    "severity": "critical",
+    "type": "pattern:Slack token",
+    "value": "df1b0737a6ef1482"
+   }
+  ]
+ },
+ "log": [],
+ "note": "mask mode across file types, length tiers, and stray-copy sweep",
+ "reported": true,
+ "tree_after": {
+  "app.env": "aff5d2f3ed63a0e9",
+  "app.js": "4a8cbb2629f6b72f",
+  "app.py": "314b87d96428d9b5",
+  "cfg.yaml": "fb0bdda2492b1249",
+  "run.sh": "3af320b89d29ce8d",
+  "settings.xml": "e463a37860fbeee9"
+ }
+}

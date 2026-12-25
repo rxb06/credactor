@@ -38,6 +38,9 @@ _FINDING_KEYS = {
     'raw',
     'commit',
     'refuse_reason',
+    'no_sweep',
+    'hidden',
+    'url_password',
 }
 
 # Temp files are named randomly by mkstemp. If one is ever left behind, record
@@ -196,6 +199,9 @@ def run_case(
     monkeypatch.chdir(root)
     if case.answers:
         monkeypatch.setattr(sys, 'stdin', _TTYInput(''.join(a + '\n' for a in case.answers)))
+        # The user answers at a terminal; output is captured, so say the
+        # prompt stream is one too.
+        monkeypatch.setattr(cli, '_is_terminal', lambda _stream: True)
     capture = _Capture()
     logger.addHandler(capture)
     try:

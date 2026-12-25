@@ -21,7 +21,7 @@
  "log": [
   [
    "DEBUG",
-   "app.py (commit c2):1 assignment scan skipped \u2014 runtime/dynamic lookup",
+   "app.py (commit c2):1 assignment scan skipped: runtime or dynamic lookup",
    1
   ]
  ],

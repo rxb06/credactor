@@ -9,7 +9,9 @@ credactor --dry-run /path/to/project
 ```
 
 Shows findings without touching files. If you installed with pip into the
-active environment, `python -m credactor` works too.
+active environment, `python -I -m credactor` works too. Without `-I`, Python
+looks for modules in the current directory and in the folders of `PYTHONPATH`
+first, so do not leave it out inside a repository you do not trust.
 
 Gitignored files, usually including a local `.env`, are skipped when walking a
 directory. The text report lists them under "not scanned -- covered by
@@ -28,19 +30,19 @@ Scanning: /path/to/project
 ======================================================================
 
   FILE: deploy/settings.yaml
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line    8  [HIGH]  [pattern:connection string]
            database_url: "post[REDACTED]"
 
   FILE: src/auth.py
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line   44  [CRITICAL]  [pattern:GitHub token]
            GITHUB_TOKEN = "ghp_[REDACTED]"
   Line   52  [HIGH]  [pattern:JWT token]
            refresh = "eyJh[REDACTED]"
 
   FILE: src/config.py
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line   12  [CRITICAL]  [pattern:AWS access key]
            AWS_KEY = "AKIA[REDACTED]"
   Line   15  [HIGH]  [variable:db_password]
@@ -67,6 +69,8 @@ credactor /path/to/project
   Value    : post[REDACTED]
 
   Replace? [y/N]: y
+[WARN] Plaintext backup created beside original file.
+  Use --secure-delete to auto-wipe, --secure-backup-dir to store outside repo, or --no-backup to skip.
   -> Replaced.
 ```
 
@@ -75,7 +79,8 @@ holds the original secret in plaintext, and Credactor does not add it to
 `.gitignore`, so a plain `git add .` would stage it. Add `*.bak` and
 `*.credactor.tmp` to `.gitignore` and delete the backups once you have checked
 the result, or pass `--secure-backup-dir DIR` (outside the repository) on the
-fix run.
+fix run. A `.env.bak` that is not ignored is reported by the next scan. It is never
+rewritten, so another `--fix-all` counts it as failed and exits 1.
 
 ## 3. Batch redact
 
@@ -99,12 +104,12 @@ credactor --fix-all /path/to/project
   Reminder: rotate / revoke any credentials that were just redacted.
   SECURITY: .bak backup files contain original credentials in PLAINTEXT.
             Use --secure-backup-dir to store backups outside the repo,
-            or --secure-delete to overwrite backups after verification.
+            or --secure-delete to wipe each backup right after its file is rewritten.
             At minimum, delete .bak files before committing.
 ======================================================================
 ```
 
-In a script, CI job, or piped run there is no TTY to answer the prompt, so the run aborts. Pass `--yes` / `-y` to skip it:
+In a script, CI job, or piped run there is no TTY to answer the prompt, so the run aborts. Pass `--yes` / `-y` to skip it (`--yes` does not skip the `--replace-with mask` confirmation):
 
 ```bash
 credactor --fix-all --yes /path/to/project
@@ -130,9 +135,35 @@ AWS_KEY = os.environ["AWS_ACCESS_KEY"]
 DB_PASSWORD = os.environ["DB_PASSWORD"]
 ```
 
-Language-aware: `.js` and `.ts` get `process.env["AWS_ACCESS_KEY"]`, `.go` gets `os.Getenv("AWS_ACCESS_KEY")`, `.rb` gets `ENV['AWS_ACCESS_KEY']`, Java and Kotlin get `System.getenv(...)`, and PHP gets `getenv(...)`. Every other file type gets a `${AWS_ACCESS_KEY}` placeholder, which is a real lookup only where something expands it (a shell script, a `.env` loader, many config tools). In C# it stays a plain string, and in Terraform it reads as a reference that does not exist, so the config fails to validate; use the sentinel for both.
+Language-aware: `.js` and `.ts` get `process.env["AWS_ACCESS_KEY"]`, `.go` gets `os.Getenv("AWS_ACCESS_KEY")`, `.rb` gets `ENV['AWS_ACCESS_KEY']`, Java and Kotlin get `System.getenv(...)`, and PHP gets `getenv(...)`. Every other file type gets a `${AWS_ACCESS_KEY}` placeholder, which is a real lookup only where something expands it (a shell script, a `.env` loader, many config tools). In `.sh`, `.bash`, `.env`, and `.env.*` files, a standalone single-quoted secret becomes `"${VAR}"`, and a secret inside a longer single-quoted string becomes `REDACTED_BY_CREDACTOR`. In C# it stays a plain string, and in Terraform it reads as a reference that does not exist, so the config fails to validate; use the sentinel for both.
 
 Env mode writes the lookup, not the import: the Python "After" above only runs if the file already has `import os`, so add it (or your language's equivalent) if it is missing. The env-var name comes from the finding: a recognised provider key (the `AKIA…` pattern) maps to its canonical name (`AWS_ACCESS_KEY`), while a plain credential variable keeps its own name (`DB_PASSWORD`).
+
+### Partial masks (`--replace-with mask`)
+
+Keep a few leading and trailing characters of each token so you can match placeholders back to an external secret store (add `--keep-start 0` if your store already shows the last four characters):
+
+```bash
+credactor --replace-with mask --fix-all /path/to/project
+```
+
+Before:
+
+```python
+GITHUB_TOKEN = "ghp_…e4Io"
+AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
+DB_PASSWORD = "Summer2024!"
+```
+
+After:
+
+```python
+GITHUB_TOKEN = "ghp_....e4Io"
+AWS_KEY = "AK....LE"
+DB_PASSWORD = "REDACTED_BY_CREDACTOR"
+```
+
+Mask mode asks for terminal confirmation on every run that writes files, and `--yes` does not skip that prompt.
 
 ## 5. Pre-commit hook
 
@@ -154,7 +185,7 @@ With the pre-commit framework, use the published hook:
 ```yaml
 repos:
   - repo: https://github.com/rxb06/credactor
-    rev: v2.7.5
+    rev: v2.8.0
     hooks:
       - id: credactor
 ```
@@ -187,6 +218,8 @@ Clean output:
 
 ```
 Scanning: /path/to/project
+  Note: Credactor scans forward (into subdirectories) only.
+  For best results, point it at your project root directory.
 
 [OK] No hardcoded credentials detected at the current sensitivity (entropy floor 3.5). Review weak or short secrets manually.
 ```
@@ -195,7 +228,7 @@ Finding staged:
 
 ```
   FILE: src/new_feature.py
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line    5  [CRITICAL]  [pattern:Stripe live key]
            STRIPE_KEY = "sk_l[REDACTED]"
 ```
@@ -205,12 +238,13 @@ Exit 1 blocks the commit.
 ## 6. GitHub Actions
 
 The simplest route is the project's own Action. It always runs with `--ci`, so
-it never rewrites the checkout, and it fails the step on findings or errors:
+Credactor never redacts files in the checkout, and it fails the step on findings
+or errors:
 
 ```yaml
 steps:
   - uses: actions/checkout@v7
-  - uses: rxb06/credactor@v2.7.5
+  - uses: rxb06/credactor@v2.8.0
 ```
 
 See [ci_integration.md](ci_integration.md) for every Action input and output,
@@ -268,7 +302,7 @@ Save JSON as artifact:
   run: credactor --ci --format json . > credential-report.json
 
 - name: Upload report
-  uses: actions/upload-artifact@v4
+  uses: actions/upload-artifact@v7
   if: always()
   with:
     name: credential-report
@@ -285,12 +319,12 @@ credactor --scan-history .
 
 ```
   FILE: src/old_config.py (commit a1b2c3d4e5f6)
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line   22  [CRITICAL]  [pattern:AWS access key]
            AWS_SECRET = "AKIA[REDACTED]"
 ```
 
-Scans the 100 most recent file-changing commits and warns if the repository has more than 100 commits.
+Scans the 100 most recent file-changing commits and warns if there are older ones.
 The scan is read-only: it never rewrites files, even with `--fix-all`. Findings
 include the commit hash.
 
@@ -351,7 +385,7 @@ credactor --scan-json .          # interactive: findings go straight
 `.credactor.toml`:
 
 ```toml
-entropy_threshold = 3.0
+entropy_threshold = 2.5   # values of 6 or 7 characters never reach 3.0
 min_value_length = 6
 
 skip_dirs = ["third_party", "generated"]
@@ -361,7 +395,7 @@ extra_safe_values = ["test_token_abc_123", "mock_api_key_xyz"]
 replacement = "TODO_REPLACE_WITH_ENV_VAR"
 ```
 
-Picked up from the scan target or up to 5 parent directories, stopping at the project root. The nearest file wins and is the only one loaded. A config found above the project root is refused: an error is printed and the scan uses defaults. You can load one explicitly with `--config` outside CI, but under `--ci` an outside-root `--config` exits 2. An explicit `--config` that is missing or invalid also exits 2, while a discovered config that fails to parse only warns.
+Picked up from the scan target or up to 5 parent directories, stopping at the project root. The nearest file wins and is the only one loaded. A config found above the project root is refused: an error is printed and the scan uses defaults. You can load one explicitly with `--config` outside CI, but under `--ci` an outside-root `--config` exits 2. An explicit `--config` that is missing or invalid also exits 2, while a discovered config that has a TOML syntax error or is not UTF-8 only warns.
 
 ## 11. XML config files
 
@@ -378,7 +412,7 @@ Detects credentials in XML attributes regardless of attribute order:
 
 ```
   FILE: web.config
-  ────────────────────────────────────────────────────────────
+  ------------------------------------------------------------
   Line    3  [HIGH]  [xml-attr:DatabasePassword]
                <add key="DatabasePassword" value="s3cr[REDACTED]" />
   Line    4  [HIGH]  [xml-attr:ApiKey]
@@ -396,7 +430,7 @@ MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB...
 ```
 
 ```
-  Line   1  [CRITICAL]  [pattern:private key block]
+  Line    1  [CRITICAL]  [pattern:private key block]
            PRIV[REDACTED]
 ```
 
@@ -421,7 +455,7 @@ credactor --from-gitleaks gitleaks.json --fix-all --yes .
 trufflehog filesystem . --no-verification --json > trufflehog.json
 credactor --from-trufflehog trufflehog.json --ci .
 
-# Betterleaks JSON report (use `betterleaks dir`, not `betterleaks detect`)
+# Betterleaks 1.x JSON report (use `betterleaks dir`, not `betterleaks detect`)
 betterleaks dir . -f json -r bl.json
 credactor --from-betterleaks bl.json --dry-run .
 ```
@@ -432,7 +466,9 @@ report holds every secret it found in plaintext and is not scanned itself
 `gitleaks dir . -f json -r /tmp/gitleaks.json`) or delete it after the run.
 Regenerate the report whenever the tree changes.
 
-The target must be a **directory** (the repository root): file paths in the report are resolved relative to it, so a file target is rejected with exit 2. Ingestion also cannot be combined with `--scan-history`. Multi-line findings (PEM private keys) are never redacted by either path: native ones are refused, ingested ones fail the line-based value match (both warned, exit 1); rotate the key and remove the block manually (see Example 12).
+In a git repository TruffleHog also reads `.git`. Findings there are reported but never rewritten, so the run exits 1. To leave them out, put the line `(^|/)\.git/` in a file and pass it to TruffleHog with `--exclude-paths`.
+
+The target must be a **directory** (the repository root): file paths in the report are resolved relative to it, so a file target is rejected with exit 2. Ingestion also cannot be combined with `--scan-history`. Multi-line findings (PEM private keys) are never redacted, native or ingested: both are refused with a warning and the run exits 1. Rotate the key and remove the block manually (see Example 12).
 
 Pin the report paths in `.credactor.toml` instead of passing the flags:
 

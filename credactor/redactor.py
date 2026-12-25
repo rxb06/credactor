@@ -1,5 +1,5 @@
 """
-File modification: backup, batch replacement, env-var mode.
+File modification: backup, batch replacement, env-var and partial-mask modes.
 """
 
 from __future__ import annotations
@@ -13,22 +13,30 @@ import stat
 import string
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from ._log import logger
+from ._log import logger, use_log_masker
 from .config import DEFAULT_REPLACEMENT, Config
-from .patterns import _is_hash_context_at, _known_format
+from .literals import Spans, expression_spots
+from .masking import mask_spans, partial_mask
+from .patterns import ASSIGNMENT_RE, VALUE_PATTERN_ENV_NAMES, _hash_keyed, _known_format
+from .scanner import scan_line
+from .shell import _read_shell, _shell_line_states
 from .suppressions import AllowList, has_inline_suppression
 from .types import Finding
 from .utils import (
     OutputMasker,
+    _Hidden,
+    conn_string_passwords,
     detect_encoding,
     group_by_file,
+    hidden_values,
     in_git_dir,
     is_within_root,
-    mask_secret,
+    mask_value,
     relativize,
     sanitize_for_display,
 )
@@ -48,11 +56,13 @@ def _make_replacement(
     bare env expression (e.g. ``os.environ["X"]``) that would be left nested
     inside the original quotes if it merely replaced the bare value; it is False
     for ``${X}`` interpolations (shell/YAML belong inside the quotes) and for
-    sentinel/custom modes (which stay quoted).
+    sentinel, custom, and mask modes (which stay quoted).
 
     Modes (config.replace_mode):
       - 'env':                 language-aware env var reference
                                (e.g. os.environ["VAR_NAME"]).
+      - 'mask':                partial mask via ``partial_mask``, or
+                               DEFAULT_REPLACEMENT when the value is not maskable.
       - 'sentinel' / 'custom': returns config.custom_replacement
                                (default 'REDACTED_BY_CREDACTOR').
     """
@@ -68,6 +78,15 @@ def _make_replacement(
         # ${X} interpolations stay inside the source quotes; bare expressions
         # (os.environ[...], process.env[...], ...) replace the quoted literal.
         return ref, not ref.startswith('${')
+    if config.replace_mode == 'mask':
+        if finding.get('no_sweep'):
+            return DEFAULT_REPLACEMENT, False
+        mask, _ = partial_mask(
+            finding['full_value'],
+            config.mask_keep_start,
+            config.mask_keep_end,
+        )
+        return mask or DEFAULT_REPLACEMENT, False
 
     return config.custom_replacement, False
 
@@ -82,8 +101,14 @@ def _derive_env_var_name(finding: Finding) -> str:
         if '.' in name:
             name = name.rsplit('.', 1)[1]
         raw = name.upper().replace('-', '_')
-    # pattern:AWS access key -> AWS_ACCESS_KEY
-    elif ftype.startswith(('pattern:', 'xml-attr:')):
+    # pattern:OpenAI API key -> OPENAI_API_KEY, pattern:AWS access key -> AWS_ACCESS_KEY
+    elif ftype.startswith('pattern:'):
+        label = ftype.split(':', 1)[1]
+        raw = VALUE_PATTERN_ENV_NAMES.get(label) or label.upper().replace(' ', '_').replace(
+            '-', '_'
+        )
+    # xml-attr:ApiKey -> APIKEY
+    elif ftype.startswith('xml-attr:'):
         label = ftype.split(':', 1)[1]
         raw = label.upper().replace(' ', '_').replace('-', '_')
     # external:gitleaks:aws-access-token -> AWS_ACCESS_TOKEN
@@ -153,44 +178,34 @@ def _env_ref_for_language(var_name: str, ext: str) -> str:
     return f'${{{var_name}}}'
 
 
-def _replace_quoted(original: str, full_value: str, replacement: str, at: int) -> str:
+def _replace_quoted(
+    original: str, full_value: str, replacement: str, at: int, spots: list[tuple[int, int]]
+) -> str:
     """Insert a bare env expression in place of a *quoted* credential literal,
     consuming the surrounding quotes so it isn't left nested inside them
     (api_key = "os.environ[...]" would be invalid syntax).
 
-    When the value is not a standalone quoted literal — e.g. a secret embedded
-    in a larger string such as a Bearer header or a connection URL — a bare
-    expression cannot be inserted without breaking the surrounding quotes, so
-    the secret is replaced with the sentinel instead (always valid).
+    SR-25: only a literal in *spots* takes the expression (see
+    literals.expression_spots). Anywhere else, such as inside a larger string, next
+    to another literal or as the key of an object, the secret is replaced with the
+    sentinel instead (always valid).
     """
-    for q in ('"', "'"):
-        token = f'{q}{full_value}{q}'
-        pos = original.find(token)
-        if pos >= 0:
-            # SR-25: only a plain literal takes the bare expression. A letter
-            # before the opening quote is a string prefix (b, r, f, u) that
-            # would glue onto the expression (bos.environ). A quote right after
-            # the closing one, spaces allowed, is a longer quote run ("""...""")
-            # or implicit concatenation, either of which would leave a stray
-            # literal next to the expression. A token inside a literal opened
-            # earlier on the line (a JSON document held in a single-quoted
-            # string) would turn into code text inside that string.
-            before = original[pos - 1] if pos else ''
-            end = pos + len(token)
-            following = original[end:].lstrip(' \t')[:1]
-            if before.isalpha() or following in ('"', "'") or _inside_literal(original, pos):
-                break
-            other = '"' if q == "'" else "'"
-            # If the bare expression carries `other`-quotes and the matched
-            # token is itself nested inside an enclosing `other`-quoted literal
-            # (so `other` still appears once the token is removed), inlining the
-            # expression would break that outer string — e.g.
-            # auth = "Bearer 'KEY'"  ->  auth = "Bearer os.environ["X"]".
-            # Fall back to the sentinel, which is always valid.
-            if other in replacement and other in original.replace(token, '', 1):
-                break
-            return original[:pos] + replacement + original[end:]
-    return original[:at] + DEFAULT_REPLACEMENT + original[at + len(full_value) :]
+    for start, end in spots:
+        if original[start + 1 : end - 1] == full_value:
+            break
+    else:
+        start, end, replacement = at, at + len(full_value), DEFAULT_REPLACEMENT
+    _shift_spots(spots, start, end, len(replacement))
+    return original[:start] + replacement + original[end:]
+
+
+def _shift_spots(spots: list[tuple[int, int]], start: int, end: int, length: int) -> None:
+    """Keep *spots* right after *start* to *end* on their line became *length*
+    characters: the ones behind it move, the one it was in is gone."""
+    by = length - (end - start)
+    spots[:] = [
+        (s + by, e + by) if s >= end else (s, e) for s, e in spots if s >= end or e <= start
+    ]
 
 
 # The scanners that write the reports are Go programs, whose word boundary is
@@ -198,23 +213,39 @@ def _replace_quoted(original: str, full_value: str, replacement: str, at: int) -
 _WORD_CHARS = frozenset(string.ascii_letters + string.digits + '_')
 
 
-def _inside_literal(line: str, pos: int) -> bool:
-    """Whether *pos* on *line* falls inside a string literal opened earlier on
-    the line. A backslash escapes the next character inside a literal."""
-    open_quote = ''
-    i = 0
-    while i < pos:
-        ch = line[i]
-        if open_quote:
-            if ch == '\\':
-                i += 2
-                continue
-            if ch == open_quote:
-                open_quote = ''
-        elif ch in '"\'`':
-            open_quote = ch
-        i += 1
-    return bool(open_quote)
+def _is_shell_or_env_file(filepath: str) -> bool:
+    """Whether *filepath* is a shell script or dotenv file."""
+    path = Path(filepath)
+    if path.suffix.lower() in ('.sh', '.bash', '.env'):
+        return True
+    name = path.name.lower()
+    return name in ('.env', 'env') or name.startswith(('.env.', '.env-'))
+
+
+def _replace_env_in_shell(
+    original: str, value: str, replacement: str, at: int, state: list[str] | None = None
+) -> str:
+    """Insert an env placeholder into a shell or dotenv line.
+
+    Single quotes suppress ``${VAR}``, so they become double quotes when they hold
+    the secret alone. Where they hold other text too, and in a heredoc with a quoted
+    end word, the sentinel goes in instead. *state* is what is open where the line
+    starts (see _shell_line_states), or None when that is not known.
+    """
+    end = at + len(value)
+    if state == ['raw']:
+        return original[:at] + DEFAULT_REPLACEMENT + original[end:]
+    open_ = list(state or [])
+    _read_shell(original, open_, at)
+    # With nothing known, an apostrophe that no other one follows is plain text.
+    quoted = open_[-1:] in (["'"], ["$'"]) and (state is not None or "'" in original[end:])
+    if not quoted:
+        return original[:at] + replacement + original[end:]
+    before = list(state or [])
+    _read_shell(original, before, at - 1)
+    if [*before, "'"] == open_ and original.startswith("'", end):
+        return original[: at - 1] + '"' + replacement + '"' + original[end + 1 :]
+    return original[:at] + DEFAULT_REPLACEMENT + original[end:]
 
 
 def _value_position(line: str, finding: Finding) -> int | None:
@@ -261,18 +292,105 @@ def _is_key_block(text: str) -> bool:
     return begin >= 0 and 'PRIVATE KEY' in upper and upper.find('-----END', begin) > begin
 
 
+def _whole_key_lines(findings: list[Finding]) -> set[tuple[str, int]]:
+    """The (file, line) of each finding whose value is a whole private key on
+    one line and may be replaced. Only a report names such a value."""
+    return {
+        (f['file'], f['line'])
+        for f in findings
+        if f['type'].startswith('external:')
+        and _is_key_block(f['full_value'])
+        and '\n' not in f['full_value']
+        and '\r' not in f['full_value']
+        and not _is_key_header(f)
+        and not f.get('refuse_reason')
+    }
+
+
+def _is_key_header(finding: Finding) -> bool:
+    """Whether *finding* stands for a private key by its header line. It is not
+    replaced itself, since that would leave the key without its header."""
+    value = finding['full_value']
+    return finding['type'].endswith('private key block') or (
+        _holds_key_marker(value) and not _is_key_block(value)
+    )
+
+
+# The scan reports only the key on a key's line, so replacing the key alone would
+# end the run as resolved with the other secret unseen.
+_BESIDE_KEY_REASON = (
+    'another secret stands on this line beside the private key; once the key is '
+    'gone, the next scan reports it, so run credactor again'
+)
+
+
+def _values_by_line(findings: list[Finding]) -> dict[tuple[str, int], list[str]]:
+    """The values found on each (file, line), without the headers of keys."""
+    values: dict[tuple[str, int], list[str]] = {}
+    for f in findings:
+        if not _is_key_header(f):
+            values.setdefault((f['file'], f['line']), []).append(f['full_value'])
+    return values
+
+
+def _secret_beside_key(
+    header: Finding, on_line: list[str], config: Config, allowlist: AllowList | None
+) -> bool:
+    """Whether the line of *header*, the scan's own finding with the whole line
+    as its value, still holds a secret without the values *on_line*."""
+    text = header['full_value']
+    for value in sorted(on_line, key=len, reverse=True):
+        text = text.replace(value, DEFAULT_REPLACEMENT)
+    if _holds_key_marker(text):
+        return False  # refused for the marker, see _apply_findings
+    return bool(scan_line(header['line'], text, header['file'], config=config, allowlist=allowlist))
+
+
+def _warn_key_header(filepath: str, lineno: int) -> None:
+    logger.warning(
+        '%s:%d: refusing to redact a multi-line private key block: '
+        'replacing its header line would leave the key material in the '
+        'file while the next scan reports it clean. Rotate the key and '
+        'remove the block manually.',
+        filepath,
+        lineno,
+    )
+
+
+def _format_url_part_replacement(finding: Finding, value: str, replacement: str) -> str:
+    """Keep the ':' before and the '@' after a URL password when the
+    finding includes them."""
+    if (
+        finding['type'] == 'pattern:connection string'
+        and finding.get('no_sweep')
+        and value.startswith(':')
+        and '@' in value
+    ):
+        # The password itself can start with ':' or hold an '@'.
+        password = finding.get('url_password')
+        if value == password:
+            return replacement
+        if password and value.startswith(':' + password):
+            return ':' + replacement + value[1 + len(password) :]
+        return ':' + replacement + value[value.index('@') :]
+    return replacement
+
+
 def _replace_one(
     lines: list[str],
     finding: Finding,
     config: Config,
     filepath: str,
     marker_lines: dict[int, bool],
+    shell_states: list[list[str] | None],
+    spots: Spans,
 ) -> str:
     """Replace *finding* in *lines*, warning when it cannot be. Returns
     'replaced', 'failed', or 'refused' for a replacement refused on purpose.
     *marker_lines* caches, per line index, whether the line holds a key marker
-    (a replacement never adds one, and a marker line is only ever changed when
-    the whole key goes)."""
+    (a replacement never adds one, and takes away all of them or none).
+    *shell_states* is filled once per shell script, for env mode, and *spots* holds
+    the literals that env mode may replace whole."""
     lineno = finding['line']
     value = finding['full_value']
     idx = lineno - 1
@@ -310,10 +428,25 @@ def _replace_one(
             )
         return 'failed'
     replacement, takes_quotes = _make_replacement(finding, config, filepath)
+    if finding.get('no_sweep') and config.replace_mode == 'env':
+        # A part cut out of a connection string sits inside the URL, and one
+        # env var cannot stand for a piece of it, so it takes the sentinel.
+        replacement, takes_quotes = DEFAULT_REPLACEMENT, False
     if takes_quotes:
-        new_line = _replace_quoted(original, value, replacement, at)
+        new_line = _replace_quoted(original, value, replacement, at, spots.get(idx, []))
+    elif (
+        config.replace_mode == 'env'
+        and replacement.startswith('${')
+        and _is_shell_or_env_file(filepath)
+    ):
+        if not shell_states and Path(filepath).suffix.lower() in ('.sh', '.bash'):
+            shell_states.extend(_shell_line_states(lines))
+        state = shell_states[idx] if shell_states else None
+        new_line = _replace_env_in_shell(original, value, replacement, at, state)
     else:
+        replacement = _format_url_part_replacement(finding, value, replacement)
         new_line = original[:at] + replacement + original[at + len(value) :]
+        _shift_spots(spots.get(idx, []), at, at + len(value), len(replacement))
     if idx not in marker_lines:
         marker_lines[idx] = _holds_key_marker(original)
     if marker_lines[idx] and (not _is_key_block(value) or _holds_key_marker(new_line)):
@@ -328,6 +461,18 @@ def _replace_one(
         )
         return 'refused'
     lines[idx] = new_line
+    marker_lines[idx] = False  # any marker went with the key just replaced
+    if config.replace_mode == 'mask':
+        if finding.get('no_sweep'):
+            config.mask_fallback += 1
+            logger.debug('%s:%d mask not applied (URL part); sentinel used', filepath, lineno)
+        else:
+            mask, reason = partial_mask(value, config.mask_keep_start, config.mask_keep_end)
+            if mask is not None:
+                config.mask_masked += 1
+            else:
+                config.mask_fallback += 1
+                logger.debug('%s:%d mask not applied (%s); sentinel used', filepath, lineno, reason)
     return 'replaced'
 
 
@@ -375,9 +520,88 @@ def _backup_dir_via_unsafe_symlink(path_str: str) -> bool:
     return os.path.realpath(path_str) != expected
 
 
-def _create_backup(filepath: str, config: Config, data: bytes) -> str | None:
+# A handle on a directory still reaches it after its path was moved or replaced.
+_HAS_DIR_FD = {os.open, os.stat, os.unlink, os.rename, os.chmod} <= os.supports_dir_fd
+
+
+def _open_dir(path: str) -> int | None:
+    """Open a handle on the directory *path*. None on Windows, which has no
+    such handles, and for a directory that cannot be read."""
+    if not _HAS_DIR_FD:
+        return None
+    try:
+        return os.open(path, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    except OSError:
+        return None
+
+
+class _OwnFile(NamedTuple):
+    """A temp file or backup that this run made. Only the file with this
+    device and inode is ever overwritten or removed, whatever the path names
+    by then. *dir_fd* is a handle on its directory, or None."""
+
+    path: str
+    file_id: tuple[int, int]
+    dir_fd: int | None
+
+
+def _file_id(st: os.stat_result) -> tuple[int, int]:
+    return (st.st_dev, st.st_ino)
+
+
+def _names_own(own: _OwnFile, name: str, dir_fd: int | None) -> bool:
+    """Whether *name* is *own* itself, not a link to it or another file."""
+    try:
+        return _file_id(os.stat(name, dir_fd=dir_fd, follow_symlinks=False)) == own.file_id
+    except OSError:
+        return False
+
+
+def _write_temp(dir_name: str, suffix: str, data: bytes, dir_fd: int | None) -> _OwnFile:
+    """Write *data* to a new 0600 file in *dir_name*. With *dir_fd*, the file
+    must be in that directory before anything is written to it, so the content
+    never goes to a directory put in its place. Raises OSError on failure."""
+    fd, path = tempfile.mkstemp(dir=dir_name, suffix=suffix)
+    own = _OwnFile(path, (0, 0), dir_fd)
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            own = own._replace(file_id=_file_id(os.fstat(fh.fileno())))
+            if dir_fd is not None and not _names_own(own, os.path.basename(path), dir_fd):
+                raise OSError('its directory was moved or replaced during the run')
+            fh.write(data)
+            fh.flush()
+            # Again, since FAT has no inode number for a file while it is empty.
+            own = own._replace(file_id=_file_id(os.fstat(fh.fileno())))
+    except BaseException:
+        _remove_own(own)
+        raise
+    return own
+
+
+def _write_backup(dest: str, data: bytes, dir_fd: int | None, *, wipe: bool) -> _OwnFile:
+    """Write *data* as *dest*, atomically. Raises OSError on failure."""
+    own = _write_temp(os.path.dirname(dest) or '.', '.credactor.bak', data, dir_fd)
+    try:
+        if dir_fd is None:
+            os.replace(own.path, dest)
+        else:
+            os.replace(
+                os.path.basename(own.path),
+                os.path.basename(dest),
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+            )
+    except OSError:
+        _remove_own(own, wipe=wipe)
+        raise
+    return own._replace(path=dest)
+
+
+def _create_backup(
+    filepath: str, config: Config, data: bytes, dir_fd: int | None = None
+) -> _OwnFile | None:
     """Write *data*, the bytes the rewrite read, as the file's .bak. Returns
-    the backup path or None on failure.
+    the backup or None on failure. *dir_fd* is a handle on the file's directory.
 
     SR-23: the backup goes into a fresh mkstemp file, created 0600, and nothing
     copies the source's mode over it, so a readable or setuid source never
@@ -395,19 +619,10 @@ def _create_backup(filepath: str, config: Config, data: bytes) -> str | None:
 
     # Atomic backup via mkstemp (O_CREAT|O_EXCL prevents symlink race);
     # prior approach used islink() + copy2() with a TOCTOU gap.
-    dir_name = os.path.dirname(filepath) or '.'
-    tmp_bak: str | None = None
     try:
-        fd, tmp_bak = tempfile.mkstemp(dir=dir_name, suffix='.credactor.bak')
-        with os.fdopen(fd, 'wb') as fh:
-            fh.write(data)
-        os.replace(tmp_bak, bak)
-        tmp_bak = None  # rename succeeded
+        own = _write_backup(bak, data, dir_fd, wipe=config.secure_delete)
     except OSError as exc:
         logger.warning('Could not create backup %s: %s', bak, exc)
-        if tmp_bak is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_bak)
         return None
 
     if not config.backup_warn_shown and not config.secure_delete:
@@ -417,10 +632,10 @@ def _create_backup(filepath: str, config: Config, data: bytes) -> str | None:
             'outside repo, or --no-backup to skip.',
         )
         config.backup_warn_shown = True
-    return bak
+    return own
 
 
-def _create_backup_in_secure_dir(filepath: str, config: Config, data: bytes) -> str | None:
+def _create_backup_in_secure_dir(filepath: str, config: Config, data: bytes) -> _OwnFile | None:
     """Create the .bak DIRECTLY inside ``config.secure_backup_dir``.
 
     A plaintext copy never lands beside the original at any instant — this
@@ -435,7 +650,7 @@ def _create_backup_in_secure_dir(filepath: str, config: Config, data: bytes) -> 
     if _backup_dir_via_unsafe_symlink(secure_dir):
         logger.error(
             '--secure-backup-dir resolves through a symlink (possible attack): %s\n'
-            '  Refusing to proceed — backup security cannot be guaranteed.',
+            '  Refusing to proceed: the backup could end up somewhere else.',
             secure_dir,
         )
         return None
@@ -451,26 +666,17 @@ def _create_backup_in_secure_dir(filepath: str, config: Config, data: bytes) -> 
     # which is the intended behaviour).
     digest = hashlib.sha256(os.path.abspath(filepath).encode('utf-8')).hexdigest()[:12]
     dest = str(dest_dir / f'{Path(filepath).name}.{digest}.bak')
-    tmp: str | None = None
     try:
         _prepare_backup_dir(dest_dir, config)
-        fd, tmp = tempfile.mkstemp(dir=str(dest_dir), suffix='.credactor.bak')
-        with os.fdopen(fd, 'wb') as fh:
-            fh.write(data)
-        os.replace(tmp, dest)
-        tmp = None  # rename succeeded
-        return dest
+        return _write_backup(dest, data, None, wipe=config.secure_delete)
     except OSError as exc:
         # L10: fail-closed. The user asked for backups OUTSIDE the repo; if that
         # is impossible, do NOT redact — and nothing was ever written in-repo.
         logger.error(
-            'Could not write backup to %s: %s — refusing to proceed; skipping this file.',
+            'Could not write backup to %s: %s. Skipping this file.',
             dest_dir,
             exc,
         )
-        if tmp is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
         return None
 
 
@@ -497,17 +703,52 @@ def _prepare_backup_dir(dest_dir: Path, config: Config) -> None:
         config.backup_dir_warn_shown = True
 
 
-def _secure_delete(filepath: str) -> None:
-    """Overwrite file with random bytes before unlinking."""
+def _remove_own(own: _OwnFile, *, wipe: bool = False) -> bool:
+    """Remove *own*, overwriting it with random bytes first when *wipe* is set.
+    Returns False, after a warning, when it could not be removed. Another file
+    that has its name by now is left alone."""
+    wiped = False
     try:
-        size = os.path.getsize(filepath)
-        with open(filepath, 'wb') as fh:
-            fh.write(os.urandom(size))
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.unlink(filepath)
+        name, dir_fd = os.path.basename(own.path), own.dir_fd
+        if dir_fd is None or not _names_own(own, name, dir_fd):
+            name, dir_fd = own.path, None
+            if not _names_own(own, name, dir_fd):
+                raise OSError('it is no longer where it was written')
+        if wipe:
+            _overwrite(own, name, dir_fd)
+            wiped = True
+        os.unlink(name, dir_fd=dir_fd)
+        return True
     except OSError as exc:
-        logger.warning('Secure delete failed for %s: %s', filepath, exc)
+        if wiped:
+            logger.warning(
+                '%s was overwritten with random bytes but could not be removed: %s. '
+                'Delete it by hand.',
+                own.path,
+                exc,
+            )
+        else:
+            logger.warning(
+                '%s could not be removed: %s. It may still hold secrets in plaintext, '
+                'there or in the place its directory was moved to. Find it and delete '
+                'it by hand.',
+                own.path,
+                exc,
+            )
+        return False
+
+
+def _overwrite(own: _OwnFile, name: str, dir_fd: int | None) -> None:
+    """Overwrite *own* in place with random bytes. Raises OSError when *name*
+    turns out to be another file once it is open."""
+    flags = os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+    with os.fdopen(os.open(name, flags, dir_fd=dir_fd), 'wb') as fh:
+        st = os.fstat(fh.fileno())
+        if _file_id(st) != own.file_id:
+            raise OSError('it was replaced by another file')
+        fh.write(os.urandom(st.st_size))
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 # ---------------------------------------------------------------------------
@@ -517,30 +758,27 @@ def _write_atomic(
     filepath: str,
     data: bytes,
     guard: Callable[[], bool] | None = None,
+    dir_fd: int | None = None,
 ) -> bool:
     """Write *data* via a temp file + ``os.replace`` so a mid-write crash
     leaves the original intact. *guard*, when given, runs once the temp file
     is complete and just before the rename; if it returns False the temp
-    file is removed and nothing is published. Returns False (after logging a
-    write error) on failure."""
-    dir_name = os.path.dirname(filepath) or '.'
-    tmp_path: str | None = None
+    file is removed and nothing is published. *dir_fd* is a handle on the
+    file's directory. Returns False (after logging a write error) on failure."""
+    tmp: _OwnFile | None = None
     try:
-        fd, tmp_path = tempfile.mkstemp(dir=dir_name, suffix='.credactor.tmp')
-        with os.fdopen(fd, 'wb') as fh:
-            fh.write(data)
+        tmp = _write_temp(os.path.dirname(filepath) or '.', '.credactor.tmp', data, dir_fd)
         if guard is not None and not guard():
             return False
-        os.replace(tmp_path, filepath)
-        tmp_path = None  # rename succeeded — nothing to clean up
+        os.replace(tmp.path, filepath)
+        tmp = None  # rename succeeded, nothing to clean up
         return True
     except OSError as exc:
         logger.error('Cannot write %s: %s', filepath, exc)
         return False
     finally:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+        if tmp is not None:
+            _remove_own(tmp)
 
 
 def _rewrite_file(
@@ -571,7 +809,9 @@ def _rewrite_file(
     With *root*, the path must also still reach a file inside it through real
     directories only (SR-20), checked just before the backup and again just
     before the rename, so a directory on the path swapped for a symlink cannot
-    send the backup or the write outside the scan root.
+    send the backup or the write outside the scan root. A handle on the
+    directory, opened before the first check, is used to remove the backup and
+    the temp file, which a path no longer finds once the directory was moved.
 
     Returns 'written', 'unchanged', or 'failed' when the file was refused or
     could not be read, backed up or written (each logged).
@@ -621,6 +861,7 @@ def _rewrite_file(
     except OSError:
         pass
 
+    dir_fd: int | None = None
     try:
         try:
             with open(filepath, 'rb') as fh:
@@ -655,46 +896,48 @@ def _rewrite_file(
         def still_safe() -> bool:
             return _still_safe_to_write(filepath, root, seen)
 
+        dir_fd = _open_dir(os.path.dirname(filepath) or '.')
         if not still_safe():
             return 'failed'
 
         # #1: back up before writing, from the bytes that were read.
-        bak: str | None = None
+        bak: _OwnFile | None = None
         if backup and not config.no_backup:
-            bak = _create_backup(filepath, config, data)
+            bak = _create_backup(filepath, config, data, dir_fd)
             if bak is None:
                 logger.error('Backup failed for %s; skipping replacements.', filepath)
                 return 'failed'
 
-        if not _write_atomic(filepath, new_data, guard=still_safe):
-            if bak:
+        if not _write_atomic(filepath, new_data, guard=still_safe, dir_fd=dir_fd):
+            if bak is not None:
                 _discard_backup(bak, config)
             return 'failed'
 
         # Restore original file permissions
         if orig_mode is not None:
+            # Through the handle, so the mode never goes to a file of the same
+            # name in a directory swapped in after the rename.
+            target = filepath if dir_fd is None else os.path.basename(filepath)
             with contextlib.suppress(OSError):
-                os.chmod(filepath, orig_mode)
+                os.chmod(target, orig_mode, dir_fd=dir_fd)
 
-        if bak and config.secure_delete:
-            _secure_delete(bak)
+        if bak is not None and config.secure_delete:
+            _remove_own(bak, wipe=True)
 
         return 'written'
     finally:
         if lock_fh is not None:
             lock_fh.close()
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
-def _discard_backup(bak: str, config: Config) -> None:
+def _discard_backup(bak: _OwnFile, config: Config) -> None:
     """Remove the backup made for a file that was then not written. The file
     is unchanged, so the backup has nothing to undo, and it holds the secret
     in plaintext: wiped first under --secure-delete."""
-    if config.secure_delete:
-        _secure_delete(bak)
-    else:
-        with contextlib.suppress(OSError):
-            os.unlink(bak)
-    logger.info('%s: removed, since the file it backs up was not rewritten.', bak)
+    if _remove_own(bak, wipe=config.secure_delete):
+        logger.info('%s: removed, since the file it backs up was not rewritten.', bak.path)
 
 
 def _identity(st: os.stat_result) -> tuple[int, int, int, int]:
@@ -793,6 +1036,34 @@ def _final_file_sweep(
     return True
 
 
+_WORD_RE = re.compile(r'\w+')
+_SECRET_NAME_RE = re.compile(r'pass|pwd|secret|token|credential|api[_-]?key', re.IGNORECASE)
+
+
+def _is_reported_word(finding: Finding) -> bool:
+    """Whether a report names a plain word (postgres) as the secret. The same
+    word elsewhere in the file is most likely code and not a copy of it."""
+    value = finding['full_value']
+    return (
+        finding['type'].startswith('external:')
+        and value.isalpha()
+        and len(value) < 16
+        and (value.islower() or value.isupper() or value.istitle())
+    )
+
+
+def _named_copies(line: str, words: set[str]) -> list[re.Match[str]]:
+    """The copies of plain *words* on *line* that are the whole value of a
+    credential name, as postgres is in POSTGRES_PASSWORD=postgres."""
+    copies = []
+    for m in ASSIGNMENT_RE.finditer(line):
+        value = 'val_q' if m['val_q'] else 'val_u'
+        copy = _WORD_RE.fullmatch(line, *m.span(value))
+        if copy and copy.group() in words and _SECRET_NAME_RE.search(m['var']):
+            copies.append(copy)
+    return copies
+
+
 def _sweep_stray_copies(
     lines: list[str],
     file_findings: list[Finding],
@@ -817,9 +1088,33 @@ def _sweep_stray_copies(
     itself was redacted on that line.
     """
     stray = DEFAULT_REPLACEMENT if config.replace_mode == 'env' else config.custom_replacement
-    values = {f['full_value'] for f in file_findings if f['full_value']}
-    if not values:
+    words = {f['full_value'] for f in file_findings if _is_reported_word(f)}
+    values = {
+        f['full_value']
+        for f in file_findings
+        if f['full_value'] and not f.get('no_sweep') and not _is_reported_word(f)
+    }
+    # A no_sweep value (a password cut out of a connection string) is swept
+    # only on its own line, where a second copy of the same URL can sit. A
+    # file-wide sweep of it could hit an ordinary word in the code. So could
+    # one of a plain word that a report names: elsewhere it is swept only as
+    # the value of a credential name.
+    line_values: dict[int, set[str]] = {}
+    url_part_by_line: dict[tuple[int, str], Finding] = {}
+    for f in file_findings:
+        val = f['full_value']
+        if val and (f.get('no_sweep') or val in words):
+            line_values.setdefault(f['line'], set()).add(val)
+            if (
+                val not in values
+                and f['type'] == 'pattern:connection string'
+                and val.startswith(':')
+                and '@' in val
+            ):
+                url_part_by_line.setdefault((f['line'], val), f)
+    if not values and not line_values:
         return _SweepCounts()
+
     # One compiled alternation (longest value first so a short value can't
     # shadow a longer one). Word-boundary anchors protect a secret embedded in
     # a larger *word* token (123456789), but a copy bounded by a non-word char
@@ -830,15 +1125,46 @@ def _sweep_stray_copies(
     # is inserted literally, not as a regex template. On the finding's own
     # line the literal is already gone (replaced above), so re.subn is a
     # no-op there; duplicate copies on other lines are what this catches.
-    pat = re.compile(
-        r'(?<!\w)(?:'
-        + '|'.join(re.escape(v) for v in sorted(values, key=len, reverse=True))
-        + r')(?!\w)',
-        re.ASCII,
-    )
+    def alternation(vals: set[str], part_of_url: bool = False) -> re.Pattern[str]:
+        # A part of a URL (':password@') has words next to its own punctuation. Any
+        # other value with such an edge ('-prod1') must not be cut out of a longer
+        # word ('my-prod1').
+        def either(anchored: bool) -> str:
+            return '|'.join(
+                re.escape(v) + (r'(?!\w)' if anchored or v[-1] in _WORD_CHARS else '')
+                for v in sorted(vals, key=len, reverse=True)
+                if (not part_of_url or v[0] in _WORD_CHARS) == anchored
+            )
+
+        # One anchor in front of all values keeps the search quick with many of them.
+        word, other = either(True), either(False)
+        return re.compile(
+            '|'.join([rf'(?<!\w)(?:{word})'] * bool(word) + [other] * bool(other)), re.ASCII
+        )
+
+    def holds_word(line: str) -> bool:
+        return bool(words) and not words.isdisjoint(_WORD_RE.findall(line))
+
+    words -= values
+    pat = alternation(values) if values else None
+    every = values.union(*line_values.values())
     # SR-21: only a value the shape heuristics alone recognise can be a hash
     # output; a known-format token is a credential under any key.
-    exemptable = {v: not _known_format(v) for v in values}
+    exemptable = {v: not _known_format(v) for v in every}
+    no_sweep_only = {v for vs in line_values.values() for v in vs} - values
+    stray_for: dict[str, str] | None = (
+        {
+            v: (
+                DEFAULT_REPLACEMENT
+                if v in no_sweep_only
+                else partial_mask(v, config.mask_keep_start, config.mask_keep_end)[0]
+                or DEFAULT_REPLACEMENT
+            )
+            for v in every
+        }
+        if config.replace_mode == 'mask'
+        else None
+    )
     stray_count = 0
     kept: list[int] = []
     hashed: list[int] = []
@@ -846,7 +1172,20 @@ def _sweep_stray_copies(
         line = lines[idx]
         if idx + 1 in preserved:
             continue
-        matches = list(pat.finditer(line))
+        own = line_values.get(idx + 1)
+        matches = list(pat.finditer(line)) if pat is not None else []
+        # The line's own parts get a small pattern of their own, so the
+        # file-wide alternation is compiled once and not once per line.
+        extra = list(alternation(own, part_of_url=True).finditer(line)) if own else []
+        if holds_word(line):
+            extra += _named_copies(line, words)
+        if extra:
+            # Longest first where two start together, overlaps dropped.
+            merged: list[re.Match[str]] = []
+            for m in sorted(matches + extra, key=lambda m: (m.start(), -len(m.group(0)))):
+                if not merged or m.start() >= merged[-1].end():
+                    merged.append(m)
+            matches = merged
         # SR-22: a line the user marked credactor:ignore is not swept, unless
         # a finding on it was just replaced.
         if not matches or (idx + 1 not in own_lines and has_inline_suppression(line)):
@@ -854,13 +1193,28 @@ def _sweep_stray_copies(
         parts: list[str] = []
         pos = 0
         n = 0
+        in_mask = mask_spans(line) if stray_for is not None else []
         for match in matches:
-            if exemptable[match.group(0)] and _hash_keyed(line, match.start()):
+            if any(s <= match.start() and match.end() <= e for s, e in in_mask):
+                # A value of 4 characters or fewer can equal the head or tail
+                # of a mask written above, and the dots count as a word
+                # boundary. The mask is left whole.
+                continue
+            if (
+                exemptable[match.group(0)]
+                and _hash_keyed(line, match.start())
+                and not _known_format(match.group(0), line)
+            ):
                 # SR-21: a copy in a hash, commit or revision field is kept,
                 # as the scanner keeps it.
                 hashed.append(idx + 1)
                 continue
-            parts += (line[pos : match.start()], stray)
+            m_val = match.group(0)
+            repl = stray_for[m_val] if stray_for is not None else stray
+            url_part = url_part_by_line.get((idx + 1, m_val))
+            if url_part is not None:
+                repl = _format_url_part_replacement(url_part, m_val, repl)
+            parts += (line[pos : match.start()], repl)
             pos = match.end()
             n += 1
         if not n:
@@ -871,17 +1225,19 @@ def _sweep_stray_copies(
             continue
         lines[idx] = ''.join(parts) + line[pos:]
         stray_count += n
-    return _SweepCounts(stray_count, tuple(hashed), tuple(kept))
+    with_word = tuple(i for i, ln in enumerate(lines, 1) if holds_word(ln))
+    return _SweepCounts(stray_count, tuple(hashed), tuple(kept), with_word)
 
 
 class _SweepCounts(NamedTuple):
     """What a sweep did: copies cleared, and the line of each copy kept
-    because it is keyed as a hash (SR-21) or sits on a key marker line
-    (SR-17)."""
+    because it is keyed as a hash (SR-21), sits on a key marker line (SR-17)
+    or is a plain word."""
 
     cleared: int = 0
     kept_hash: tuple[int, ...] = ()
     kept_marker: tuple[int, ...] = ()
+    kept_word: tuple[int, ...] = ()
 
 
 def _report_sweep(filepath: str, counts: _SweepCounts, config: Config) -> None:
@@ -891,11 +1247,11 @@ def _report_sweep(filepath: str, counts: _SweepCounts, config: Config) -> None:
 
     def new(kind: str, kept_lines: tuple[int, ...]) -> int:
         count = 0
-        for lineno in sorted(set(kept_lines)):
+        for lineno, copies in sorted(Counter(kept_lines).items()):
             key = (filepath, kind, lineno)
             if key not in config.sweep_kept_reported:
                 config.sweep_kept_reported.add(key)
-                count += kept_lines.count(lineno)
+                count += copies
         return count
 
     hashed = new('hash', counts.kept_hash)
@@ -916,36 +1272,51 @@ def _report_sweep(filepath: str, counts: _SweepCounts, config: Config) -> None:
             kept,
             'y' if kept == 1 else 'ies',
         )
+    words = new('word', counts.kept_word)
+    if words:
+        logger.warning(
+            '%s: a reported value is a plain word that also stands on %d other line(s), '
+            'which were not changed: %s. Check them by hand.',
+            filepath,
+            words,
+            ', '.join(map(str, counts.kept_word[:10])) + (', ...' if words > 10 else ''),
+        )
     if counts.cleared:
         # Default-visible (stderr): the file was modified beyond the
         # adjudicated findings, and the summary alone would under-report it.
         # ("additional", not "unreported": a second occurrence on a finding's
         # own line is also cleared here.)
         logger.warning(
-            '%s: also cleared %d additional cop%s of redacted value(s) '
-            'beyond the adjudicated finding(s) (value-global sweep).',
+            '%s: also replaced %d more cop%s of the same secret(s) in this file.',
             filepath,
             counts.cleared,
             'y' if counts.cleared == 1 else 'ies',
         )
 
 
-# How far back the key of a value is looked for: room for the longest key the
-# key pattern takes (128), its quotes, the operator and some spacing. Looking
-# back further cost time in proportion to the value's offset on the line.
-_KEY_WINDOW = 256
+# A .bak of any file, not only of a .env file: a report can name every one.
+_BACKUP_REASON = (
+    'it is a backup (.bak), and rewriting it would destroy the original it holds; '
+    'delete it once you have checked the redacted file'
+)
 
 
-def _hash_keyed(line: str, start: int) -> bool:
-    """Whether the value starting at *start* on *line* is keyed like a hash,
-    commit or revision field, by the scanner's own rule (a credential keyword
-    in the key vetoes it)."""
-    at = start - 1 if start and line[start - 1] in '"\'' else start
-    lo = max(0, at - _KEY_WINDOW)
-    return _is_hash_context_at(line[lo:at], at - lo)
+def _refuse_reason(filepath: str, finding: Finding) -> str | None:
+    """Why *finding* is reported but never written to *filepath*, or None."""
+    return _BACKUP_REASON if is_backup(filepath) else finding.get('refuse_reason')
 
 
-def _writable_findings(filepath: str, file_findings: list[Finding]) -> tuple[list[Finding], int]:
+def is_backup(filepath: str) -> bool:
+    """Whether *filepath* has the name of a backup, which is never rewritten."""
+    return Path(filepath).name.casefold().rstrip('. ').endswith('.bak')
+
+
+def _writable_findings(
+    filepath: str,
+    file_findings: list[Finding],
+    config: Config,
+    allowlist: AllowList | None = None,
+) -> tuple[list[Finding], int]:
     """Split off the findings that must not be written here, warning for
     each; returns the rest and how many were refused."""
     # SR-16: nothing under .git (repository metadata and hooks, not source) is
@@ -956,13 +1327,13 @@ def _writable_findings(filepath: str, file_findings: list[Finding]) -> tuple[lis
         logger.warning('%s: not rewritten: the path is inside .git.', filepath)
         return [], len(file_findings)
     writable: list[Finding] = []
+    whole_keys = _whole_key_lines(file_findings)
+    values = _values_by_line(file_findings) if whole_keys else {}
     for f in file_findings:
-        if f.get('refuse_reason'):
-            # Marked at ingest: reported, never written.
-            logger.warning('%s:%d: not rewritten: %s.', filepath, f['line'], f['refuse_reason'])
-        elif f['type'].endswith('private key block') or (
-            _holds_key_marker(f['full_value']) and not _is_key_block(f['full_value'])
-        ):
+        if reason := _refuse_reason(filepath, f):
+            # A backup, or marked at ingest: reported, never written.
+            logger.warning('%s:%d: not rewritten: %s.', filepath, f['line'], reason)
+        elif _is_key_header(f):
             # The finding carries only its BEGIN header line as the match
             # value: a line-based replacement would rewrite the header, leave
             # the key material and END marker in the file, and, with the
@@ -970,15 +1341,15 @@ def _writable_findings(filepath: str, file_findings: list[Finding]) -> tuple[lis
             # the value decides, so an ingested header typed by a report's
             # rule id is refused too; the type is only an extra trigger. A
             # value holding the whole block (BEGIN to END on one line) takes
-            # the key with it, so it may be replaced.
-            logger.warning(
-                '%s:%d: refusing to redact a multi-line private key block: '
-                'replacing its header line would leave the key material in the '
-                'file while the next scan reports it clean. Rotate the key and '
-                'remove the block manually.',
-                filepath,
-                f['line'],
-            )
+            # the key with it, so it may be replaced. When a report names the
+            # whole key on the same line, _apply_findings decides.
+            at = (f['file'], f['line'])
+            if at not in whole_keys:
+                _warn_key_header(filepath, f['line'])
+            elif _secret_beside_key(f, values.get(at, []), config, allowlist):
+                logger.warning('%s:%d: not resolved: %s.', filepath, f['line'], _BESIDE_KEY_REASON)
+            else:
+                writable.append(f)
         elif '\n' in f['full_value'] or '\r' in f['full_value']:
             # A replacement works within one line; a value holding a line break
             # cannot match there, and one ending in it would join two lines.
@@ -1012,12 +1383,11 @@ def batch_replace_in_file(
     the duplicate-copy sweep leaves them untouched.
     Returns (replaced_count, failed_count).
 
-    Addresses #1 (backup), #14 (batch), #16 (encoding-aware).
     """
     if not file_findings:
         return 0, 0
 
-    writable, refused = _writable_findings(filepath, file_findings)
+    writable, refused = _writable_findings(filepath, file_findings, config, allowlist)
     if refused:
         # Re-enter with the refused findings stripped, so every downstream
         # outcome (success, symlink refusal, read/write errors) counts them
@@ -1064,10 +1434,12 @@ def batch_replace_in_file(
     # it with the already-redacted file and lose the earlier secret's
     # original). The first approval's .bak already holds every line's true
     # original.
+    prev_mask = (config.mask_masked, config.mask_fallback)
     outcome = _rewrite_file(
         filepath, config, edit, verb='redact', backup=not skip_backup, root=root
     )
     if outcome == 'failed':
+        config.mask_masked, config.mask_fallback = prev_mask
         # Refused, or unreadable, not backed up, or not written: every finding
         # stays unresolved, and nothing the edit planned is reported as done.
         return 0, len(file_findings)
@@ -1075,6 +1447,35 @@ def batch_replace_in_file(
         tally['refused'] = tally.get('refused', 0) + refused_here
     _report_sweep(filepath, sweep, config)
     return counts
+
+
+def _covered_by_replaced_span(
+    lines: list[str],
+    orig_lines: dict[int, str],
+    replaced_spans: dict[int, list[tuple[int, int]]],
+    finding: Finding,
+    idx: int,
+) -> bool:
+    """Return True when *finding* is gone from *lines[idx]* because its
+    original span lay inside a wider finding already replaced on that line."""
+    if idx < 0 or idx >= len(lines):
+        return False
+    spans = replaced_spans.get(idx)
+    if not spans:
+        return False
+    if finding['full_value'] in lines[idx]:
+        return False
+    orig_line = orig_lines.get(idx)
+    if orig_line is None:
+        return False
+    # The value is already off the line, so a match inside a longer word counts.
+    orig_at = orig_line.find(finding['full_value'])
+    if orig_at < 0:
+        return False
+    orig_end = orig_at + len(finding['full_value'])
+    return any(
+        ns <= orig_at and orig_end <= ne and (ns < orig_at or orig_end < ne) for ns, ne in spans
+    )
 
 
 def _apply_findings(
@@ -1095,19 +1496,55 @@ def _apply_findings(
     replaced_values: set[str] = set()
     refused_values: set[str] = set()
     marker_lines: dict[int, bool] = {}
+    shell_states: list[list[str] | None] = []
+    orig_lines: dict[int, str] = {}
+    replaced_spans: dict[int, list[tuple[int, int]]] = {}
+    spots: Spans = {}
+    if config.replace_mode == 'env':
+        spots = expression_spots(lines, filepath, {f['full_value'] for f in file_findings})
 
-    for finding in sorted(file_findings, key=lambda f: f['line'], reverse=True):
-        outcome = _replace_one(lines, finding, config, filepath, marker_lines)
+    headers = [f for f in file_findings if _is_key_header(f)]
+    file_findings = [f for f in file_findings if not _is_key_header(f)]
+    ordered = sorted(
+        file_findings,
+        key=lambda f: (f['line'], len(f['full_value']), not f['type'].startswith('external:')),
+        reverse=True,
+    )
+    for finding in ordered:
+        idx = finding['line'] - 1
+        if 0 <= idx < len(lines) and idx not in orig_lines:
+            orig_lines[idx] = lines[idx]
+        if _covered_by_replaced_span(lines, orig_lines, replaced_spans, finding, idx):
+            replaced += 1
+            replaced_values.add(finding['full_value'])
+            replaced_lines.add(finding['line'])
+            continue
+        outcome = _replace_one(lines, finding, config, filepath, marker_lines, shell_states, spots)
         if outcome == 'replaced':
             replaced += 1
             replaced_values.add(finding['full_value'])
             replaced_lines.add(finding['line'])
+            if idx in orig_lines:
+                orig_s = _value_position(orig_lines[idx], finding)
+                if orig_s is not None:
+                    replaced_spans.setdefault(idx, []).append(
+                        (orig_s, orig_s + len(finding['full_value']))
+                    )
             continue
         failed += 1
         failed_lines.add(finding['line'])
         if outcome == 'refused':
             refused_here += 1
             refused_values.add(finding['full_value'])
+    for finding in headers:
+        # The header is gone only when another finding took the whole key.
+        if finding['line'] in replaced_lines and not _holds_key_marker(lines[finding['line'] - 1]):
+            replaced += 1
+            continue
+        _warn_key_header(filepath, finding['line'])
+        failed += 1
+        failed_lines.add(finding['line'])
+        refused_here += 1
     # H10 + value-global sweep: see _sweep_stray_copies. Lines owned by known
     # findings the caller did not approve here (sweep_exclude_lines) and lines
     # whose own replacement just failed keep their content: each finding's
@@ -1167,20 +1604,57 @@ def interactive_review(
 
     Returns the number of unresolved findings (for exit-code use).
     """
-    root_path = Path(root).resolve()
+    with use_log_masker(findings):
+        return _interactive_review_inner(findings, root, config, allowlist)
 
-    # Two same-value findings on one line cannot be adjudicated separately —
-    # line-granularity exclusion can't represent them, and the first 'y'
-    # would clear the copy a later 'n' refers to. One prompt owns the
-    # (file, line, value) triple; its answer covers every occurrence there.
-    seen: set[tuple[str, int, str]] = set()
-    deduped: list[Finding] = []
+
+def _one_per_value(
+    findings: list[Finding], config: Config, allowlist: AllowList | None = None
+) -> list[Finding]:
+    """The findings to ask about, one for each value on a line. Two cannot be judged
+    apart: an exclusion covers the whole line, and the first 'y' would replace the copy
+    that a later 'n' is about. One answer covers every copy on the line. It also covers
+    the header of a private key when a report names the whole key on that line. The
+    header stays, marked, when another secret stands beside the key."""
+    seen: dict[tuple[str, int, str], int] = {}
+    kept: list[Finding] = []
+    whole_keys = _whole_key_lines(findings)
+    values = _values_by_line(findings) if whole_keys else {}
     for f in findings:
+        at = (f['file'], f['line'])
+        if _is_key_header(f) and at in whole_keys:
+            if _secret_beside_key(f, values.get(at, []), config, allowlist):
+                kept.append({**f, 'refuse_reason': _BESIDE_KEY_REASON})
+            continue
         key = (f['file'], f['line'], f['full_value'])
         if key not in seen:
-            seen.add(key)
-            deduped.append(f)
-    findings = deduped
+            seen[key] = len(kept)
+            kept.append(f)
+            continue
+        prev = kept[seen[key]]
+        if prev.get('refuse_reason') and not f.get('refuse_reason'):
+            # A report names a value that the scan alone would not rewrite.
+            kept[seen[key]] = f
+        elif prev.get('no_sweep') and not f.get('no_sweep'):
+            # The value is also a finding of its own (an assignment of the password
+            # next to the URL). Keep that one: its type names the env var, and its
+            # value is replaced in the whole file. It stays hidden in reports.
+            merged: Finding = {**f, 'hidden': True}
+            if prev.get('url_password'):
+                merged['url_password'] = prev['url_password']
+            kept[seen[key]] = merged
+    return kept
+
+
+def _interactive_review_inner(
+    findings: list[Finding],
+    root: str,
+    config: Config,
+    allowlist: AllowList | None = None,
+) -> int:
+    root_path = Path(root).resolve()
+
+    findings = _one_per_value(findings, config, allowlist)
 
     total = len(findings)
     replaced = 0
@@ -1229,53 +1703,69 @@ def interactive_review(
     replacement_desc = config.custom_replacement
     if config.replace_mode == 'env':
         replacement_desc = 'env var reference'
+    elif config.replace_mode == 'mask':
+        replacement_desc = (
+            f'a partial mask (up to {config.mask_keep_start} leading '
+            f'and {config.mask_keep_end} trailing characters kept)'
+        )
 
-    print(f'{"=" * 70}')
-    print(f'  INTERACTIVE REDACTION  --  {total} credential(s) found')
-    print(f"  Answer y to replace each value with '{replacement_desc}', n (or Enter) to skip.")
-    print(f'{"=" * 70}\n')
+    out = sys.stdout if (sys.stdout is not None and sys.stdout.isatty()) else sys.stderr
+
+    print(f'{"=" * 70}', file=out)
+    print(f'  INTERACTIVE REDACTION  --  {total} credential(s) found', file=out)
+    print(
+        f"  Answer y to replace each value with '{replacement_desc}', n (or Enter) to skip.",
+        file=out,
+    )
+    print(f'{"=" * 70}\n', file=out)
 
     # PA-04, SR-07: the type (an ingested one holds a report's label) and the
     # path can hold a secret.
-    masker = OutputMasker(f['full_value'] for f in findings)
+    hidden = hidden_values(findings)
+    hidden_idx: _Hidden | tuple[()] = _Hidden(hidden) if hidden else ()
+    masker = OutputMasker(
+        (f['full_value'] for f in findings), hidden | conn_string_passwords(findings)
+    )
 
     for i, finding in enumerate(findings, 1):
         rel = relativize(finding['file'], root_path)
 
-        masked = mask_secret(finding['full_value'])
+        masked = mask_value(finding['full_value'], hidden_idx)
 
         safe_rel = masker.show_name(rel)
         safe_type = masker.show_name(finding['type'])
         safe_masked = sanitize_for_display(masked)
 
-        print(f'  [{i}/{total}]  {safe_rel}  --  line {finding["line"]}')
-        print(f'  Type     : {safe_type}')
-        print(f'  Severity : {finding.get("severity", "medium")}')
-        print(f'  Value    : {safe_masked}')
-        print()
+        print(f'  [{i}/{total}]  {safe_rel}  --  line {finding["line"]}', file=out)
+        print(f'  Type     : {safe_type}', file=out)
+        print(f'  Severity : {finding.get("severity", "medium")}', file=out)
+        print(f'  Value    : {safe_masked}', file=out)
+        print(file=out)
 
         # SR-16: nothing to ask about a finding that must not be rewritten.
-        if finding.get('refuse_reason'):
-            print(f'  -- Not rewritten: {sanitize_for_display(finding["refuse_reason"])}.\n')
+        if reason := _refuse_reason(finding['file'], finding):
+            print(f'  -- Not rewritten: {sanitize_for_display(reason)}.\n', file=out)
             skipped += 1
             continue
 
         while True:
             try:
-                answer = input('  Replace? [y/N]: ').strip().lower()
+                print('  Replace? [y/N]: ', end='', file=out, flush=True)
+                answer = input().strip().lower()
             except (KeyboardInterrupt, EOFError):
                 # Completes the already-approved adjudications only: pending
                 # and skipped findings' lines are preserved by construction.
                 unwritten = _run_final_sweeps()
                 print(
-                    f'\n\n  Interrupted — {replaced} replacement(s) already '
-                    f'applied. No further changes will be made.'
+                    f'\n\n  Interrupted: {replaced} replacement(s) already '
+                    f'applied. No further changes will be made.',
+                    file=out,
                 )
                 if replaced and not config.no_backup and not config.secure_delete:
                     # Same invariant as the summary footer: under
                     # --secure-delete each .bak was wiped after its
                     # replacement, so there is nothing to point at.
-                    print('  .bak backups exist for modified files.')
+                    print('  .bak backups exist for modified files.', file=out)
                 _print_summary(replaced, skipped, total, config)
                 return total - replaced + unwritten
 
@@ -1293,19 +1783,19 @@ def interactive_review(
                 )
                 if ok:
                     backed_up_files.add(fpath)
-                    print('  -> Replaced.\n')
+                    print('  -> Replaced.\n', file=out)
                     replaced += 1
                     approved_by_file.setdefault(fpath, []).append(finding)
                 else:
-                    print('  -> Replacement failed -- skipping.\n')
+                    print('  -> Replacement failed -- skipping.\n', file=out)
                     skipped += 1
                 break
             elif answer in ('n', 'no', ''):
-                print('  -- Skipped.\n')
+                print('  -- Skipped.\n', file=out)
                 skipped += 1
                 break
             else:
-                print("  Please enter 'y' or 'n'.")
+                print("  Please enter 'y' or 'n'.", file=out)
 
     unwritten = _run_final_sweeps()
     _print_summary(replaced, skipped, total, config)
@@ -1318,10 +1808,20 @@ def fix_all(
     config: Config,
     allowlist: AllowList | None = None,
 ) -> int:
-    """Replace all findings without prompting (#33).
+    """Replace all findings without prompting.
 
     Returns the number of unresolved findings.
     """
+    with use_log_masker(findings):
+        return _fix_all_inner(findings, root, config, allowlist)
+
+
+def _fix_all_inner(
+    findings: list[Finding],
+    root: str,
+    config: Config,
+    allowlist: AllowList | None = None,
+) -> int:
     # Group by file for batch replacement
     by_file = group_by_file(findings)
 
@@ -1349,7 +1849,7 @@ def fix_all(
         # report that applied cleanly (and send the user regenerating it).
         logger.warning(
             '%d finding(s) in file(s) with ingested findings could not be '
-            'applied — if the tree changed since the scan, the report is '
+            'applied. If the tree changed since the scan, the report is '
             'stale: regenerate it and re-run.',
             failed_in_ingested_files,
         )
@@ -1371,6 +1871,17 @@ def _print_summary(
     print(f'  Summary:  {replaced} replaced  |  {other} {label}  |  {total} total', file=out)
     if replaced:
         print('  Reminder: rotate / revoke any credentials that were just redacted.', file=out)
+        if config.replace_mode == 'mask':
+            print(
+                f'  Mask mode: {config.mask_masked} masked, {config.mask_fallback} replaced with '
+                f'{DEFAULT_REPLACEMENT} (not maskable; see --verbose).',
+                file=out,
+            )
+            print(
+                '  Masked values still show part of each secret. '
+                'Rotate anything committed or shared.',
+                file=out,
+            )
         # The plaintext warning only applies when a .bak can still exist:
         # --no-backup never writes one and --secure-delete wipes it. It stays
         # for --secure-backup-dir — those backups are plaintext too, just
@@ -1383,7 +1894,9 @@ def _print_summary(
                 '            Use --secure-backup-dir to store backups outside the repo,', file=out
             )
             print(
-                '            or --secure-delete to overwrite backups after verification.', file=out
+                '            or --secure-delete to wipe each backup right after its file is '
+                'rewritten.',
+                file=out,
             )
             print('            At minimum, delete .bak files before committing.', file=out)
     print(f'{"=" * 70}\n', file=out)

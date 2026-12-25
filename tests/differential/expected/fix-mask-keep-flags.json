@@ -1,0 +1,44 @@
+{
+ "argv": [
+  "--replace-with",
+  "mask",
+  "--keep-start",
+  "0",
+  "--keep-end",
+  "2",
+  "--fix-all",
+  "--yes",
+  "--no-backup",
+  "."
+ ],
+ "case": "fix-mask-keep-flags",
+ "exit": 0,
+ "findings": {
+  "app.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "b8498412b57d7cac",
+    "raw": "token = \"<v:b8498412b57d7cac>\"",
+    "severity": "critical",
+    "type": "pattern:GitHub token",
+    "value": "b8498412b57d7cac"
+   },
+   {
+    "commit": null,
+    "line": 2,
+    "preview": "1a5d44a2dca19669",
+    "raw": "aws = \"<v:1a5d44a2dca19669>\"",
+    "severity": "critical",
+    "type": "pattern:AWS access key",
+    "value": "1a5d44a2dca19669"
+   }
+  ]
+ },
+ "log": [],
+ "note": "custom keep-start and keep-end limits",
+ "reported": true,
+ "tree_after": {
+  "app.py": "873a6e053f4294d9"
+ }
+}

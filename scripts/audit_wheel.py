@@ -1,38 +1,20 @@
-"""Verify built artifacts (wheel and sdist) match the committed source exactly.
+"""Compare the built wheel and sdist with the committed source.
 
-Run in CI on every push and again before the PyPI publish. Credactor ships a
-single pure-Python package (``credactor/``) with no runtime dependencies and one
-console script, so the legitimate contents of an artifact are a small, fixed,
-knowable set. This gate enforces that set, failing closed on anything else:
+Runs in CI and again before the upload to PyPI. ``dist/`` must hold exactly one
+wheel and one sdist. The audit fails when:
 
-  * fails unless ``dist/`` holds exactly one wheel and exactly one sdist (a
-    vacuous pass is a failure);
-  * compares every ``credactor/`` file in both artifacts, byte for byte (sha256),
-    against its blob at the pinned HEAD commit, so a build that injected or
-    altered code is caught (a file-name check alone would miss an in-place edit);
-  * treats the wheel as a closed allowlist: every member must be a tracked
-    ``credactor/`` file or one of the expected ``.dist-info`` files, and the
-    ``.dist-info`` metadata that pip consumes is content-checked -- exactly one
-    ``Name`` and one ``Version`` (equal to ``__version__`` at HEAD, the wheel file
-    name and the sdist directory), ``Requires-Dist`` and ``Provides-Extra`` equal
-    to what ``pyproject.toml`` at HEAD declares, the console entry point is
-    unchanged, and a bundled licence matches HEAD -- so a build step cannot inject
-    a dependency, repoint the entry point, or smuggle a ``.pth``/``.so``/module
-    past the gate;
-  * audits the sdist fail-closed: tracked files are byte-checked against HEAD,
-    any untracked ``.py`` or ``credactor/`` member is rejected, and the only
-    untracked members allowed are setuptools build metadata (``PKG-INFO``,
-    ``setup.cfg``, ``*.egg-info/`` bookkeeping) -- the metadata checked as in the
-    wheel, ``requires.txt`` against the same declared set, ``setup.cfg`` only as
-    the exact bytes setuptools generates -- so the xz-style "fixture file in the
-    tarball but not in git" class is rejected;
-  * rejects duplicate archive members (a set collapses them and only one copy is
-    hashed, so an evil-first/clean-last pair would otherwise pass) and any sdist
-    member whose path escapes the version directory (tar-slip).
+  * a file from the repository differs from its copy at HEAD (sha256), or a
+    ``credactor/`` file is missing;
+  * an archive holds a file that is not in git, unless it has the name of a
+    setuptools metadata file;
+  * the name, version, dependencies or extras differ from HEAD, or the console
+    entry point is not the expected one;
+  * the sdist's ``setup.cfg`` is not what setuptools generates;
+  * a name appears twice, a path leaves the sdist folder, or zip readers could
+    read a wheel entry in different ways.
 
-Scope limit: this proves ``artifact == HEAD``. It cannot prove ``HEAD`` itself is
-trustworthy (malicious authorship), nor defend a fully compromised runner that
-can patch this script or re-tamper ``dist/`` after the gate exits.
+The audit trusts HEAD and the tools that run in the same job. It does not protect
+against a compromised build tool or runner.
 """
 
 import ast
@@ -56,21 +38,16 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit('audit_wheel.py needs packaging: pip install --require-hashes -r requirements-ci.txt')
 
-# Credactor's fixed identity. This gate audits Credactor's own artifacts, so the
-# package name, console entry point, and top-level module are known constants.
 PACKAGE = 'credactor'
 EXPECTED_ENTRY_POINTS = '[console_scripts]\ncredactor = credactor.cli:main'
 EXPECTED_TOP_LEVEL = PACKAGE
 
-# The only files permitted inside the wheel's `credactor-<version>.dist-info/`
-# directory. Anything else (a smuggled `.pth`, `.so`, or module) is rejected.
-# Licence files under `dist-info/licenses/` are handled separately.
+# Files allowed in the wheel's .dist-info. Licence files are checked separately.
 _WHEEL_DISTINFO_FILES = frozenset(
     {'METADATA', 'WHEEL', 'RECORD', 'entry_points.txt', 'top_level.txt'}
 )
 
-# The only setuptools bookkeeping files permitted inside the sdist's
-# `credactor.egg-info/` directory.
+# Files allowed in the sdist's credactor.egg-info.
 _SDIST_EGGINFO_FILES = frozenset(
     {
         'PKG-INFO',
@@ -84,9 +61,8 @@ _SDIST_EGGINFO_FILES = frozenset(
     }
 )
 
-# SR-28: the setup.cfg setuptools writes into every sdist. setuptools honours
-# [options] in it at install time, so anything else is rejected. A setuptools
-# pin bump that changes these bytes fails here, which is the intended outcome.
+# setuptools writes this setup.cfg into every sdist and reads [options] from it at
+# install time. If a new setuptools writes other bytes, update them here.
 _GENERATED_SETUP_CFG = b'[egg_info]\ntag_build = \ntag_date = 0\n\n'
 
 
@@ -95,7 +71,7 @@ _Key = tuple[str, tuple[str, ...], str, str, str]
 
 
 class _Expected(NamedTuple):
-    """What the metadata must say, derived from HEAD (SR-28)."""
+    """What the metadata must say, derived from HEAD."""
 
     version: str
     requires: Counter[_Key]
@@ -113,8 +89,7 @@ def _blob_sha256(commit: str, path: str) -> str:
 
 
 def _requirement_key(req: Requirement) -> _Key:
-    """Return a normalised form of *req*, so equal requirements compare equal.
-    Each part stays a separate field, so no two different requirements share one."""
+    """Return *req* in normalised form, so equal requirements compare equal."""
     return (
         canonicalize_name(req.name),
         tuple(sorted(canonicalize_name(e) for e in req.extras)),
@@ -133,7 +108,7 @@ def _show(key: _Key) -> str:
 
 
 def _decode(label: str, data: bytes) -> tuple[str, list[str]]:
-    """Decode metadata as pip does, strictly as UTF-8; a failure is an error."""
+    """Decode metadata strictly as UTF-8, as pip does."""
     try:
         return data.decode('utf-8'), []
     except UnicodeDecodeError as exc:
@@ -175,7 +150,7 @@ def _head_version(commit: str) -> str:
 
 
 def _expected_metadata(commit: str) -> _Expected:
-    """Derive the expected version, dependencies and extras from HEAD (SR-28)."""
+    """Derive the expected version, dependencies and extras from HEAD."""
     project = tomllib.loads(_blob(commit, 'pyproject.toml').decode('utf-8'))['project']
     requires: Counter[_Key] = Counter(
         _requirement_key(Requirement(d)) for d in project.get('dependencies', [])
@@ -194,8 +169,7 @@ def _expected_metadata(commit: str) -> _Expected:
 def _head_state() -> tuple[dict[str, str], set[str], str]:
     """Return (credactor/ path -> sha256, all tracked paths, pinned commit sha).
 
-    HEAD is resolved to a single commit sha once and used for every blob read, so
-    the audit cannot straddle two refs if HEAD moves mid-run.
+    HEAD is resolved once, so every file is read from the same commit.
     """
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     listing = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', commit], text=True)
@@ -211,7 +185,7 @@ def _head_state() -> tuple[dict[str, str], set[str], str]:
 def _requirement_errors(
     label: str, found: list[Requirement | str], want: Counter[_Key]
 ) -> list[str]:
-    """Compare *found* requirements with the expected multiset *want* (SR-28).
+    """Compare *found* requirements with the expected multiset *want*.
 
     A string in *found* describes an entry that is never expected.
     """
@@ -230,10 +204,8 @@ def _requirement_errors(
 def _metadata_errors(label: str, data: bytes, expected: _Expected) -> list[str]:
     """Check Core Metadata (wheel METADATA / sdist PKG-INFO) against HEAD.
 
-    SR-28: parsed as headers (case-insensitive names), with exactly one ``Name``
-    and one ``Version``, and ``Requires-Dist`` and ``Provides-Extra`` equal to
-    what pyproject.toml declares. Anything more would be installed by pip,
-    anything less means the build is not what was reviewed.
+    There must be one ``Name`` and one ``Version``, and ``Requires-Dist`` and
+    ``Provides-Extra`` must equal what pyproject.toml declares.
     """
     text, errors = _decode(label, data)
     if errors:
@@ -243,8 +215,7 @@ def _metadata_errors(label: str, data: bytes, expected: _Expected) -> list[str]:
     def values(field: str) -> list[str]:
         out: list[str] = []
         for value in map(str, msg.get_all(field) or []):
-            # setuptools never folds these fields and pip does not unfold
-            # them, so a value over several lines is rejected, not joined.
+            # setuptools does not fold these fields and pip does not unfold them.
             if _has_line_break(value):
                 errors.append(f'{label}: LINE BREAK IN {field} {value!r}')
             else:
@@ -276,12 +247,10 @@ def _metadata_errors(label: str, data: bytes, expected: _Expected) -> list[str]:
 
 
 def _requires_txt_errors(label: str, data: bytes, expected: _Expected) -> list[str]:
-    """Check an egg-info ``requires.txt`` against the declared dependencies (SR-28).
+    """Check an egg-info ``requires.txt`` against the declared dependencies.
 
-    Requirements before the first section are unconditional; a ``[extra]``,
-    ``[extra:marker]`` or ``[:marker]`` section gates the ones below it. Each is
-    turned back into a ``Requires-Dist`` form and the set must match exactly.
-    setuptools writes a marker only in the section header, never on the line.
+    An ``[extra]``, ``[extra:marker]`` or ``[:marker]`` section applies to the
+    lines below it. setuptools writes a marker only there, not on the line.
     """
     text, errors = _decode(label, data)
     if errors:
@@ -326,7 +295,7 @@ def _audit_wheel_distinfo(
     tracked: set[str],
     expected: _Expected,
 ) -> list[str]:
-    """Content-check the wheel's `.dist-info` against an allowlist (fail-closed)."""
+    """Check the files in the wheel's .dist-info."""
     errors: list[str] = []
     if f'{distinfo}METADATA' not in members:
         errors.append(f'{name}: MISSING METADATA {distinfo}METADATA')
@@ -341,8 +310,7 @@ def _audit_wheel_distinfo(
             if z.read(member).decode('utf-8', 'replace').strip() != EXPECTED_TOP_LEVEL:
                 errors.append(f'{name}: TOP LEVEL ALTERED {rel}')
         elif rel in _WHEEL_DISTINFO_FILES:
-            # WHEEL and RECORD carry no executable code; the closed member set
-            # already bounds what can ship, so they are allowed without parsing.
+            # WHEEL and RECORD are not parsed.
             continue
         elif rel.startswith('licenses/'):
             licence = rel[len('licenses/') :]
@@ -358,7 +326,7 @@ def _audit_wheel_distinfo(
 def _audit_wheel(
     path: str, pkg: dict[str, str], tracked: set[str], commit: str, expected: _Expected
 ) -> list[str]:
-    """Verify a wheel: package files match HEAD, dist-info is an allowlist."""
+    """Check a wheel against HEAD."""
     errors: list[str] = []
     name = os.path.basename(path)
     if not name.startswith(f'{PACKAGE}-'):
@@ -370,20 +338,24 @@ def _audit_wheel(
 
     with zipfile.ZipFile(path) as z:
         names = [i.filename for i in z.infolist() if not i.filename.endswith('/')]
-        # A duplicate member name collapses in a set and `z.read()` returns only
-        # the last entry, so an evil-first/clean-last pair would pass unseen.
+        # z.read() returns only the last entry of a name, so a changed first copy
+        # would go unnoticed.
         duplicates = sorted({n for n in names if names.count(n) > 1})
         errors.extend(f'{name}: DUPLICATE MEMBER {d}' for d in duplicates)
+        # Zip readers disagree about these: a folder entry with data, a second
+        # name in an extra field (0x7075), a name cut at a NUL byte. pip could
+        # install a file this audit does not see. setuptools writes none of them.
+        errors.extend(
+            f'{name}: AMBIGUOUS ZIP ENTRY {i.orig_filename!r}'
+            for i in z.infolist()
+            if i.is_dir() or i.extra or i.filename != i.orig_filename
+        )
 
         members = set(names)
         pkg_files = {n for n in members if n.startswith(f'{PACKAGE}/') and not n.endswith('.pyc')}
-        # Anchor to the exact `credactor-<version>.dist-info/` first segment: an
-        # unanchored substring match would trust any path merely containing
-        # `.dist-info/` mid-name (e.g. `...data/x.dist-info/evil`, traversal).
+        # Match the start of the path. `.dist-info/` can also stand further inside.
         distinfo_members = {n for n in members if n.startswith(distinfo)}
 
-        # Everything that is neither a package file nor an anchored dist-info
-        # member is unexpected: top-level smuggling, `.data/` payloads, zip-slip.
         errors.extend(
             f'{name}: UNEXPECTED {extra}'
             for extra in sorted(members - pkg_files - distinfo_members)
@@ -406,9 +378,7 @@ def _audit_wheel(
 def _read_member(t: tarfile.TarFile, m: tarfile.TarInfo) -> bytes:
     """Return the bytes of a regular-file tar member.
 
-    Callers filter to regular files first, so ``extractfile`` returns a stream;
-    a ``None`` here means that guard was removed, so raise loudly rather than
-    silently hash empty bytes (which could spoof an empty tracked file).
+    ``extractfile`` returns None for anything else. Callers filter those out.
     """
     extracted = t.extractfile(m)
     if extracted is None:
@@ -417,17 +387,11 @@ def _read_member(t: tarfile.TarFile, m: tarfile.TarInfo) -> bytes:
 
 
 def _sdist_buildmeta_errors(name: str, rel: str, data: bytes, expected: _Expected) -> list[str]:
-    """Classify an untracked, non-package sdist member, fail-closed.
-
-    The only untracked members an sdist legitimately ships are setuptools build
-    metadata; the dependency-bearing ones are content-checked. Everything else
-    (the xz fixture class: untracked ``.sh``/``.so``/``.m4``) is rejected.
-    """
+    """Check an sdist member that is not in git: only setuptools metadata may be."""
     base = posixpath.basename(rel)
     if rel == 'PKG-INFO':
         return _metadata_errors(f'{name}:{rel}', data, expected)
     if rel == 'setup.cfg':
-        # SR-28: setuptools reads [options] from it, so only the generated bytes pass.
         if data != _GENERATED_SETUP_CFG:
             return [f'{name}: SETUP.CFG ALTERED {rel} (differs from what setuptools generates)']
         return []
@@ -440,7 +404,7 @@ def _sdist_buildmeta_errors(name: str, rel: str, data: bytes, expected: _Expecte
             return []
         if base == 'requires.txt':
             return _requires_txt_errors(f'{name}:{rel}', data, expected)
-        # SOURCES.txt, dependency_links.txt, top_level.txt: inert bookkeeping.
+        # The other names are allowed without a content check.
         return []
     return [f'{name}: UNEXPECTED {rel}']
 
@@ -448,7 +412,7 @@ def _sdist_buildmeta_errors(name: str, rel: str, data: bytes, expected: _Expecte
 def _audit_sdist(
     path: str, pkg: dict[str, str], tracked: set[str], commit: str, expected: _Expected
 ) -> list[str]:
-    """Verify an sdist: tracked files match HEAD, untracked allowed only if metadata."""
+    """Check an sdist against HEAD."""
     errors: list[str] = []
     name = os.path.basename(path)
     base = name[: -len('.tar.gz')] if name.endswith('.tar.gz') else name
@@ -468,10 +432,7 @@ def _audit_sdist(
             if not (m.isfile() or m.isdir()):
                 errors.append(f'{name}: non-regular member {m.name}')
                 continue
-            # Normalize before the containment check: a raw startswith() accepts a
-            # crafted `credactor-X/../evil` member whose normalized path escapes
-            # the sdist root (tar-slip). Tar names are always forward-slash, so
-            # posixpath.normpath is correct on every platform.
+            # Normalise first: `credactor-X/../evil` starts with the prefix too.
             norm = posixpath.normpath(m.name)
             if norm != base and not norm.startswith(prefix):
                 errors.append(f'{name}: member escapes {prefix}: {m.name}')
@@ -484,17 +445,14 @@ def _audit_sdist(
                 if hashlib.sha256(_read_member(t, m)).hexdigest() != pkg[rel]:
                     errors.append(f'{name}: CONTENT MISMATCH {rel} (does not match HEAD)')
             elif rel.startswith(f'{PACKAGE}/'):
-                # Inside the package directory but not a tracked package file: a
-                # smuggled .so/.pyc/data file, as strict as the wheel.
+                # In the package folder but not in git.
                 errors.append(f'{name}: UNEXPECTED {rel}')
             elif rel.endswith('.py'):
-                # A real egg-info dir ships only bookkeeping text, never a module.
+                # setuptools metadata holds no Python files.
                 errors.append(f'{name}: UNEXPECTED {rel}')
             elif rel in tracked:
-                # A tracked non-package file (pyproject.toml, README, LICENSE).
-                # Byte-check it against HEAD, not just its name: an sdist install
-                # builds from its pyproject.toml, so a tampered build config must
-                # not ride along unreviewed.
+                # pyproject.toml, README, LICENSE and so on. An install from the
+                # sdist builds with its pyproject.toml.
                 if hashlib.sha256(_read_member(t, m)).hexdigest() != _blob_sha256(commit, rel):
                     errors.append(f'{name}: CONTENT MISMATCH {rel} (does not match HEAD)')
             else:

@@ -22,7 +22,7 @@ inputs:
   version:
     description: 'Credactor version to install from PyPI, or "latest".'
     required: false
-    default: '2.7.5'
+    default: '2.8.0'
   python-version:
     description: 'Python version used to run Credactor. Requires 3.11 or newer.'
     required: false
@@ -50,12 +50,12 @@ inputs:
   fail-on-error:
     description: >-
       Pass --fail-on-error, so unreadable files or undescendable directories
-      exit 2 instead of warning. Do not combine with format sarif: exit 2
-      writes an empty report that the upload step cannot parse.
+      exit 2 instead of warning. With format sarif, exit 2 leaves an
+      empty report, so nothing is uploaded and the step fails.
     required: false
     default: 'false'
   scan-json:
-    description: 'Pass --scan-json to also scan .json files (off by default upstream).'
+    description: 'Pass --scan-json to also scan .json files.'
     required: false
     default: 'false'
   scan-history:
@@ -90,8 +90,8 @@ inputs:
     default: ''
   from-betterleaks:
     description: >-
-      Path to a Betterleaks JSON report to ingest, resolved against
-      working-directory. Use the dir or git subcommand, and generate the
+      Path to a Betterleaks 1.x JSON report to ingest, resolved against
+      working-directory. A 2.x report exits 2. Use the dir or git subcommand, and generate the
       report without the Betterleaks --redact flag.
     required: false
     default: ''
@@ -130,22 +130,25 @@ runs:
     - name: Install Credactor
       shell: bash
       # Run from the runner's temp directory in isolated mode (-I), so only
-      # the installed pip and the standard library can be imported (SR-02).
+      # the installed pip and the standard library can be imported.
       working-directory: ${{ runner.temp }}
       env:
         CREDACTOR_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
+        # pip starts more Python processes when it builds a package from source,
+        # and -I does not reach those.
+        unset PYTHONPATH PYTHONUSERBASE
         PYBIN="$(command -v python || command -v python3)"
         if [ "$CREDACTOR_VERSION" = "latest" ]; then
           "$PYBIN" -I -m pip install --disable-pip-version-check --quiet credactor
         else
           "$PYBIN" -I -m pip install --disable-pip-version-check --quiet "credactor==${CREDACTOR_VERSION}"
         fi
-        # A console script puts its own bin/ directory first on sys.path, not
-        # the current directory, so calling "credactor" directly is safe. Do
-        # not replace it with "python -m credactor", which is not.
-        credactor --version
+        # Called through isolated mode here and in the scan step. The
+        # "credactor" command does not look in the current directory, but it
+        # follows PYTHONPATH, which can point into the checkout.
+        "$PYBIN" -I -m credactor --version
 
     - name: Run Credactor
       id: scan
@@ -168,7 +171,7 @@ runs:
         set -uo pipefail
 
         # Values that reach messages, $GITHUB_OUTPUT or the argument list must
-        # be single lines (SR-04). The working directory is checked both as
+        # be single lines. The working directory is checked both as
         # given and as resolved on disk. extra-args is split on whitespace, so
         # its line breaks (for example from a YAML block) become spaces.
         reject_line_breaks() {
@@ -226,7 +229,7 @@ runs:
         fi
 
         if [ "$FAIL_ON_ERROR" = "true" ] && [ "$FORMAT" = "sarif" ]; then
-          echo "::warning::fail-on-error with sarif output: an unreadable file exits 2 and writes an empty report, which the SARIF upload cannot parse. Gate on fail-on-error in a separate step."
+          echo "::warning::fail-on-error with sarif output: an unreadable file exits 2 and leaves an empty report, so nothing is uploaded. Gate on fail-on-error in a separate step."
         fi
 
         # --- Build the command. --ci is always passed: it forces read-only
@@ -262,12 +265,16 @@ runs:
         esac
 
         PYBIN="$(command -v python || command -v python3 || true)"
+        if [ -z "$PYBIN" ]; then
+          echo "::error::No python found to run Credactor."
+          exit 2
+        fi
 
         # The scan writes to a fresh file in $RUNNER_TEMP. The report is copied
         # to DEST afterwards, and only if DEST is not a symlink, is a regular
         # file or absent, and resolves inside the workspace or the runner temp
         # directory (a directory symlink on the way must resolve there too).
-        # A destination that fails the check fails the step (SR-03).
+        # A destination that fails the check fails the step.
         dest_is_safe() {
           if [ -L "$DEST" ] || { [ -e "$DEST" ] && [ ! -f "$DEST" ]; }; then
             echo "::error::output-file '$DEST' is a symlink or not a regular file; refusing to write the report there."
@@ -286,10 +293,6 @@ runs:
 
         OUT=""
         if [ -n "$DEST" ]; then
-          if [ -z "$PYBIN" ]; then
-            echo "::error::No python found to validate output-file '$DEST'."
-            exit 2
-          fi
           dest_is_safe || exit 2
           # A redirect into a directory that does not exist fails before
           # Credactor ever runs, and leaves $? at 1, which is indistinguishable
@@ -308,6 +311,13 @@ runs:
           fi
         fi
 
+        # Python exits 1 for a package that is missing or does not start, and 1
+        # means findings below.
+        if ! "$PYBIN" -I -m credactor --version > /dev/null; then
+          echo "::error::Credactor does not start with $PYBIN."
+          exit 2
+        fi
+
         echo "Running: credactor ${args[*]}"
 
         # The runner starts this shell with "bash -eo pipefail", so a bare
@@ -316,9 +326,9 @@ runs:
         # "|| code=$?" keeps the exit code without tripping -e.
         code=0
         if [ -n "$OUT" ]; then
-          credactor "${args[@]}" > "$OUT" || code=$?
+          "$PYBIN" -I -m credactor "${args[@]}" > "$OUT" || code=$?
         else
-          credactor "${args[@]}" || code=$?
+          "$PYBIN" -I -m credactor "${args[@]}" || code=$?
         fi
 
         if [ -n "$DEST" ]; then
@@ -341,18 +351,18 @@ runs:
           abs="$("$PYBIN" -I -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$DEST")"
           reject_line_breaks output-file "$abs"
           echo "report-file=$abs" >> "$GITHUB_OUTPUT"
-          # -I so no module in the working directory can be imported (SR-02).
+          # -I so no module in the working directory can be imported.
           count="$("$PYBIN" -I -c 'import json,sys;d=json.load(open(sys.argv[1],encoding="utf-8"));print(sum(len(r.get("results",[])) for r in d.get("runs",[])) if sys.argv[2]=="sarif" else d.get("count",0))' "$DEST" "$FORMAT" 2>/dev/null)" || count=""
         fi
         echo "findings-count=$count" >> "$GITHUB_OUTPUT"
-        # Exit 1 means findings only when there is a report of them. An uncaught
-        # error in the CLI also exits 1; with json/sarif there is then no valid
-        # report, so treat it as the error it is rather than as findings.
+        # Exit 1 means findings only when there is a report of them. Before
+        # 2.7.5 an uncaught error in the CLI also exited 1; with json/sarif there is
+        # then no valid report, so treat it as the error it is rather than as findings.
         if [ "$code" = "1" ] && [ -n "$DEST" ] && [ -z "$count" ]; then
           echo "::error::Credactor exited 1 without writing a valid $FORMAT report; treating this as an error, not a findings result."
           code=2
         fi
-        # Written last (SR-04); the gate step reads this value.
+        # Written last; the gate step reads this value.
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
 
         # --- Job summary.
@@ -378,7 +388,7 @@ runs:
 
     - name: Upload SARIF to Code Scanning
       if: inputs.upload-sarif == 'true' && inputs.format == 'sarif' && steps.scan.outputs.report-file != ''
-      uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         sarif_file: ${{ steps.scan.outputs.report-file }}
 
@@ -399,8 +409,7 @@ runs:
         # Only 1 means findings. Anything else is an error and always fails:
         # a gate that silently passes on a broken config is worse than no gate,
         # and one that calls a crash "credentials found" sends the reader
-        # hunting for a secret that was never there. 127 is the common case,
-        # when the install step left no credactor on PATH.
+        # hunting for a secret that was never there.
         if [ "$CODE" != "1" ]; then
           echo "::error::Credactor exited $CODE. That is an error rather than a findings result, so the gate did not run to completion."
           exit 2

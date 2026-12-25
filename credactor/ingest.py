@@ -17,7 +17,15 @@ from typing import Any
 from ._log import logger
 from .patterns import CRED_VAR_PATTERNS
 from .types import SEVERITY_RANK, Finding
-from .utils import KnownSecrets, in_git_dir, is_within_root, name_secrets, preview, read_lines
+from .utils import (
+    KnownSecrets,
+    hidden_values,
+    in_git_dir,
+    is_within_root,
+    name_secrets,
+    preview,
+    read_lines,
+)
 
 # Maximum number of findings to ingest to prevent memory exhaustion
 _MAX_FINDINGS = 10_000
@@ -218,6 +226,14 @@ def _is_credential_name(value: str) -> bool:
         and not any(ch.isdigit() for ch in value)
         and CRED_VAR_PATTERNS.fullmatch(value) is not None
     )
+
+
+def _unquoted(secret: str) -> str:
+    """*secret* without the one pair of quotes that some rules capture with it
+    (hashicorp-tf-password). Replacing them too would break the file."""
+    if len(secret) > 2 and secret[0] == secret[-1] and secret[0] in '"\'`':
+        return secret[1:-1]
+    return secret
 
 
 def _implausible_secret(secret: str) -> bool:
@@ -704,6 +720,7 @@ def _parse_gitleaks_record(
         stats['invalid_record'] += 1
         return None
     _reject_redacted_report(secret, scanner_name='Gitleaks', flag='--redact')
+    secret = _unquoted(secret)
 
     # --- File path ---
     # Use SymlinkFile if non-empty, otherwise File
@@ -797,7 +814,7 @@ def ingest_gitleaks(
         # of an NDJSON report fed to the wrong flag — say so instead of leaving
         # only the raw decoder text.
         hint = (
-            ' (the file looks like NDJSON — TruffleHog reports go to --from-trufflehog)'
+            ' (the file looks like NDJSON; TruffleHog reports go to --from-trufflehog)'
             if exc.msg.startswith('Extra data')
             else ''
         )
@@ -854,8 +871,8 @@ def ingest_gitleaks(
         # byte-indistinguishable from a clean run and exit 0.
         logger.warning(
             '%d Gitleaks record(s) skipped as invalid (non-object entry, or '
-            'empty/missing Secret or File) — check the report and scanner '
-            'version; an all-invalid report is otherwise indistinguishable '
+            'empty/missing Secret or File). Check the report and scanner '
+            'version: an all-invalid report is otherwise indistinguishable '
             'from a clean scan.',
             invalid,
         )
@@ -897,8 +914,8 @@ def _betterleaks_summaries(
         # be byte-indistinguishable from a clean scan and exit 0.
         logger.warning(
             '%d Betterleaks record(s) skipped as invalid (non-object entry, '
-            'empty/missing Secret, or a non-string file path) — check the report '
-            'and scanner version; an all-invalid report is otherwise '
+            'empty/missing Secret, or a non-string file path). Check the report '
+            'and scanner version: an all-invalid report is otherwise '
             'indistinguishable from a clean scan.',
             invalid_here,
         )
@@ -909,8 +926,8 @@ def _betterleaks_summaries(
         if own_unsupported['unsupported_types_truncated']:
             types.append('(further types omitted)')
         logger.warning(
-            '%d Betterleaks finding(s) skipped: no file path, source type(s) %s — '
-            'only filesystem and git sources can be ingested.',
+            '%d Betterleaks finding(s) skipped: no file path, source type(s) %s. '
+            'Only filesystem and git sources can be ingested.',
             unsupported_here,
             types if types else '(unknown)',
         )
@@ -918,7 +935,7 @@ def _betterleaks_summaries(
     if component_sets:
         logger.warning(
             '%d Betterleaks finding(s) carry multi-part component secrets that were '
-            'NOT ingested and will not be redacted — only the primary secret of each '
+            'NOT ingested and will not be redacted: only the primary secret of each '
             'is handled. Check those findings with the scanner directly.',
             component_sets,
         )
@@ -940,6 +957,7 @@ def _parse_betterleaks_record(
         stats['invalid_record'] += 1
         return None
     _reject_redacted_report(secret, scanner_name='Betterleaks', flag='--redact')
+    secret = _unquoted(secret)
 
     # --- Source metadata ---
     # Attributes is the forward-looking source; File/SymlinkFile/Commit are
@@ -1113,7 +1131,7 @@ def ingest_betterleaks(
         ) from exc
     except json.JSONDecodeError as exc:
         hint = (
-            ' (the file looks like NDJSON — TruffleHog reports go to --from-trufflehog)'
+            ' (the file looks like NDJSON; TruffleHog reports go to --from-trufflehog)'
             if exc.msg.startswith('Extra data')
             else ''
         )
@@ -1138,11 +1156,11 @@ def ingest_betterleaks(
         data = []
 
     if not isinstance(data, list):
-        hint = (
-            ' (a SARIF document is a JSON object — pass the JSON report instead)'
-            if isinstance(data, dict)
-            else ''
-        )
+        hint = ''
+        if isinstance(data, dict) and {'findings', 'schema_version'} <= data.keys():
+            hint = ' (this is a Betterleaks 2.x report; only the 1.x format is supported)'
+        elif isinstance(data, dict):
+            hint = ' (a SARIF document is a JSON object, pass the JSON report instead)'
         raise ValueError(
             f'Betterleaks report must be a JSON array at top level '
             f'(got {type(data).__name__}). File: {filepath!r}{hint}'
@@ -1371,7 +1389,7 @@ def _parse_trufflehog_record(
         raw_secret = _raw_decoded
 
     if not raw_ctx:
-        raw_ctx = raw_secret  # fallback per plan section 3.2.1
+        raw_ctx = raw_secret  # no source line to show
 
     # --- Type ---
     detector_name = _report_label(obj.get('DetectorName', 'unknown'), stats)
@@ -1514,7 +1532,7 @@ def ingest_trufflehog(
         # K-4 twin: a leading '[' is the signature of a Gitleaks JSON array fed
         # to the NDJSON flag.
         hint = (
-            ' (a JSON array looks like a Gitleaks report — use --from-gitleaks)'
+            ' (a JSON array looks like a Gitleaks report, use --from-gitleaks)'
             if first_line_is_array
             else ''
         )
@@ -1533,8 +1551,8 @@ def ingest_trufflehog(
         if own_unsupported['unsupported_types_truncated']:
             types.append('(further types omitted)')
         logger.warning(
-            '%d TruffleHog finding(s) skipped: unsupported source type(s) %s — '
-            'only filesystem and git sources can be ingested.',
+            '%d TruffleHog finding(s) skipped: unsupported source type(s) %s. '
+            'Only filesystem and git sources can be ingested.',
             unsupported_here,
             types if types else '(unknown)',
         )
@@ -1548,7 +1566,7 @@ def ingest_trufflehog(
         # findings invisibly.
         logger.warning(
             '%d TruffleHog record(s) skipped as invalid (empty or binary '
-            'non-UTF-8 Raw secret, or missing file path) — these findings, '
+            'non-UTF-8 Raw secret, or missing file path). These findings, '
             'Verified ones included, are not ingested and cannot be redacted; '
             'handle them with the scanner directly.',
             invalid_here,
@@ -1573,11 +1591,12 @@ def deduplicate_findings(
 
     Dedup key: (normalised_file_path, line_number, sha256_prefix_of_full_value).
 
-    Commit-aware rules (section 7.3 of the plan):
+    Commit-aware rules:
     - Findings with different ``commit`` values are NOT deduplicated.
     - A no-commit (working-tree) finding beats a committed finding at the same
       file:line:value — the working-tree one is kept and the committed one is
       dropped.
+    - In both cases the kept finding gets the higher severity of the two.
 
     Expected call order from cli.py: native findings first, then gitleaks,
     then trufflehog, then betterleaks.  First occurrence wins, so priority is
@@ -1606,14 +1625,41 @@ def deduplicate_findings(
     # Pass 2: deduplicate in order; first occurrence wins.
     result: list[Finding] = []
     seen: dict[tuple[str, int, str, str | None], int] = {}
+    covered: list[tuple[BaseKey, Finding]] = []  # committed dups that were dropped
     known: KnownSecrets | None = None  # built on first use (PA-04, SR-07)
+
+    def _raise_severity(survivor: Finding, dropped: Finding) -> None:
+        nonlocal known
+        dropped_sev = dropped.get('severity', 'medium')
+        if SEVERITY_RANK.get(dropped_sev, 1) <= SEVERITY_RANK.get(
+            survivor.get('severity', 'medium'), 1
+        ):
+            return
+        if known is None:
+            known = name_secrets(
+                (x['full_value'] for x in findings),
+                hidden_values(findings),
+            )
+        logger.info(
+            'Dedup raised severity %s -> %s at %s:%s (kept %s, merged %s).',
+            survivor.get('severity'),
+            dropped_sev,
+            known.redact(survivor.get('file', '')),
+            survivor.get('line'),
+            known.redact(survivor.get('type', '')),
+            known.redact(dropped.get('type', '')),
+        )
+        survivor['severity'] = dropped_sev
 
     for f in findings:
         base = _base(f)
-        commit = f.get('commit')
+        commit = f.get('commit') or None
 
         if commit and base in no_commit_bases:
-            # A working-tree finding covers this committed dup — skip.
+            # A working-tree finding covers this committed dup: skip. That
+            # finding can come later in the list, so its severity is raised
+            # after the loop.
+            covered.append((base, f))
             continue
 
         key = (*base, commit)  # None for working-tree, hash for history
@@ -1624,25 +1670,49 @@ def deduplicate_findings(
             # TruffleHog Verified duplicate may carry 'critical'; merge to the
             # higher severity so the escalation is honoured (count unchanged).
             survivor = result[seen[key]]
-            dropped_sev = f.get('severity', 'medium')
-            if SEVERITY_RANK.get(dropped_sev, 1) > SEVERITY_RANK.get(
-                survivor.get('severity', 'medium'), 1
-            ):
-                if known is None:
-                    known = name_secrets(x['full_value'] for x in findings)
-                logger.info(
-                    'Dedup raised severity %s -> %s at %s:%s (kept %s, merged %s).',
-                    survivor.get('severity'),
-                    dropped_sev,
-                    known.redact(survivor.get('file', '')),
-                    survivor.get('line'),
-                    known.redact(survivor.get('type', '')),
-                    known.redact(f.get('type', '')),
-                )
-                survivor['severity'] = dropped_sev
+            if survivor.get('refuse_reason') and not f.get('refuse_reason'):
+                # The scan refused to rewrite the value by its look alone, and a report
+                # names it. Keep both: this one is replaced, the other still stands
+                # for the rest of its block.
+                seen[key] = len(result)
+                result.append(f)
+                continue
+            if survivor.get('no_sweep') and not f.get('no_sweep'):
+                # The survivor is a part cut out of a URL, and this finding
+                # (native or from an external report) names the same value on
+                # its own. Keep this one, so the value is swept from the whole
+                # file, and mark it hidden so reports still show none of it.
+                merged: Finding = {**f, 'hidden': True}
+                if survivor.get('url_password'):
+                    merged['url_password'] = survivor['url_password']
+                kept_sev = survivor.get('severity', 'medium')
+                new_sev = f.get('severity', 'medium')
+                if SEVERITY_RANK.get(kept_sev, 1) > SEVERITY_RANK.get(new_sev, 1):
+                    merged['severity'] = kept_sev
+                elif SEVERITY_RANK.get(new_sev, 1) > SEVERITY_RANK.get(kept_sev, 1):
+                    if known is None:
+                        known = name_secrets(
+                            (x['full_value'] for x in findings),
+                            hidden_values(findings),
+                        )
+                    logger.info(
+                        'Dedup raised severity %s -> %s at %s:%s (kept %s, merged %s).',
+                        kept_sev,
+                        new_sev,
+                        known.redact(survivor.get('file', '')),
+                        survivor.get('line'),
+                        known.redact(f.get('type', '')),
+                        known.redact(survivor.get('type', '')),
+                    )
+                result[seen[key]] = merged
+                continue
+            _raise_severity(survivor, f)
             continue
         seen[key] = len(result)
         result.append(f)
+
+    for base, f in covered:
+        _raise_severity(result[seen[(*base, None)]], f)
 
     removed = len(findings) - len(result)
     if removed:

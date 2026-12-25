@@ -119,7 +119,7 @@
   ],
   [
    "WARNING",
-   "2 finding(s) in file(s) with ingested findings could not be applied \u2014 if the tree changed since the scan, the report is stale: regenerate it and re-run.",
+   "1 finding(s) in file(s) with ingested findings could not be applied. If the tree changed since the scan, the report is stale: regenerate it and re-run.",
    1
   ],
   [
@@ -140,11 +140,6 @@
   [
    "WARNING",
    "Plaintext backup created beside original file.\n  Use --secure-delete to auto-wipe, --secure-backup-dir to store outside repo, or --no-backup to skip.",
-   1
-  ],
-  [
-   "WARNING",
-   "Reported value not found on line 1 in <root>/dsn.py: stale report (file changed since the scan), multi-line value, or already redacted. Regenerate the scanner report and re-run.",
    1
   ],
   [

@@ -41,11 +41,6 @@ uv.lock
 # SEC-07: Temp files from atomic writes (crash residue contains plaintext secrets)
 *.credactor.tmp
 
-# Private maintainer docs (never commit)
+# Local folders
 mydocs/
-
-# Claude Code
 .claude/
-
-# Graphify
-graphify-out/

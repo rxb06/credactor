@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "--ci",
+  "--replace-with",
+  "mask",
+  "."
+ ],
+ "case": "mask-rescan-clean",
+ "exit": 0,
+ "findings": {},
+ "log": [
+  [
+   "DEBUG",
+   "<root>/app.py:1 suppressed by safe value heuristic",
+   1
+  ],
+  [
+   "WARNING",
+   "--replace-with mask has no effect in a read-only run.",
+   1
+  ]
+ ],
+ "note": "masked tree re-scans clean even at entropy_threshold = 0.0",
+ "reported": true,
+ "tree_after": {
+  ".credactor.toml": "7770fca4e110a3c6",
+  "app.py": "0f7f7e811b24874e"
+ }
+}

@@ -20,13 +20,12 @@ from credactor.config import Config
 from credactor.walker import walk_and_scan
 from tests.benchmark.corpus import CASES
 
-# --- ratchet floors (recall 95.2%, precision 90.9% after L1 (compact-JWT),
-#     L2 (multi-secret per line), and L12 (drop entropy floor on deterministic
-#     provider rows) recovered further cases with no new false positive; M3
-#     added comment provider-prefix scanning; M1/M2/M4 the key-file/.config/Go :=
-#     gaps. Set just below current so any single-case regression fails. ---
-RECALL_FLOOR = 0.95
-PRECISION_FLOOR = 0.90
+# --- ratchet floors (recall 97.96%, precision 96.00% after adding 28 vendor
+#     key rules and their 28 near-miss negative cases; previously 95.2%
+#     / 90.9% after L1, L2, L12, and M1-M4). Set just below current so any
+#     single-case regression fails. ---
+RECALL_FLOOR = 0.97
+PRECISION_FLOOR = 0.95
 
 
 def _flagged_basenames(cases) -> set[str]:

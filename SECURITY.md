@@ -4,8 +4,8 @@
 
 | Version | Supported          |
 |---------|--------------------|
-| 2.7.x   | :white_check_mark: |
-| < 2.7   | :x:                |
+| 2.8.x   | :white_check_mark: |
+| < 2.8   | :x:                |
 
 Only the latest minor release receives security patches. We recommend always running the most recent version.
 
@@ -13,7 +13,7 @@ Only the latest minor release receives security patches. We recommend always run
 
 **Please do NOT open a public GitHub issue for security vulnerabilities.**
 
-Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/rxb06/credactor/security/advisories/new): use the "Report a vulnerability" button on the Security tab of this repository. This is the preferred channel. If you cannot use it, email the maintainer (see the commit history or profile for contact information).
+Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/rxb06/credactor/security/advisories/new): use the "Report a vulnerability" button on the Security tab of this repository. This is the preferred channel. If you cannot use it, email security@credactor.dev.
 
 ### What to include
 
@@ -57,7 +57,7 @@ The following are **out of scope**:
 We follow [coordinated vulnerability disclosure](https://en.wikipedia.org/wiki/Coordinated_vulnerability_disclosure). Once a fix is ready, we will:
 
 1. Tag the fix commit and release a patched version.
-2. Publish a GitHub Security Advisory with full details.
+2. Describe the problem and the affected versions in the changelog.
 3. Credit the reporter, unless they prefer to stay anonymous.
 
 ## Security Model and Hardening
@@ -66,7 +66,7 @@ For the full security model, trust boundaries, hardening measures, and known lim
 
 ## Defensive measures by ID
 
-This table lists each hardening measure by ID, with a one-line summary and the function or constant that holds it. The SEC IDs are the ones used in [docs/security.md](docs/security.md) and the changelog. These IDs used to appear as comment prefixes in the source; most have been removed, and this table is now the record of why each of those defences exists. Hardening added later (SEC-41 to SEC-68 in 2.7.5) and items that never had an inline marker, such as SEC-08 and SEC-21, are documented only in [docs/security.md](docs/security.md), which is the full list.
+This table lists each hardening measure by ID, with a one-line summary and the function or constant that holds it. The SEC IDs are the ones used in [docs/security.md](docs/security.md). The changelog uses some of them. These IDs used to appear as comment prefixes in the source; most have been removed, and this table is now the record of why each of those defences exists. Hardening added later (SEC-41 to SEC-68 in 2.7.5, SEC-69 in 2.8.0) and items that never had an inline marker, such as SEC-08 and SEC-21, are documented only in [docs/security.md](docs/security.md), which is the full list.
 
 Where a defence guards an invariant that is not obvious from the code, the source keeps an explanatory comment next to it.
 
@@ -76,13 +76,13 @@ Where a defence guards an invariant that is not obvious from the code, the sourc
 
 If an ID has multiple sites, the first is the primary defence; the rest are propagation/usage points.
 
-> **Note:** The *Primary site(s)* column names the function or constant that holds each defence, as of 2.7.5. It used to give line numbers, which drifted with every refactor. If a name has moved, locate the defence by its summary.
+> **Note:** The *Primary site(s)* column names the function or constant that holds each defence, as of 2.8.0. It used to give line numbers, which drifted with every refactor. If a name has moved, locate the defence by its summary.
 
 ### SEC series
 
 | ID | Summary | Primary site(s) |
 |----|---------|-----------------|
-| SEC-01 | Plaintext-backup residue mitigation: optional secure-delete + `--secure-backup-dir` move backups out of repo | `redactor.py` (`_create_backup_in_secure_dir`, `_prepare_backup_dir`, `_secure_delete`) |
+| SEC-01 | Plaintext-backup residue mitigation: optional secure-delete + `--secure-backup-dir` move backups out of repo | `redactor.py` (`_create_backup_in_secure_dir`, `_prepare_backup_dir`, `_remove_own`) |
 | SEC-02 | `.credactor.toml` trust boundary: load only from project root (`.git` ancestor) | `config.py` (`_find_project_root`, `load_config_file`) |
 | SEC-03 | Surface config-file read failures instead of silently ignoring | `config.py` (`_parse_toml`) |
 | SEC-04 | Resolve path before passing to subprocess (`git diff`, `git log`) | `walker.py` (`scan_staged_files`, `scan_git_history`) |
@@ -119,13 +119,15 @@ If an ID has multiple sites, the first is the primary defence; the rest are prop
 | SEC-36 | Sanitise file paths, finding types, raw source lines in text report output | `report.py` (`print_report`) |
 | SEC-37 | Reject `$` followed by a non-identifier character (`$/path`, `$+foo`, `$123abc`) so those aren't mistaken for env refs; a `$` + valid identifier (`$VARNAME`) is still treated as an env reference by design (cannot be distinguished from a real env var) | `scanner.py` (`_is_safe_value`) |
 | SEC-38 | Guard `float()`/`int()` conversions in `apply_config_file` against type confusion | `config.py` (`_coerce_scalar`) |
-| SEC-39 | Fall back to scan root when no `.git` ancestor; warn (do not silently load) | `config.py` (`load_config_file`) |
+| SEC-39 | Fall back to the scan root when there is no `.git` ancestor; a discovered config outside it is refused | `config.py` (`load_config_file`) |
 | SEC-40 | Top-level `--scan-history` vs ingest mutual exclusion; ingest is stdlib-json only | `cli.py` (`_validate_invocation`), `ingest.py` (module imports) |
 | SEC-40a | Top-level JSON must be a list (Gitleaks) / per-line dict (TruffleHog) | `ingest.py` (`ingest_gitleaks`, `ingest_betterleaks`, `ingest_trufflehog`) |
 | SEC-40b | Cap 10 000 findings + 20 MB file-size guard pre-`json.load()` | `ingest.py` (`_MAX_FINDINGS`, `_MAX_REPORT_BYTES`, `_load_report_preamble`) |
 | SEC-40c | Resolved external paths must be within target (covers symlink-escape) | `ingest.py` (`_resolve_external_finding_path`) |
 
 ### CVE / HIGH / MED series
+
+These are labels from an early review of the code. They are not CVE numbers.
 
 | ID | Summary | Primary site(s) |
 |----|---------|-----------------|

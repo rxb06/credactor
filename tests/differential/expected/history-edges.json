@@ -6,6 +6,17 @@
  "case": "history-edges",
  "exit": 1,
  "findings": {
+  "a.py (commit c1)": [
+   {
+    "commit": "c1",
+    "line": 2,
+    "preview": "b8498412b57d7cac",
+    "raw": "token = \"<v:b8498412b57d7cac>\"",
+    "severity": "critical",
+    "type": "pattern:GitHub token",
+    "value": "b8498412b57d7cac"
+   }
+  ],
   "base.py (commit c2)": [
    {
     "commit": "c2",
@@ -17,15 +28,15 @@
     "value": "1a5d44a2dca19669"
    }
   ],
-  "fake.py (commit c1)": [
+  "sep.py (commit c1)": [
    {
     "commit": "c1",
     "line": 1,
-    "preview": "b8498412b57d7cac",
-    "raw": "token = \"<v:b8498412b57d7cac>\"",
+    "preview": "1a5d44a2dca19669",
+    "raw": "x = 1\fapi_key = \"<v:1a5d44a2dca19669>\"",
     "severity": "critical",
-    "type": "pattern:GitHub token",
-    "value": "b8498412b57d7cac"
+    "type": "pattern:AWS access key",
+    "value": "1a5d44a2dca19669"
    }
   ]
  },

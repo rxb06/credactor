@@ -1,0 +1,105 @@
+{
+ "argv": [
+  "--replace-with",
+  "mask",
+  "--fix-all",
+  "--yes",
+  "--no-backup",
+  "."
+ ],
+ "case": "fix-mask-fallbacks",
+ "exit": 1,
+ "findings": {
+  "app.py": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "b8498412b57d7cac",
+    "raw": "token = \"<v:b8498412b57d7cac>\"",
+    "severity": "critical",
+    "type": "pattern:GitHub token",
+    "value": "b8498412b57d7cac"
+   },
+   {
+    "commit": null,
+    "line": 2,
+    "preview": "323725e8eff4df0a",
+    "raw": "password = \"<v:323725e8eff4df0a>\"",
+    "severity": "high",
+    "type": "variable:password",
+    "value": "323725e8eff4df0a"
+   },
+   {
+    "commit": null,
+    "line": 3,
+    "preview": "0e1f844a475a96f0",
+    "raw": "dsn = \"<v:0e1f844a475a96f0>\"",
+    "severity": "high",
+    "type": "pattern:connection string",
+    "value": "0e1f844a475a96f0"
+   },
+   {
+    "commit": null,
+    "line": 4,
+    "preview": "5f4b8f793c79706d",
+    "raw": "api_key = \"<v:5f4b8f793c79706d>\"",
+    "severity": "high",
+    "type": "variable:api_key",
+    "value": "5f4b8f793c79706d"
+   },
+   {
+    "commit": null,
+    "line": 5,
+    "preview": "a228760ba12d3aee",
+    "raw": "secret_key = \"<v:a228760ba12d3aee>\"",
+    "severity": "high",
+    "type": "variable:secret_key",
+    "value": "a228760ba12d3aee"
+   }
+  ],
+  "key.pem": [
+   {
+    "commit": null,
+    "line": 1,
+    "preview": "8bcac7908eb95041",
+    "raw": "<v:8bcac7908eb95041>",
+    "severity": "critical",
+    "type": "pattern:private key block",
+    "value": "8bcac7908eb95041"
+   }
+  ]
+ },
+ "log": [
+  [
+   "DEBUG",
+   "<root>/app.py:2 mask not applied (not a plain token); sentinel used",
+   1
+  ],
+  [
+   "DEBUG",
+   "<root>/app.py:3 mask not applied (not a plain token); sentinel used",
+   1
+  ],
+  [
+   "DEBUG",
+   "<root>/app.py:4 mask not applied (not a plain token); sentinel used",
+   1
+  ],
+  [
+   "DEBUG",
+   "<root>/app.py:5 mask not applied (short hex value); sentinel used",
+   1
+  ],
+  [
+   "WARNING",
+   "<root>/key.pem:1: refusing to redact a multi-line private key block: replacing its header line would leave the key material in the file while the next scan reports it clean. Rotate the key and remove the block manually.",
+   1
+  ]
+ ],
+ "note": "non-maskable values fall back to REDACTED_BY_CREDACTOR; PEM block refused",
+ "reported": true,
+ "tree_after": {
+  "app.py": "27e4cbedf44f42af",
+  "key.pem": "a6ff0fdb8882fe94"
+ }
+}

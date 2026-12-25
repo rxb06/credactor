@@ -1,7 +1,5 @@
 """
 Utility functions: entropy calculation and file encoding detection.
-
-Addresses: #16 (encoding detection), #28 (optimized entropy)
 """
 
 from __future__ import annotations
@@ -14,12 +12,13 @@ import re
 import stat
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 from ._log import logger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from .types import Finding
 
@@ -38,6 +37,10 @@ def entropy(s: str) -> float:
         return 0.0
     n = len(s)
     return -sum((f / n) * math.log2(f / n) for f in Counter(s).values())
+
+
+# How much of a file its encoding is judged by.
+ENCODING_SAMPLE = 8192
 
 
 def utf16_variant(raw: bytes) -> str | None:
@@ -61,6 +64,14 @@ def utf16_variant(raw: bytes) -> str | None:
     return None
 
 
+def charset_guess(raw: bytes) -> str:
+    """What the optional charset_normalizer takes *raw* for, or '' without it."""
+    if charset_normalizer is None:
+        return ''
+    result = charset_normalizer.from_bytes(raw).best()
+    return str(result.encoding) if result and result.encoding else ''
+
+
 def detect_encoding(filepath: str) -> str:
     """Detect the encoding of a file, falling back to utf-8.
 
@@ -70,7 +81,7 @@ def detect_encoding(filepath: str) -> str:
     raw = b''
     try:
         with open(filepath, 'rb') as fh:
-            raw = fh.read(8192)
+            raw = fh.read(ENCODING_SAMPLE)
     except OSError:
         return 'utf-8'
 
@@ -99,12 +110,9 @@ def detect_encoding(filepath: str) -> str:
     nul = b'\x00' in raw
 
     # Try charset_normalizer (lighter, no C deps)
-    if charset_normalizer is not None:
-        result = charset_normalizer.from_bytes(raw).best()
-        if result and result.encoding:
-            enc = str(result.encoding)
-            if not (nul and enc.replace('_', '-').lower() in ('utf-8', 'ascii')):
-                return enc
+    enc = charset_guess(raw)
+    if enc and not (nul and enc.replace('_', '-').lower() in ('utf-8', 'ascii')):
+        return enc
 
     variant = utf16_variant(raw)
     if variant:
@@ -125,7 +133,7 @@ def detect_encoding(filepath: str) -> str:
     # encoding here, so warn — installing the optional encoding extra
     # (pip install "credactor[encoding]") enables real detection and avoids this.
     logger.warning(
-        'could not confirm encoding of %s; reading as latin-1 — if it is UTF-16 '
+        'could not confirm encoding of %s; reading as latin-1. If it is UTF-16 '
         'or another multibyte encoding, secrets may be missed. For reliable '
         'detection install the encoding extra: pip install "credactor[encoding]"',
         filepath,
@@ -242,6 +250,137 @@ def mask_secret(value: str, *, visible: int = 4) -> str:
     return value[:visible] + '[REDACTED]'
 
 
+_CONN_PW_RE = re.compile(r'://[^:@/\s]*:(?P<password>[^@\s]+(?:@[^@/?#\s"\'`]{0,256}(?=@))*)@')
+
+
+# How many of a hidden value's last characters are indexed one length at a time.
+_TAIL_LEN = 32
+
+
+class _HiddenParts:
+    """Finds values that are a piece of a hidden value, or begin with its last
+    characters (two or more, since one can match by chance)."""
+
+    def __init__(self, parts: set[str]) -> None:
+        self._text = '\0'.join(parts)
+        self._tails = {p[-n:] for p in parts for n in range(2, min(len(p), _TAIL_LEN + 1))}
+
+    def cover(self, value: str) -> bool:
+        """Whether showing the start of *value* would show part of one."""
+        if value in self._text:
+            return True
+        if len(value) > _TAIL_LEN and value[: _TAIL_LEN + 1] in self._text:
+            return True
+        return any(value[:n] in self._tails for n in range(2, min(len(value), _TAIL_LEN + 1)))
+
+
+def _same_file_key(path: object, seen: dict[object, str]) -> str:
+    """One key for every spelling of a file: a link to it, or another case of
+    its name on a file system that ignores case."""
+    if path not in seen:
+        seen[path] = os.path.realpath(str(path)).casefold()
+    return seen[path]
+
+
+def hidden_values(findings: Iterable[Mapping[str, Any]]) -> frozenset[str]:
+    """The values reports show no character of: parts cut out of a URL
+    (``no_sweep``) or merged from one (``hidden``). Their first characters can
+    be most of a short password. An external report can name a later piece of
+    such a part, as written or percent-decoded, so its value is hidden too. The
+    whole file is compared, since a report can give an old line or none."""
+    out: set[str] = set()
+    by_file: dict[str, set[str]] = {}
+    seen: dict[object, str] = {}
+    external: list[Mapping[str, Any]] = []
+    for f in findings:
+        val = f['full_value']
+        if not val:
+            continue
+        if f.get('no_sweep') or f.get('hidden'):
+            new = {val}
+            pw = f.get('url_password')
+            if isinstance(pw, str) and pw:
+                new.add(pw)
+            out |= new
+            parts = by_file.setdefault(_same_file_key(f.get('file'), seen), set())
+            parts |= new | {unquote(v) for v in new if '%' in v}
+        elif str(f.get('type', '')).startswith('external:'):
+            external.append(f)
+    if by_file:
+        index = {key: _HiddenParts(parts) for key, parts in by_file.items()}
+        for f in external:
+            known = index.get(_same_file_key(f.get('file'), seen))
+            if known is not None and known.cover(f['full_value']):
+                out.add(f['full_value'])
+    return frozenset(out)
+
+
+def conn_string_passwords(findings: Iterable[Mapping[str, Any]]) -> frozenset[str]:
+    """Bare passwords extracted from token-free connection-string findings."""
+    out: set[str] = set()
+    for f in findings:
+        if (
+            f.get('type') not in ('pattern:connection string', 'multiline:connection string')
+            or f.get('no_sweep')
+            or f.get('hidden')
+        ):
+            continue
+        val = f.get('full_value')
+        if not isinstance(val, str) or not val:
+            continue
+        m = _CONN_PW_RE.search(val)
+        if m is not None:
+            pw = m.group('password')
+            if pw:
+                out.add(pw)
+    return frozenset(out)
+
+
+def mask_value(value: str, hidden: _Hidden | Iterable[str] = ()) -> str:
+    """``mask_secret(value)``, or no character of it when a hidden value
+    begins among the characters ``mask_secret`` would show."""
+    if isinstance(hidden, _Hidden):
+        return _mask_span(value, hidden)
+    if not hidden:
+        return mask_secret(value)
+    return _mask_span(value, _Hidden(hidden))
+
+
+class _Hidden:
+    """Hidden values, indexed so a span is checked in time that does not
+    grow with how many there are."""
+
+    def __init__(self, values: Iterable[str]) -> None:
+        every = set(values)
+        self._sorted = sorted(every)
+        self._short = {v for v in every if len(v) < KNOWN_MIN_LEN}
+        self._long = KnownSecrets(v for v in every if len(v) >= KNOWN_MIN_LEN)
+
+    def starts_near(self, text: str) -> bool:
+        """Whether a hidden value, or the start of one (text that was cut),
+        begins among the characters ``mask_secret`` shows of *text*."""
+        for off in range(min(4, len(text))):
+            rest = text[off:]
+            # A hidden value that starts with rest (rest was cut).
+            k = bisect.bisect_left(self._sorted, rest)
+            if k < len(self._sorted) and self._sorted[k].startswith(rest):
+                return True
+            # A hidden value that rest starts with.
+            if any(rest[:n] in self._short for n in range(1, KNOWN_MIN_LEN)):
+                return True
+            if self._long._match_at(text, off):
+                return True
+        return False
+
+
+def _mask_span(text: str, hidden: _Hidden | None) -> str:
+    """``mask_secret(text)`` for a span of known values, or no character of
+    it when a hidden value begins among the characters it would show."""
+    if hidden is not None and hidden.starts_near(text):
+        return '[REDACTED]'
+    return mask_secret(text)
+
+
 # Shorter known values are not masked inside other text: they would match
 # ordinary words, and mask_secret shows nothing of them anyway.
 KNOWN_MIN_LEN = 4
@@ -275,7 +414,10 @@ class KnownSecrets:
     a few binary searches.
     """
 
-    def __init__(self, values: Iterable[str]) -> None:
+    def __init__(self, values: Iterable[str], hidden: Iterable[str] = ()) -> None:
+        # Values masked with no character shown (see ``hidden_values``).
+        hide = tuple(hidden)
+        self._hidden = _Hidden(hide) if hide else None
         by_prefix: dict[str, set[str]] = {}
         for v in values:
             if len(v) >= KNOWN_MIN_LEN:
@@ -351,7 +493,7 @@ class KnownSecrets:
                 size += 1
                 i += 1
                 continue
-            masked = mask_secret(text[i:end])
+            masked = _mask_span(text[i:end], self._hidden)
             out.append(masked)
             size += len(masked)
             i = end
@@ -492,9 +634,10 @@ def _distinctive(value: str) -> bool:
     return not (value.isalpha() and (value.islower() or value.isupper() or value.istitle()))
 
 
-def name_secrets(values: Iterable[str]) -> KnownSecrets:
+def name_secrets(values: Iterable[str], hidden: Iterable[str] = ()) -> KnownSecrets:
     """The known values that may mask a path or a type (see ``OutputMasker``)."""
-    return KnownSecrets(v for v in values if _distinctive(v))
+    hide = frozenset(hidden)
+    return KnownSecrets((v for v in set(values) | hide if _distinctive(v)), hide)
 
 
 # An escape sequence left unfinished at the very end of a text, as a cut can
@@ -539,10 +682,14 @@ def _merged(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
 class _Displayed:
     """Masks one set of known values in text for display."""
 
-    def __init__(self, values: set[str], *, mask_tail: bool = False) -> None:
+    def __init__(
+        self, values: set[str], *, hidden: frozenset[str] = frozenset(), mask_tail: bool = False
+    ) -> None:
         self._tail = mask_tail
-        self._raw = KnownSecrets(values)
-        self._shown = KnownSecrets(display_chars(v) for v in values)
+        shown_hidden = [display_chars(v) for v in hidden]
+        self._hidden_shown = _Hidden(shown_hidden) if shown_hidden else None
+        self._raw = KnownSecrets(values, hidden)
+        self._shown = KnownSecrets((display_chars(v) for v in values), shown_hidden)
         self._done: dict[tuple[str, int | None], str] = {}
 
     def show(self, text: str, limit: int | None) -> str:
@@ -583,7 +730,7 @@ class _Displayed:
             if limit is not None and size >= limit:
                 break
             before = display_chars(text[pos:start])
-            masked = mask_secret(display_chars(text[start:end]))
+            masked = _mask_span(display_chars(text[start:end]), self._hidden_shown)
             out += [before, masked]
             size += len(before) + len(masked)
             pos = end
@@ -607,12 +754,14 @@ class OutputMasker:
     last. Results are kept per text, since many findings share one line.
     """
 
-    def __init__(self, values: Iterable[str]) -> None:
-        every = set(values)
+    def __init__(self, values: Iterable[str], hidden: Iterable[str] = ()) -> None:
+        # Values shown with no character (see ``hidden_values``).
+        hide = frozenset(hidden)
+        every = set(values) | hide
         # A source line may have been cut before it got here (the scanner
         # keeps 4,096 characters), so a value cut off at its end is masked.
-        self._lines = _Displayed(every, mask_tail=True)
-        self._names = _Displayed({v for v in every if _distinctive(v)})
+        self._lines = _Displayed(every, hidden=hide, mask_tail=True)
+        self._names = _Displayed({v for v in every if _distinctive(v)}, hidden=hide)
 
     def show_line(self, text: str, *, limit: int | None = None) -> str:
         """*text* (a source line) masked and made safe to display."""

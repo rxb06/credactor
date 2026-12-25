@@ -96,7 +96,7 @@ class TestAllowList:
         assert not al.is_value_suppressed('real_secret')
 
     # --- H9: value-literal suppressions must be visible (globs get no such
-    # general warning, so this is the parity fix the report asks for) ---
+    # general warning, so they get one of their own) ---
     def test_value_literal_emits_load_warning(self, tmp_dir, credactor_caplog):
         ignore_path = os.path.join(tmp_dir, '.credactorignore')
         with open(ignore_path, 'w') as f:
@@ -262,3 +262,17 @@ class TestAllowList:
             allowlist=al,
         )
         assert any('allowlist (value-literal)' in r.message for r in credactor_caplog.records)
+
+    def test_history_path_matches_exact_glob_and_file_line(self, tmp_dir):
+        ignore_path = os.path.join(tmp_dir, '.credactorignore')
+        with open(ignore_path, 'w') as f:
+            f.write('bb.py\na.py:1\nsub/c.py\n')
+
+        al = AllowList(tmp_dir)
+        assert al.is_file_suppressed('bb.py (commit 0123456789ab)')
+        assert al.is_file_suppressed('sub/c.py (commit 0123456789ab)')
+        assert not al.is_file_suppressed('other.py (commit 0123456789ab)')
+        assert al.is_line_suppressed('a.py (commit 0123456789ab)', 1)
+        assert not al.is_line_suppressed('a.py (commit 0123456789ab)', 2)
+        assert al.suppression_reason('bb.py (commit 0123456789ab)', 5, 'x') == 'glob'
+        assert al.suppression_reason('a.py (commit 0123456789ab)', 1, 'x') == 'file:line'

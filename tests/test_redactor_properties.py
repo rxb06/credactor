@@ -15,6 +15,7 @@ under credactor's own self-scan.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import random
 import string
@@ -22,7 +23,8 @@ import sys
 
 import pytest
 
-from credactor.config import Config
+from credactor.config import DEFAULT_REPLACEMENT, Config
+from credactor.masking import is_partial_mask, partial_mask
 from credactor.redactor import batch_replace_in_file
 from credactor.scanner import scan_file
 
@@ -69,13 +71,14 @@ _LANGS = {
 
 
 @pytest.mark.parametrize('name,tmpl', list(_LANGS.items()))
-@pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env'])
+@pytest.mark.parametrize('mode', ['sentinel', 'custom', 'env', 'mask'])
 def test_secret_removed(tmp_path, name, tmpl, mode):
     """#1 — after redaction the secret value no longer appears in the file."""
     s = _secret()
     p, findings, replaced, failed, bak = _redact(tmp_path, name, tmpl.format(s=s), mode=mode)
     assert replaced >= 1, f'nothing redacted in {name} ({mode}); findings={len(findings)}'
-    assert s not in p.read_text(encoding='utf-8')
+    still_present = s in p.read_text(encoding='utf-8')
+    assert not still_present, f'secret still present in {name} ({mode})'
 
 
 @pytest.mark.parametrize('name,tmpl', list(_LANGS.items()))
@@ -234,3 +237,81 @@ def test_no_approved_value_left_outside_preserved_lines(tmp_path, monkeypatch, s
     for line in out:
         if 'credactor:ignore' not in line:
             assert not any(s in line for s in secrets), line
+
+
+_HOSTILE_ALPHABET = (
+    string.ascii_letters
+    + string.digits
+    + '_-+/=.'
+    + '\'"\\$`{}<>&#*\n\r\t\x00\x1b\u202e\u2066\u00e9'
+)
+_ALLOWED_MASK_CHARS = frozenset(string.ascii_letters + string.digits + '_-.')
+
+
+def test_mask_hostile_alphabet_property_x1():
+    """X1: random values over a hostile alphabet only produce None or a strict mask shape."""
+    rng = random.Random(20261209)
+    for idx in range(250):
+        length = rng.randint(0, 64)
+        value = ''.join(rng.choice(_HOSTILE_ALPHABET) for _ in range(length))
+        keep_start = rng.randint(0, 4)
+        keep_end = rng.randint(0, 4)
+        mask, reason = partial_mask(value, keep_start, keep_end)
+        if mask is None:
+            assert reason != '', f'case {idx}: missing reason'
+        else:
+            assert reason == '', f'case {idx}: unexpected reason'
+            assert is_partial_mask(mask), f'case {idx}: invalid mask shape'
+            assert set(mask) <= _ALLOWED_MASK_CHARS, f'case {idx}: disallowed char in mask'
+
+
+_X2_TEMPLATES: list[tuple[str, str, str]] = [
+    ('app.py', 'api_key = "', '"\n'),
+    ('app.js', 'const apiKey = "', '";\n'),
+    ('app.rb', "api_key = '", "'\n"),
+    ('app.yaml', 'api_key: ', '\n'),
+    ('app.env', 'API_KEY=', '\n'),
+    ('app.sh', 'API_KEY="', '"\n'),
+]
+
+
+@pytest.mark.parametrize(
+    'filename,prefix,suffix',
+    _X2_TEMPLATES,
+    ids=[row[0] for row in _X2_TEMPLATES],
+)
+def test_masked_file_stays_syntactically_intact_x2(tmp_path, filename, prefix, suffix):
+    """X2: .py compiles; other files change only the value span with surrounding bytes identical."""
+    s = _secret()
+    content = f'{prefix}{s}{suffix}'
+    p, findings, replaced, failed, _ = _redact(tmp_path, filename, content, mode='mask')
+    assert replaced >= 1 and failed == 0
+    out_bytes = p.read_bytes()
+    prefix_b = prefix.encode('utf-8')
+    suffix_b = suffix.encode('utf-8')
+    assert out_bytes.startswith(prefix_b)
+    assert out_bytes.endswith(suffix_b)
+    mid = out_bytes[len(prefix_b) : len(out_bytes) - len(suffix_b)].decode('utf-8')
+    valid_mid = is_partial_mask(mid) or mid == DEFAULT_REPLACEMENT
+    assert valid_mid, f'{filename}: unexpected replacement shape'
+    if filename.endswith('.py'):
+        compile(p.read_text(encoding='utf-8'), filename, 'exec')
+
+
+@pytest.mark.parametrize('name,tmpl', list(_LANGS.items()))
+def test_mask_idempotent_across_mask_and_sentinel_x6(tmp_path, name, tmpl):
+    """X6: a second mask or sentinel pass over a masked file finds nothing and edits nothing."""
+    s = _secret()
+    p, _, replaced, failed, _ = _redact(tmp_path, name, tmpl.format(s=s), mode='mask')
+    assert replaced >= 1 and failed == 0
+    after_first = p.read_bytes()
+
+    for second_mode in ('mask', 'sentinel'):
+        cfg = Config(replace_mode=second_mode, no_color=True, no_backup=True)
+        second_findings = scan_file(str(p), config=cfg)
+        assert len(second_findings) == 0, f'{name} ({second_mode}): masked file re-flagged'
+        rep2, fail2 = batch_replace_in_file(str(p), second_findings, cfg)
+        assert (rep2, fail2) == (0, 0)
+        assert hashlib.sha256(p.read_bytes()).hexdigest() == (
+            hashlib.sha256(after_first).hexdigest()
+        )

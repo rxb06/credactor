@@ -15,15 +15,6 @@
     "severity": "high",
     "type": "pattern:JWT token",
     "value": "8c5a659e7f42eb95"
-   },
-   {
-    "commit": null,
-    "line": 2,
-    "preview": "d631f4d08459385d",
-    "raw": "\\n  token: <v:8c5a659e7f42eb95>\\n",
-    "severity": "high",
-    "type": "multiline:JWT token",
-    "value": "8c5a659e7f42eb95"
    }
   ],
   "crlf_block.py": [
@@ -35,15 +26,6 @@
     "severity": "high",
     "type": "pattern:JWT token",
     "value": "8c5a659e7f42eb95"
-   },
-   {
-    "commit": null,
-    "line": 2,
-    "preview": "d631f4d08459385d",
-    "raw": "\\n  token: <v:8c5a659e7f42eb95>\\n",
-    "severity": "high",
-    "type": "multiline:JWT token",
-    "value": "8c5a659e7f42eb95"
    }
   ],
   "mixed.py": [
@@ -54,15 +36,6 @@
     "raw": "key: <v:b8498412b57d7cac>",
     "severity": "critical",
     "type": "pattern:GitHub token",
-    "value": "b8498412b57d7cac"
-   },
-   {
-    "commit": null,
-    "line": 1,
-    "preview": "b8498412b57d7cac",
-    "raw": "\\nkey: <v:b8498412b57d7cac>\\n",
-    "severity": "critical",
-    "type": "multiline:GitHub token",
     "value": "b8498412b57d7cac"
    }
   ]

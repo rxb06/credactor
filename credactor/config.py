@@ -4,6 +4,7 @@ Configuration loading from ``.credactor.toml`` files.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ._log import logger
+from .masking import MASK_MAX_KEEP
 from .utils import is_within_root
 
 # Single source of truth for the two numeric thresholds — referenced by the
@@ -73,8 +75,10 @@ class Config:
     no_color: bool = False
     fail_on_error: bool = False
     verbose: bool = False
-    replace_mode: str = 'sentinel'  # 'sentinel' | 'env' | 'custom'
+    replace_mode: str = 'sentinel'  # 'sentinel' | 'env' | 'custom' | 'mask'
     custom_replacement: str = DEFAULT_REPLACEMENT
+    mask_keep_start: int = MASK_MAX_KEEP
+    mask_keep_end: int = MASK_MAX_KEEP
     output_format: str = 'text'  # 'text' | 'json' | 'sarif'
     target: str = '.'
     config_path: str | None = None
@@ -82,6 +86,8 @@ class Config:
     from_trufflehog: str | None = None
     from_betterleaks: str | None = None
     backup_warn_shown: bool = False
+    mask_masked: int = 0
+    mask_fallback: int = 0
     # Run state like the field above, kept here until it moves to a per-run
     # tally: the open --secure-backup-dir warning is printed once per run, and
     # a copy the sweep keeps is reported once however many sweeps see it.
@@ -99,8 +105,16 @@ class Config:
             raise ValueError(
                 f'min_value_length must be in [{lo_m}, {hi_m}], got {self.min_value_length}'
             )
-        if self.replace_mode not in ('sentinel', 'env', 'custom'):
-            raise ValueError(f'replace_mode must be sentinel|env|custom, got {self.replace_mode!r}')
+        if self.replace_mode not in ('sentinel', 'env', 'custom', 'mask'):
+            raise ValueError(
+                f'replace_mode must be sentinel|env|custom|mask, got {self.replace_mode!r}'
+            )
+        for field_name in ('mask_keep_start', 'mask_keep_end'):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, int) or not 0 <= val <= MASK_MAX_KEEP:
+                raise ValueError(
+                    f'{field_name} must be an integer in [0, {MASK_MAX_KEEP}], got {val!r}'
+                )
         if self.output_format not in ('text', 'json', 'sarif'):
             raise ValueError(f'output_format must be text|json|sarif, got {self.output_format!r}')
 
@@ -110,11 +124,11 @@ class Config:
         S6: enforced at the data layer (and called from the redactor sink) so a
         library caller that builds a Config directly — bypassing the CLI's
         _validate_replacement front door — cannot get an un-validated string
-        written into files. Only relevant when the mode actually consumes
-        custom_replacement (sentinel/custom); env mode derives names separately.
+        written into files. Enforced unless replace_mode is env, which derives
+        names separately.
         """
-        if self.replace_mode in ('sentinel', 'custom') and not _SAFE_REPLACEMENT_RE.fullmatch(
-            self.custom_replacement
+        if self.replace_mode in ('sentinel', 'custom', 'mask') and not (
+            _SAFE_REPLACEMENT_RE.fullmatch(self.custom_replacement)
         ):
             raise ValueError(
                 'custom_replacement must be non-empty and match [A-Za-z0-9_-]+ '
@@ -166,20 +180,23 @@ def load_config_file(
             p = p.parent
 
     project_root = _find_project_root(Path(root).resolve())
+    # Without .git the target is the root: its own directory for a single file.
+    scan_dir = Path(root).resolve()
+    if scan_dir.is_file():
+        scan_dir = scan_dir.parent
 
     for candidate in candidates:
         if candidate.is_file():
             _cand = str(candidate.resolve())
-            _scan = str(Path(root).resolve())
 
             if project_root:
                 _root = str(project_root)
                 outside = not is_within_root(_cand, _root)
             else:
-                outside = not is_within_root(_cand, _scan)
+                outside = not is_within_root(_cand, str(scan_dir))
 
             if outside:
-                ref = project_root or root
+                ref = project_root or scan_dir
                 if explicit_path and not ci_mode:
                     # M14: an outside-root config is honoured only when the user
                     # points --config at it explicitly (non-CI). Implicit
@@ -243,10 +260,14 @@ def _parse_toml(path: Path, *, fatal: bool = False) -> TomlData:
             raise ConfigError(f'cannot read config {path}: {exc}') from exc
         logger.warning('Could not read config %s: %s', path, exc)
         return {}
-    except tomllib.TOMLDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
+        # ValueError covers TOMLDecodeError, the UnicodeDecodeError of a file
+        # that is not UTF-8, and a number with more digits than int() takes;
+        # RecursionError is thousands of nested brackets.
+        reason = f'not UTF-8 text ({exc})' if isinstance(exc, UnicodeDecodeError) else str(exc)
         if fatal:
-            raise ConfigError(f'invalid TOML in {path}: {exc}') from exc
-        logger.warning('Invalid TOML in %s: %s', path, exc)
+            raise ConfigError(f'invalid TOML in {path}: {reason}') from exc
+        logger.warning('Invalid TOML in %s: %s', path, reason)
         return {}
 
 
@@ -267,11 +288,17 @@ def _coerce_scalar(
     default: Any,
 ) -> Any:
     """Coerce *raw* via *coerce* and range-check it against *bounds*; warn and
-    return *default* on a type error or out-of-range value."""
+    return *default* on a type error or out-of-range value.
+
+    A value that only converts (a number in quotes, ``true``, a fraction for a
+    whole number) is used, as it always was, with a warning that shows how to
+    write it. A whole float such as ``8.0`` passes for an integer.
+    """
     lo, hi = bounds
     try:
         val = coerce(raw)
-    except (ValueError, TypeError):
+        str(val)  # ValueError above 4,300 digits, which a hex number can have
+    except (ValueError, TypeError, OverflowError):
         logger.warning('%s has invalid type, using default %s', key, default)
         return default
     if not lo <= val <= hi:
@@ -279,6 +306,17 @@ def _coerce_scalar(
             '%s=%s out of valid range (%s-%s), using default %s', key, val, lo, hi, default
         )
         return default
+    if isinstance(raw, bool) or val != raw:
+        # json.dumps writes these three types the way TOML does.
+        logger.warning(
+            '%s = %s is not a %s; it is read as %s. Write it as: %s = %s',
+            key,
+            json.dumps(raw),
+            'whole number' if coerce is int else 'number',
+            val,
+            key,
+            val,
+        )
     return val
 
 
@@ -319,7 +357,7 @@ def _apply_ingest_config(config: Config, file_data: TomlData) -> None:
     # Same typo guard as the top-level keys: a misspelled from_gitleaks means
     # ingestion silently never runs.
     for key in sorted(ingest.keys() - _KNOWN_INGEST_KEYS):
-        logger.warning("Unknown config key 'ingest.%s' ignored — check for typos.", key)
+        logger.warning("Unknown config key 'ingest.%s' ignored, check for typos.", key)
     if 'from_gitleaks' in ingest:
         val = ingest['from_gitleaks']
         if not isinstance(val, str):
@@ -329,7 +367,7 @@ def _apply_ingest_config(config: Config, file_data: TomlData) -> None:
             # the same reason — an empty value must not silently disable a
             # configured ingest gate into a false-clean exit 0. The config
             # spelling of the identical mistake must not be quieter.
-            raise ConfigError('ingest.from_gitleaks is empty — set a report path or remove the key')
+            raise ConfigError('ingest.from_gitleaks is empty: set a report path or remove the key')
         else:
             config.from_gitleaks = val
     if 'from_trufflehog' in ingest:
@@ -338,7 +376,7 @@ def _apply_ingest_config(config: Config, file_data: TomlData) -> None:
             logger.warning('ingest.from_trufflehog must be a string path, ignoring')
         elif not val:
             raise ConfigError(
-                'ingest.from_trufflehog is empty — set a report path or remove the key'
+                'ingest.from_trufflehog is empty: set a report path or remove the key'
             )
         else:
             config.from_trufflehog = val
@@ -348,7 +386,7 @@ def _apply_ingest_config(config: Config, file_data: TomlData) -> None:
             logger.warning('ingest.from_betterleaks must be a string path, ignoring')
         elif not val:
             raise ConfigError(
-                'ingest.from_betterleaks is empty — set a report path or remove the key'
+                'ingest.from_betterleaks is empty: set a report path or remove the key'
             )
         else:
             config.from_betterleaks = val
@@ -375,7 +413,7 @@ _KNOWN_KEYS = frozenset(
 def apply_config_file(config: Config, file_data: TomlData) -> None:
     """Merge values from a parsed config file into the Config object."""
     for key in sorted(file_data.keys() - _KNOWN_KEYS):
-        logger.warning('Unknown config key %r ignored — check for typos.', key)
+        logger.warning('Unknown config key %r ignored, check for typos.', key)
     for key, coerce, bounds, default in _SCALAR_VALIDATORS:
         if key in file_data:
             setattr(config, key, _coerce_scalar(key, file_data[key], coerce, bounds, default))

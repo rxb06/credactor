@@ -5,23 +5,31 @@ CLI entry point using argparse.
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import sys
 import traceback
 from collections.abc import Callable
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, TextIO
 
 from . import __version__
 from ._log import configure as _configure_log
-from ._log import logger
+from ._log import defer_stderr, flush_stderr, logger, set_masker
 from .config import Config, ConfigError, apply_config_file, load_config_file
-from .redactor import fix_all, interactive_review
+from .masking import MASK_MAX_KEEP, MASK_TIERS
+from .redactor import fix_all, interactive_review, is_backup
 from .report import json_report, print_gitignore_skipped, print_report, sarif_report
 from .scanner import scan_file
 from .suppressions import AllowList
 from .types import Finding
-from .utils import group_by_file, sanitize_for_display
+from .utils import (
+    OutputMasker,
+    conn_string_passwords,
+    group_by_file,
+    hidden_values,
+    sanitize_for_display,
+)
 from .walker import (
     GitUnavailableError,
     scan_git_history,
@@ -82,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
             'Detect and redact hardcoded credentials before they hit version control. '
             'Scans source files for API keys, tokens, passwords, private keys, and '
             'connection strings using regex signatures, entropy analysis, and '
-            'context-aware variable inspection.'
+            'variable names.'
         ),
         epilog=(
             'Exit codes: 0 = no findings (clean), '
@@ -118,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         '--ci',
         action='store_true',
-        help='CI/CD mode — report findings and exit 1, no interactive prompts; '
+        help='CI/CD mode: report findings and exit 1, no interactive prompts; '
         'suitable for pipeline gates',
     )
     mode.add_argument(
@@ -131,7 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
         '--fix-all',
         action='store_true',
         help='replace all findings in a single batch (no per-finding prompts); '
-        'asks for one confirmation before proceeding — pass --yes to skip it '
+        'asks for one confirmation before proceeding; pass --yes to skip it '
         'in non-interactive/CI runs',
     )
     mode.add_argument(
@@ -139,21 +147,22 @@ def build_parser() -> argparse.ArgumentParser:
         '-y',
         action='store_true',
         dest='assume_yes',
-        help='skip the --fix-all confirmation prompt; required for '
-        'non-interactive use (a piped/CI run without a TTY otherwise aborts)',
+        help='skip the --fix-all confirmation prompt (does not skip the '
+        '--replace-with mask confirmation); required for non-interactive use '
+        '(a piped/CI run without a TTY otherwise aborts)',
     )
     mode.add_argument(
         '--staged',
         action='store_true',
         help='scan only git-staged files (git diff --cached); '
-        'read-only — no files are modified, ideal for pre-commit hooks',
+        'read-only: no files are modified, for pre-commit hooks',
     )
     mode.add_argument(
         '--scan-history',
         action='store_true',
-        help='scan git commit history (up to 100 commits) for leaked credentials; '
-        'reports the commit hash where each secret was introduced; '
-        'read-only — committed secrets cannot be redacted in place',
+        help='scan the 100 most recent commits that change files; '
+        'reports each commit that added a line with a secret; '
+        'read-only: committed secrets cannot be redacted in place',
     )
 
     # Output flags
@@ -177,13 +186,36 @@ def build_parser() -> argparse.ArgumentParser:
     replace = parser.add_argument_group('replacement and backup')
     replace.add_argument(
         '--replace-with',
-        choices=['sentinel', 'env', 'custom'],
+        choices=['sentinel', 'env', 'custom', 'mask'],
         default='sentinel',
         dest='replace_mode',
         help='replacement strategy: '
         'sentinel = REDACTED_BY_CREDACTOR (fails loudly at runtime), '
         'env = language-aware env var lookup (e.g. os.environ["KEY"]), '
-        'custom = your own string via --replacement',
+        'custom = your own string via --replacement, '
+        'mask = keep a few leading and trailing characters of the value around "....", '
+        'for values of 8 characters or more; asks for confirmation at a terminal on every '
+        'run, which --yes does not skip (see --keep-start, --keep-end)',
+    )
+    replace.add_argument(
+        '--keep-start',
+        type=int,
+        choices=range(0, MASK_MAX_KEEP + 1),
+        default=None,
+        metavar='N',
+        help='with --replace-with mask: most leading characters of each secret to keep, '
+        '0 to 4 (default 4); shorter values keep fewer: at most 2 under 24 characters, '
+        '1 under 12',
+    )
+    replace.add_argument(
+        '--keep-end',
+        type=int,
+        choices=range(0, MASK_MAX_KEEP + 1),
+        default=None,
+        metavar='N',
+        help='with --replace-with mask: most trailing characters of each secret to keep, '
+        '0 to 4 (default 4); shorter values keep fewer: at most 2 under 24 characters, '
+        '1 under 12',
     )
     replace.add_argument(
         '--replacement',
@@ -197,8 +229,8 @@ def build_parser() -> argparse.ArgumentParser:
         '--no-backup',
         action='store_true',
         help='skip creating .bak backup files before modifying; '
-        'WARNING: original file content is lost — only use if git history '
-        'is your safety net',
+        'WARNING: original file content is lost; use it only '
+        'if git has a copy',
     )
     replace.add_argument(
         '--secure-backup-dir',
@@ -223,8 +255,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         metavar='PATH',
-        help='path to .credactor.toml config file; by default searches current '
-        'directory and up to 5 parent directories',
+        help='path to .credactor.toml config file; by default searches the target '
+        'directory and up to 5 parent directories, not above the root of the '
+        'git repository; outside a git repository only the target directory',
     )
     config_group.add_argument(
         '--scan-json',
@@ -236,8 +269,8 @@ def build_parser() -> argparse.ArgumentParser:
         '--fail-on-error',
         action='store_true',
         help='exit with code 2 if any files could not be scanned '
-        '(e.g. permission denied, encoding errors); useful in CI to '
-        'ensure complete coverage',
+        '(e.g. permission denied, encoding errors); useful in CI, '
+        'where an unread file should fail the gate',
     )
     config_group.add_argument(
         '--verbose',
@@ -278,7 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
         help='ingest findings from a Betterleaks JSON report file; same rules '
         'as --from-gitleaks: directory target required, FILE is CWD-relative, '
         'finding paths are target-relative, regenerate after redacting. '
-        'Generate with: betterleaks dir . -f json -r report.json',
+        'Generate with Betterleaks 1.x: betterleaks dir . -f json -r report.json',
     )
 
     return parser
@@ -287,6 +320,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     """Console entry point: run the scan and exit (130 on Ctrl-C, 2 on an
     unexpected error)."""
+    # A redirected stdout on Windows has a narrow code page; a name it cannot
+    # hold is escaped instead of ending the run (stderr does so already).
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors='backslashreplace')
     try:
         _main_inner(argv)
     except KeyboardInterrupt:
@@ -299,6 +336,8 @@ def main(argv: list[str] | None = None) -> None:
         for line in traceback.format_exc().splitlines():
             print(sanitize_for_display(line), file=sys.stderr)
         _fatal('Unexpected error; please report it with the traceback above.')
+    finally:
+        set_masker(None)
 
 
 # ---------------------------------------------------------------------------
@@ -360,6 +399,8 @@ def _config_from_args(args: argparse.Namespace) -> Config:
         fail_on_error=args.fail_on_error,
         verbose=args.verbose,
         replace_mode=args.replace_mode,
+        mask_keep_start=MASK_MAX_KEEP if args.keep_start is None else args.keep_start,
+        mask_keep_end=MASK_MAX_KEEP if args.keep_end is None else args.keep_end,
         output_format=args.output_format,
         target=args.target,
         config_path=args.config,
@@ -411,7 +452,7 @@ def _validate_invocation(config: Config) -> None:
         # preferred dry-run silently. dry-run winning is the safe outcome —
         # this is consistency of signal, not a behaviour change.
         logger.warning(
-            '--dry-run takes precedence; ignoring --fix-all — no files will be modified.',
+            '--dry-run takes precedence; ignoring --fix-all. No files will be modified.',
         )
 
     if config.staged_only:
@@ -452,15 +493,136 @@ def _validate_invocation(config: Config) -> None:
 
     if hasattr(os, 'getuid') and os.getuid() == 0:
         logger.warning(
-            'Running as root — backup files may have restrictive ownership. '
+            'Running as root: backup files may have restrictive ownership. '
             'Consider running as a regular user.',
         )
 
     if config.replace_mode == 'env' and (config.fix_all or not config.ci_mode):
         logger.warning(
-            '--replace-with env changes string literals to function calls. '
-            'Ensure environment variables are set before running the modified code.',
+            '--replace-with env changes string literals to environment lookups. '
+            'Set the variables before you run the modified code.',
         )
+
+
+def _validate_mask_flags(args: argparse.Namespace, config: Config) -> None:
+    """Validate mask-mode flags after config load and invocation normalization."""
+    if (args.keep_start is not None or args.keep_end is not None) and config.replace_mode != 'mask':
+        _fatal('--keep-start and --keep-end only apply with --replace-with mask.')
+    if config.replace_mode != 'mask':
+        return
+    if config.mask_keep_start == 0 and config.mask_keep_end == 0:
+        _fatal(
+            '--keep-start 0 with --keep-end 0 keeps nothing. '
+            'Drop --replace-with mask to use the sentinel.'
+        )
+    if (
+        config.ci_mode
+        or config.dry_run
+        or config.staged_only
+        or config.scan_history
+        or (config.output_format != 'text' and not config.fix_all)
+    ):
+        logger.warning('--replace-with mask has no effect in a read-only run.')
+
+
+def _prompt_stream(config: Config) -> TextIO:
+    """Return stdout for interactive text runs on a TTY, stderr otherwise."""
+    if config.output_format == 'text' and sys.stdout is not None and sys.stdout.isatty():
+        return sys.stdout
+    return sys.stderr
+
+
+def _is_terminal(stream: TextIO | None) -> bool:
+    """Whether *stream* is open on a terminal."""
+    try:
+        return stream is not None and stream.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _flush_stdin() -> None:
+    """Discard buffered type-ahead from stdin before a safety prompt."""
+    if sys.stdin is None:
+        return
+    if sys.platform == 'win32':
+        try:
+            import msvcrt
+
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+        except (ImportError, OSError):
+            pass
+        return
+    try:
+        import termios
+
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except (ImportError, OSError, AttributeError, io.UnsupportedOperation):
+        pass
+
+
+def _confirm_mask(config: Config) -> None:
+    """Show the mask-mode warning and require terminal confirmation (D13)."""
+    if config.replace_mode != 'mask':
+        return
+    out = _prompt_stream(config)
+    rows = [
+        (
+            f'{lo} characters or more'
+            if i == 0
+            else f'{lo} to {MASK_TIERS[i - 1][0] - 1} characters',
+            keep,
+        )
+        for i, (lo, keep) in enumerate(MASK_TIERS)
+    ]
+    width = max(len(label) for label, _ in rows)
+    print(
+        '\n  WARNING: mask mode does not fully redact. Part of each secret stays in the file.',
+        file=out,
+    )
+    for label, keep in rows:
+        print(f'    {label:<{width}} : up to the first {keep} and last {keep} stay', file=out)
+    print(
+        f'  This run: --keep-start {config.mask_keep_start}, --keep-end {config.mask_keep_end}.',
+        file=out,
+    )
+    print(
+        '  Anyone who can read the files can read those characters. For a short value,',
+        file=out,
+    )
+    print(
+        '  together with the 4 characters the scan report shows, that can be most of it.',
+        file=out,
+    )
+    print('  Rotate every secret that was ever committed or shared.', file=out)
+    print('  To remove secrets completely, run without --replace-with mask.', file=out)
+    if sys.stdin is None or not sys.stdin.isatty():
+        print(
+            '  Aborted: --replace-with mask asks for confirmation on every run and needs a '
+            'terminal. --yes does not answer it.',
+            file=out,
+        )
+        sys.exit(1)
+    if not _is_terminal(out):
+        # stdout and stderr both redirected: the warning above went to a file,
+        # so an answer typed now would be given without seeing it.
+        print(
+            '  Aborted: --replace-with mask shows its warning on the terminal, but '
+            'stdout and stderr are both redirected.',
+            file=out,
+        )
+        sys.exit(1)
+    try:
+        out.flush()
+        _flush_stdin()
+        print('  Keep these fragments in the files? [y/N]: ', end='', file=out, flush=True)
+        answer = input().strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        print('\n  Aborted. No files were changed.', file=out)
+        sys.exit(1)
+    if answer not in ('y', 'yes'):
+        print('  Aborted. No files were changed.', file=out)
+        sys.exit(1)
 
 
 def _validate_replacement(config: Config) -> None:
@@ -484,6 +646,22 @@ def _validate_replacement(config: Config) -> None:
             'underscores, and hyphens (at least one).',
             config.custom_replacement,
         )
+
+
+def _validate_working_dir(config: Config) -> None:
+    """Exit 2 when a relative path needs a working directory that is gone (a
+    reaped CI workspace). A run that is given absolute paths does not need it.
+    """
+    try:
+        os.getcwd()
+    except OSError as exc:
+        paths = (config.target, config.secure_backup_dir or config.target)
+        if not all(Path(p).is_absolute() for p in paths):
+            _fatal(
+                'the current working directory cannot be used, it may have been deleted: %s. '
+                'Change to another directory, or give absolute paths.',
+                exc,
+            )
 
 
 def _validate_target(target: str) -> Path:
@@ -543,12 +721,13 @@ def _handle_fix_all(
     findings: list[Finding], target: str, config: Config, allowlist: AllowList
 ) -> int:
     """Confirm with the user and run ``fix_all``. Returns unresolved count."""
-    # With -f json/sarif the report on stdout must stay a single parseable
-    # document, so every human-facing line here goes to stderr instead.
-    out = sys.stdout if config.output_format == 'text' else sys.stderr
-    by_file = group_by_file(findings)
+    # With -f json/sarif or redirected stdout the report on stdout must stay
+    # clean, so interactive prompts go to stderr instead.
+    out = _prompt_stream(config)
+    planned = [f for f in findings if not is_backup(f['file'])]
+    by_file = group_by_file(planned)
     print(
-        f'\n  --fix-all will modify {len(by_file)} file(s) with {len(findings)} replacement(s).',
+        f'\n  --fix-all will modify {len(by_file)} file(s) with {len(planned)} replacement(s).',
         file=out,
     )
     if not config.no_backup:
@@ -556,8 +735,8 @@ def _handle_fix_all(
     else:
         print('  ┌─────────────────────────────────────────────────────────┐', file=out)
         print('  │  DANGER: --no-backup is set. Original values will be    │', file=out)
-        print('  │  PERMANENTLY LOST. Ensure you have git history or       │', file=out)
-        print('  │  another recovery mechanism before proceeding.          │', file=out)
+        print('  │  PERMANENTLY LOST. Make sure you can restore them,       │', file=out)
+        print('  │  for example from git.                                  │', file=out)
         print('  └─────────────────────────────────────────────────────────┘', file=out)
     print('  Tip: run with --dry-run first to preview changes.', file=out)
     # L3: --yes skips the interactive gate for non-interactive/CI use. Without it
@@ -569,7 +748,7 @@ def _handle_fix_all(
         # A pipe whose first line starts with 'y' would otherwise answer the
         # confirmation below — scripts must opt in explicitly with --yes.
         print(
-            '  Aborted: confirmation requires a TTY — pass --yes for non-interactive use.', file=out
+            '  Aborted: confirmation requires a TTY. Pass --yes for non-interactive use.', file=out
         )
         sys.exit(1)
     else:
@@ -611,6 +790,10 @@ def _collect_findings(
                     len(errored),
                     *errored,
                 )
+                if findings:
+                    # The secrets in the files that could be read.
+                    _activate_log_masker(findings)
+                    _emit_report(findings, target, config)
                 _fatal('Exiting: the staged content could not be checked.')
             return findings, errored, []
         if config.scan_history:
@@ -628,7 +811,7 @@ def _collect_findings(
         # to apply — inline "# credactor:ignore" still works on a file target.
         if (Path(target).resolve().parent / '.credactorignore').is_file():
             logger.warning(
-                '.credactorignore is not applied to a single-file target — its '
+                '.credactorignore is not applied to a single-file target: its '
                 'entries load only for a directory scan. Use inline '
                 '"# credactor:ignore", or scan the directory.'
             )
@@ -734,7 +917,7 @@ def _ingest_external(
                 if resolved_against_cwd is not None:
                     _fatal(
                         '%s file not found: %s (resolved against the current working '
-                        'directory: %s — report paths are CWD-relative, not '
+                        'directory: %s; report paths are CWD-relative, not '
                         'target-relative)',
                         name,
                         report_path,
@@ -768,12 +951,20 @@ def _ingest_external(
         # summary so a stale report (renamed/deleted files) is never silent.
         logger.warning(
             '%d ingested finding(s) reference files that no longer exist and were '
-            'skipped (moved or deleted since the scan?) — regenerate the scanner '
+            'skipped (moved or deleted since the scan?). Regenerate the scanner '
             'report if the tree has changed.',
             stats['missing_file'],
         )
 
     return deduplicate_findings(findings)
+
+
+def _activate_log_masker(findings: list[Finding]) -> None:
+    """Install the stderr log masker from *findings* and flush buffered logs."""
+    if findings:
+        hidden = hidden_values(findings) | conn_string_passwords(findings)
+        set_masker(OutputMasker((f['full_value'] for f in findings), hidden))
+    flush_stderr()
 
 
 def _main_inner(argv: list[str] | None = None) -> None:
@@ -782,6 +973,7 @@ def _main_inner(argv: list[str] | None = None) -> None:
     _configure_log(verbose=config.verbose)
 
     target = config.target
+    _validate_working_dir(config)
     target_resolved_path = _validate_target(target)
 
     # An explicit --config that doesn't resolve to a file is fatal: silently
@@ -835,6 +1027,7 @@ def _main_inner(argv: list[str] | None = None) -> None:
     # .credactor.toml [ingest] table can't slip past the --scan-history/ingest
     # rejection (mirrors the post-config _validate_replacement / H5 check below).
     _validate_invocation(config)
+    _validate_mask_flags(args, config)
     # SR-16: a report named in the config file's [ingest] table is applied like
     # one given as a flag. Before a run that can write, say which, so an entry
     # that came in with the repository does not act unseen. This runs after
@@ -863,6 +1056,11 @@ def _main_inner(argv: list[str] | None = None) -> None:
                 '--replacement has no effect with --replace-with env; '
                 'env mode generates language-aware references, not a fixed string.',
             )
+        elif config.replace_mode == 'mask':
+            logger.warning(
+                '--replacement has no effect with --replace-with mask; '
+                'values that cannot be masked get REDACTED_BY_CREDACTOR.',
+            )
         config.custom_replacement = args.replacement
 
     # Validate the EFFECTIVE replacement (after config load) so a
@@ -872,9 +1070,11 @@ def _main_inner(argv: list[str] | None = None) -> None:
     allowlist = AllowList(target)
     _print_banner(target_resolved_path)
 
-    findings, errored_files, gitignore_skipped = _collect_findings(target, config, allowlist)
-    errored_files = allowlist.errored + errored_files  # SR-13: an unsafe .credactorignore
-    findings = _ingest_external(findings, target, config, allowlist)
+    with defer_stderr():
+        findings, errored_files, gitignore_skipped = _collect_findings(target, config, allowlist)
+        errored_files = allowlist.errored + errored_files  # SR-13: an unsafe .credactorignore
+        findings = _ingest_external(findings, target, config, allowlist)
+        _activate_log_masker(findings)
     _handle_errored_files(errored_files, config)
     if config.output_format == 'text':
         # SR-07: printed once the findings are final, so a skipped name that
@@ -884,6 +1084,7 @@ def _main_inner(argv: list[str] | None = None) -> None:
             target,
             no_color=config.no_color,
             values=[f['full_value'] for f in findings],
+            hidden=hidden_values(findings) | conn_string_passwords(findings),
         )
 
     _emit_report(findings, target, config)
@@ -894,6 +1095,7 @@ def _main_inner(argv: list[str] | None = None) -> None:
         sys.exit(1)
 
     if config.fix_all:
+        _confirm_mask(config)
         unresolved = _handle_fix_all(findings, target, config, allowlist)
         sys.exit(1 if unresolved > 0 else 0)
 
@@ -906,10 +1108,17 @@ def _main_inner(argv: list[str] | None = None) -> None:
     # per-finding prompts and rewrites files. Exit 1, not 2 — the findings
     # above were reported and remain unresolved, same as the EOF path.
     if sys.stdin is None or not sys.stdin.isatty():
-        logger.error(
-            'Interactive mode requires a TTY on stdin. Use --dry-run/--ci to '
-            'report, or --fix-all --yes to redact unattended.',
-        )
+        if config.replace_mode == 'mask':
+            logger.error(
+                'Interactive mode requires a TTY on stdin. Use --dry-run/--ci to '
+                'report; --replace-with mask needs a terminal and cannot run unattended.',
+            )
+        else:
+            logger.error(
+                'Interactive mode requires a TTY on stdin. Use --dry-run/--ci to '
+                'report, or --fix-all --yes to redact unattended.',
+            )
         sys.exit(1)
+    _confirm_mask(config)
     unresolved = interactive_review(findings, target, config, allowlist)
     sys.exit(1 if unresolved > 0 else 0)
