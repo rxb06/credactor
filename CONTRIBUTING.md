@@ -97,4 +97,4 @@ The build and test tools are hash-pinned via `requirements-ci.txt` (`--require-h
 
 ## Development Process
 
-AI tools were used during development for code review, bug detection, security auditing, and documentation structuring. All output was reviewed and validated manually. The architecture, design decisions, and feature selection are the maintainer's own.
+AI tools were used during development, including writing code and tests, code review, bug detection, security auditing, and documentation. The architecture, design decisions, and feature selection are the maintainer's own.
