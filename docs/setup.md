@@ -36,7 +36,7 @@ The Homebrew formula includes the `[encoding]` extra, so nothing else is needed.
 
 ### From Source
 
-To install from source so `credactor` works globally from any directory:
+To install from source into the active Python environment:
 
 ```bash
 git clone https://github.com/rxb06/credactor.git
@@ -50,7 +50,7 @@ If you use uv, install the clone as a tool instead:
 uv tool install --editable .
 ```
 
-After this, `credactor` is available from any directory in your terminal:
+`credactor` then works from any directory. After `pip install -e .` that holds only while the environment is active:
 
 ```bash
 credactor --dry-run /path/to/project
@@ -59,7 +59,7 @@ credactor --dry-run /path/to/project
 To uninstall:
 
 ```bash
-pip uninstall credactor
+pip uninstall credactor        # or: uv tool uninstall credactor
 ```
 
 ### Run Without Installing
@@ -94,7 +94,7 @@ The Homebrew formula already includes it.
 
 ### Config File
 
-`.credactor.toml` in your project root, or a parent directory up to the repository root (the tool walks upward from the scan target, at most 5 levels). Outside a git repository only a config in the scanned directory itself, or beside a single file you name as the target, is loaded. One in a parent directory is refused with an `[ERROR]`, and you have to name it with `--config` (not under `--ci`). A config discovered **above** the repository root is refused: it is skipped with an `[ERROR]` on stderr ("Refusing to load config from outside project root"), not silently, and the scan continues with defaults. Pointing `--config` at it explicitly loads it with a warning, except under `--ci`, where an outside-root `--config` is refused and the run stops with exit 2.
+`.credactor.toml` in your project root, or a parent directory up to the repository root (the tool walks upward from the scan target, at most 5 levels). Outside a git repository only a config in the scanned directory itself, or beside a single file you name as the target, is loaded. One in a parent directory is refused with an `[ERROR]`, and you have to name it with `--config` (not under `--ci`). A config discovered **above** the repository root is refused: it is skipped with an `[ERROR]` on stderr ("Refusing to load config from outside project root"), and the scan continues with defaults. Pointing `--config` at it explicitly loads it with a warning, except under `--ci`, where an outside-root `--config` is refused and the run stops with exit 2.
 
 The nearest file wins, and parent configs are not merged. A config you name with `--config` must load: if it is missing, unreadable or not valid TOML, the run exits 2. A discovered config with invalid TOML only prints a warning, and the scan uses the defaults. A config that is not UTF-8 counts as invalid TOML.
 

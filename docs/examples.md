@@ -218,6 +218,8 @@ Clean output:
 
 ```
 Scanning: /path/to/project
+  Note: Credactor scans forward (into subdirectories) only.
+  For best results, point it at your project root directory.
 
 [OK] No hardcoded credentials detected at the current sensitivity (entropy floor 3.5). Review weak or short secrets manually.
 ```
@@ -236,7 +238,8 @@ Exit 1 blocks the commit.
 ## 6. GitHub Actions
 
 The simplest route is the project's own Action. It always runs with `--ci`, so
-it never rewrites the checkout, and it fails the step on findings or errors:
+Credactor never redacts files in the checkout, and it fails the step on findings
+or errors:
 
 ```yaml
 steps:
@@ -299,7 +302,7 @@ Save JSON as artifact:
   run: credactor --ci --format json . > credential-report.json
 
 - name: Upload report
-  uses: actions/upload-artifact@v4
+  uses: actions/upload-artifact@v7
   if: always()
   with:
     name: credential-report
@@ -463,7 +466,9 @@ report holds every secret it found in plaintext and is not scanned itself
 `gitleaks dir . -f json -r /tmp/gitleaks.json`) or delete it after the run.
 Regenerate the report whenever the tree changes.
 
-The target must be a **directory** (the repository root): file paths in the report are resolved relative to it, so a file target is rejected with exit 2. Ingestion also cannot be combined with `--scan-history`. Multi-line findings (PEM private keys) are never redacted by either path: native ones are refused, ingested ones fail the line-based value match (both warned, exit 1); rotate the key and remove the block manually (see Example 12).
+In a git repository TruffleHog also reads `.git`. Findings there are reported but never rewritten, so the run exits 1. To leave them out, put the line `(^|/)\.git/` in a file and pass it to TruffleHog with `--exclude-paths`.
+
+The target must be a **directory** (the repository root): file paths in the report are resolved relative to it, so a file target is rejected with exit 2. Ingestion also cannot be combined with `--scan-history`. Multi-line findings (PEM private keys) are never redacted, native or ingested: both are refused with a warning and the run exits 1. Rotate the key and remove the block manually (see Example 12).
 
 Pin the report paths in `.credactor.toml` instead of passing the flags:
 

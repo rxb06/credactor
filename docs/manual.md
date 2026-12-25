@@ -1,6 +1,6 @@
 # Credactor Manual
 
-Complete reference for every flag, mode, and combination.
+Reference for all flags and modes, and for the flag combinations that affect each other.
 Reflects Credactor 2.8.0 (see the [CHANGELOG](../CHANGELOG.md)). For installation see [Setup](setup.md).
 For limitations and safe usage see the
 [Disclaimer](DISCLAIMER.md); for the threat model see [Security](security.md).
@@ -266,7 +266,7 @@ credactor --staged --ci          # canonical pre-commit gate
 ### `--scan-history`
 
 Scans up to the 100 most recent **file-changing** commits of `git log -p`,
-reporting the commit hash where each secret was introduced. It finds a
+reporting each commit that added a line with a secret. It finds a
 secret that was committed and then removed from the working tree. **Read-only: it
 forces dry-run even with `--fix-all`**, because history findings are committed
 content, not files on disk. To purge a committed secret, rewrite history (e.g.
@@ -677,8 +677,9 @@ stays, so check for one after an interrupted run. A single-pass overwrite is
 - **Permissions preserved:** a `chmod 600` file stays `600` after redaction.
 - **Multiple secrets per file:** replaced bottom-to-top so line numbers stay
   valid.
-- **Masking:** output shows only the first 4 characters (`AKIA[REDACTED]`); the
-  full secret never appears in text, JSON, or SARIF.
+- **Masking:** output shows at most the first 4 characters of a reported secret
+  (`AKIA[REDACTED]`), in text, JSON and SARIF. A short or plain-word secret inside a
+  file path is an exception (see [`--format json`](#--format-json)).
 - **Symlink boundary:** a file symlink resolving outside the scan root is
   skipped.
 - **Encoding:** UTF-8 (including BOM), Latin-1, and UTF-16 with an ASCII-dominant
@@ -694,7 +695,7 @@ stays, so check for one after an interrupted run. A single-pass overwrite is
   whose value holds that character is then not replaced: the run says the value is
   not found and exits 1. A file whose detected multibyte encoding fails to decode
   mid-stream (e.g. truncated UTF-16) is treated as unreadable: warned, counted for
-  `--fail-on-error`, never a silent all-clear. Install the extra for reliable
+  `--fail-on-error`. Install the extra for reliable
   detection on a non-UTF-8 codebase.
 
 ---
@@ -734,8 +735,8 @@ suppressed sibling lines are not printed. Output:
 ### `--format json`
 
 Machine-readable. Top-level keys: `findings`, `count`; each finding:
-`file`, `line`, `type`, `severity`, `value` (masked), `commit`. The full secret
-never appears (masked in JSON and SARIF).
+`file`, `line`, `type`, `severity`, `value` (masked), `commit`. `value` is
+always masked.
 
 A secret found in the run is also masked where it appears in a path, in every
 format (the `Scanning:` line on stderr is printed before the scan and shows the
@@ -994,7 +995,7 @@ locations. Each of the following yields 0 findings:
   keep raw secrets in such fields.
 - **Non-credential shapes:** paths that start with `./`, `~/` or a drive letter
   (`C:/`), `http://`, `https://` and `ftp://` URLs without credentials, values under 8
-  characters, and low-entropy values. Many other paths and URLs under a credential
+  characters (the default of `min_value_length`), and low-entropy values. Many other paths and URLs under a credential
   name are reported, such as `password = "/run/secrets/db_password"`,
   `"conf/app1.yaml"` or `"redis://host:6379/0"`.
 
@@ -1038,6 +1039,8 @@ credactor --from-trufflehog th.json --ci .
 betterleaks dir . -f json -r bl.json   # Betterleaks 1.x
 credactor --from-betterleaks bl.json --dry-run .
 ```
+
+In a git repository TruffleHog also reads `.git`. Findings there are reported but never rewritten, so the run exits 1. To leave them out, put the line `(^|/)\.git/` in a file and pass it to TruffleHog with `--exclude-paths`.
 
 > **`--no-verification` keeps trufflehog offline.** It still detects secrets but
 > skips the live API calls that would otherwise validate each one, so nothing is
@@ -1166,8 +1169,7 @@ Behaviour and **requirements**:
     is parsed independently and a malformed line is skipped (a mixed report still
     ingests its valid findings), but a **wholly-unparseable** report (content with
     no JSON object on any line: an HTML error page, a typo'd file, or a Gitleaks
-    JSON array fed to `--from-trufflehog`) is likewise **fatal, exit 2**, never a
-    silent zero-findings all-clear; the cross-feed errors hint at the mix-up,
+    JSON array fed to `--from-trufflehog`) is likewise **fatal, exit 2**; the cross-feed errors hint at the mix-up,
     except that a TruffleHog report with only one line, fed to `--from-gitleaks`
     or `--from-betterleaks`, is refused without that hint (the Betterleaks message
     mentions SARIF instead). An **empty (0-byte) report** is a legitimate "no
@@ -1184,8 +1186,8 @@ Behaviour and **requirements**:
     finding entry is likewise skipped, and the run continues, with a run-level
     `[WARN] N … record(s) skipped as invalid` summary (all three scanners; for
     TruffleHog this covers parsed records with unusable fields; an unparseable
-    NDJSON *line* follows the parse contract above), so an all-invalid report is
-    never byte-indistinguishable from a clean run. The exit code does not change:
+    NDJSON *line* follows the parse contract above), so you can tell an all-invalid report
+    from a clean run. The exit code does not change:
     with `--ci`, a report that holds only invalid records exits 0 when the native
     scan is clean, so check stderr for this warning. Only an unusable path or
     secret makes a record invalid (a secret holding a lone surrogate, which no
@@ -1204,8 +1206,7 @@ Behaviour and **requirements**:
 - **Only `filesystem` and `git` TruffleHog sources are ingested.** Records
   from any other source (`github`, `docker`, `s3`, …) are skipped, and a
   run-level `[WARN] N TruffleHog finding(s) skipped: unsupported source
-  type(s) […]` is emitted so an all-unsupported report is never a silent
-  all-clear.
+  type(s) […]` is emitted.
 - **A clean Betterleaks scan writes `null`, and ingests as no findings.** A
   zero-finding Betterleaks run writes a top-level JSON `null` where Gitleaks
   writes `[]`; Credactor reads that as an empty report, so a clean upstream
@@ -1214,7 +1215,7 @@ Behaviour and **requirements**:
   report is not valid JSON, so it is fatal too, exactly as for Gitleaks. The
   20,000,000-byte and 10,000-finding caps apply unchanged; a Betterleaks
   record carries more on the wire than a Gitleaks record for the same secret,
-  so the byte cap bites at fewer findings.
+  so it reaches the byte cap with fewer findings.
 - **Betterleaks findings with no file path are unsupported sources, not
   invalid records.** The `stdin`, `github`, `gitlab`, `huggingface` and `s3`
   scan modes report secrets that have no local file, so there is nothing to
@@ -1230,7 +1231,7 @@ Behaviour and **requirements**:
   secrets are **not** ingested and **not** redacted, and a run-level `[WARN] N
   Betterleaks finding(s) carry multi-part component secrets…` names the count.
   The native scan usually catches those component values on its own, since
-  they sit on credential-named variables, but do not bank on it: check every
+  they sit on credential-named variables, but not always: check every
   warned finding against the scanner's own output.
 - **Ingesting a report does not replace the native scan.** The two tools have
   different rules, and ingesting a report widens coverage.
@@ -1261,7 +1262,7 @@ from, and **regenerate it after redacting or after any tree change**:
   ingest with a missing-file warning and does not count as a finding, so such a
   run can **exit 0 while the secret still exists at the renamed path**. A
   run-level `[WARN] N ingested finding(s) reference files that no longer
-  exist…` summarises the drops so the gate's green is auditable. After a
+  exist…` gives the number of dropped findings. After a
   `--fix-all` in which replacements failed in files containing ingested
   findings, a second run-level `[WARN] N finding(s) in file(s) with ingested
   findings could not be applied…` points at regenerating the report.
@@ -1306,8 +1307,9 @@ reported them.
 
 ### Symlinks and `SymlinkFile`
 
-An ingested finding whose path is a symlink **dereferences and redacts the real
-file** (containment is checked after resolution). The link itself is never
+An ingested finding whose path is a symlink is applied to the real file
+(containment is checked after resolution), unless the native scan reports the same
+secret through the link. In that case nothing is rewritten and the run exits 1. The link itself is never
 rewritten. The run warns once for each such path, naming the path the report gave
 and the file it resolves to
 (`Gitleaks finding path 'link.py' goes through a symlink; it is taken as its target 'real.py'.`),
@@ -1341,7 +1343,7 @@ because its secret holds a line break (warned as not a single token, exit 1). A
 counted unresolved, exit 1): its match value is only the `-----BEGIN` header line,
 so a line-based replacement would rewrite the header, leave the entire key
 material in the file, and make the next scan report it clean. Rotate the key and
-remove the block manually; redaction never half-eats a key block.
+remove the block manually; Credactor never rewrites part of a key block.
 
 The refusal does not depend on the finding's type. Any finding whose value
 holds a `-----BEGIN` or `-----END` marker with `PRIVATE KEY` (in any case) is
@@ -1398,8 +1400,7 @@ redact, native re-scan) was checked by hand with CPython 3.14 and Betterleaks
 1.10.1, with the same outcomes and exit codes. Real Gitleaks and TruffleHog
 reports have not been checked on macOS.
 
-> Marginal value: Credactor redacts the **union** of (its native findings + the
-> ingested ones). A secret only a *third* tool detects is not redacted, so pair
+> Credactor redacts its own findings and the ingested ones. A secret only a *third* tool detects is not redacted, so pair
 > ingestion with the broadest detector. Note also the overlap-tail class of
 > limitation: any scanner that reports a *truncated or shorter substring* of the
 > on-disk secret (e.g. a connection string cut at the port) leaves a live-looking

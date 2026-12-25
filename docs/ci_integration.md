@@ -8,9 +8,9 @@ Run Credactor manually before committing:
 credactor --dry-run .
 ```
 
-This gives you full control over findings before they enter git history. Review the output and suppress false positives with `# credactor:ignore` before you commit. A clean run means nothing matched Credactor's rules, not that the code holds no secrets.
+This shows you the findings before they enter git history. Review the output and suppress false positives with `# credactor:ignore` before you commit. A clean run means nothing matched Credactor's rules, not that the code holds no secrets.
 
-Pre-commit hooks and CI pipelines automate this further, but a manual scan is the most reliable first step.
+Pre-commit hooks and CI pipelines run the same scan automatically.
 
 ## Pre-commit Hook
 
@@ -37,7 +37,7 @@ Then install the hook:
 pre-commit install
 ```
 
-Every `git commit` then scans the staged content and is blocked if it holds a credential. The hook never rewrites files. It needs pre-commit 3.2.0 or newer.
+Each `git commit` then scans the staged files of the scanned types and is blocked if Credactor finds a credential. Other types, such as `.md`, `.sql` or a `Dockerfile`, are skipped without a notice. The hook never rewrites files. It needs pre-commit 3.2.0 or newer.
 
 ### Standalone Git Hook
 
@@ -73,8 +73,9 @@ its own install and argument plumbing:
 ```
 
 It is a composite action: it installs Credactor from PyPI, runs it, writes a job
-summary, and applies the gate. It always passes `--ci`, so it forces read-only
-and blocks `--fix-all`, and cannot rewrite the checkout.
+summary, and applies the gate. It always passes `--ci`, so Credactor never
+redacts files in the checkout. With `json` or `sarif` the Action writes one report
+file, and overwrites a file that already has that name.
 
 SARIF upload to Code Scanning, reporting rather than gating:
 
@@ -108,7 +109,7 @@ Gating on a combined native and Gitleaks result:
 |---|---|---|
 | `path` | `.` | Target to scan. Must be a directory when ingesting. |
 | `working-directory` | `.` | Directory to run from; target and report paths resolve against it. |
-| `version` | current release | Credactor version to install, or `latest`. |
+| `version` | `2.8.0` | Credactor version to install, or `latest`. The default is fixed for each release of the Action. |
 | `python-version` | `3.11` | Python used to run Credactor. |
 | `format` | `text` | `text`, `json` or `sarif`. |
 | `output-file` | `credactor-results.<ext>` | Where to write a json/sarif report, after the scan. It must not be a symlink, must be a regular file or absent, and must resolve inside the workspace or the runner temp directory, or the step fails. Ignored for text. |
@@ -277,6 +278,8 @@ TruffleHog emits newline-delimited JSON:
 - name: Credactor gate (native + TruffleHog)
   run: credactor --ci --from-trufflehog trufflehog.json .
 ```
+
+In a git repository TruffleHog also reads `.git`. Findings there are reported but never rewritten, so the run exits 1. To leave them out, put the line `(^|/)\.git/` in a file and pass it to TruffleHog with `--exclude-paths`.
 
 [Betterleaks](https://github.com/betterleaks/betterleaks) scans with `dir` / `git` / `github` / `gitlab` / `huggingface` / `s3` / `stdin` subcommands; there is no `detect` subcommand. Use a 1.x release: Betterleaks 2.x writes another report format, which Credactor refuses with exit 2.
 

@@ -90,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
             'Detect and redact hardcoded credentials before they hit version control. '
             'Scans source files for API keys, tokens, passwords, private keys, and '
             'connection strings using regex signatures, entropy analysis, and '
-            'context-aware variable inspection.'
+            'variable names.'
         ),
         epilog=(
             'Exit codes: 0 = no findings (clean), '
@@ -160,8 +160,8 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         '--scan-history',
         action='store_true',
-        help='scan git commit history (up to 100 commits) for leaked credentials; '
-        'reports the commit hash where each secret was introduced; '
+        help='scan the 100 most recent commits that change files; '
+        'reports each commit that added a line with a secret; '
         'read-only: committed secrets cannot be redacted in place',
     )
 
@@ -257,7 +257,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar='PATH',
         help='path to .credactor.toml config file; by default searches the target '
         'directory and up to 5 parent directories, not above the root of the '
-        'git repository',
+        'git repository; outside a git repository only the target directory',
     )
     config_group.add_argument(
         '--scan-json',
@@ -269,8 +269,8 @@ def build_parser() -> argparse.ArgumentParser:
         '--fail-on-error',
         action='store_true',
         help='exit with code 2 if any files could not be scanned '
-        '(e.g. permission denied, encoding errors); useful in CI to '
-        'ensure complete coverage',
+        '(e.g. permission denied, encoding errors); useful in CI, '
+        'where an unread file should fail the gate',
     )
     config_group.add_argument(
         '--verbose',

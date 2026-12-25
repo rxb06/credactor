@@ -50,8 +50,8 @@ inputs:
   fail-on-error:
     description: >-
       Pass --fail-on-error, so unreadable files or undescendable directories
-      exit 2 instead of warning. Do not combine with format sarif: exit 2
-      writes an empty report that the upload step cannot parse.
+      exit 2 instead of warning. With format sarif, exit 2 leaves an
+      empty report, so nothing is uploaded and the step fails.
     required: false
     default: 'false'
   scan-json:
@@ -90,8 +90,8 @@ inputs:
     default: ''
   from-betterleaks:
     description: >-
-      Path to a Betterleaks JSON report to ingest, resolved against
-      working-directory. Use the dir or git subcommand, and generate the
+      Path to a Betterleaks 1.x JSON report to ingest, resolved against
+      working-directory. A 2.x report exits 2. Use the dir or git subcommand, and generate the
       report without the Betterleaks --redact flag.
     required: false
     default: ''
@@ -229,7 +229,7 @@ runs:
         fi
 
         if [ "$FAIL_ON_ERROR" = "true" ] && [ "$FORMAT" = "sarif" ]; then
-          echo "::warning::fail-on-error with sarif output: an unreadable file exits 2 and writes an empty report, which the SARIF upload cannot parse. Gate on fail-on-error in a separate step."
+          echo "::warning::fail-on-error with sarif output: an unreadable file exits 2 and leaves an empty report, so nothing is uploaded. Gate on fail-on-error in a separate step."
         fi
 
         # --- Build the command. --ci is always passed: it forces read-only
