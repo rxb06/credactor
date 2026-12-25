@@ -12,7 +12,7 @@ below the release that dropped it (2.4.0 dropped Python 3.10, so:
 
 ## [Unreleased]
 
-## [2.8.0] - 2026-12-24
+## [2.8.0] - 2026-12-25
 
 ### Upgrade impact
 
